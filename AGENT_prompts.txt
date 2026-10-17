@@ -1,0 +1,184 @@
+In this project we're going to create a pipeline with the following purpose:
+* take a path to a video or audio file as input.
+* use a local state of the art transcription engine to transcribe in a way that we have the time stamps to the sentences (or parts of the sentences) in a stanardized way, so
+* we can give this transcription to a local state of the art text-to-speech enginge to create the new audio track in a different language.
+
+First, evaluate this idea.
+The local text-to-speech could be a problem quality-wise. So I would be okay with using a paid remote engine as long as it doesn't cost more than 5 USD per hour of audio.
+
+-----------------------------------
+OK, a few more details for you:
+It is a documentary with a single narrator.
+It is not important that every word is ad the exact timed spot.
+Even sentences can be off for some seconds.
+The original audio also contains some kind of background ambience music. We will just give that audio to the transcription engine hoping that it is able to cope with it. In this first shot we're not aiming to reproduce that ambient music. Our new audio track will just contain the voice of the TTS engine and nothing else.
+The documentary input language is German.
+In our first try, the output language should be English.
+
+To check the reliability of the German transcription, I would like to take the transcript and feed it into a video player, so I can watch the whole documentary and simultaneously read the subtitles. I know that VLC can do this given a subtitle file.
+
+We will now implement the first part: Transcription.
+I trust you on the chosen file structuring and content.
+Before you start, tell me where to download Whisper large-v3 and where to place it so you can use it in your code.
+Also tell me where to place a sample video file. But make all of this configurable.
+
+My suggestion is to implement the transcription process as a CLI with path to transcription model, path to input file, path to output file. Would you suggest more parameters?
+
+-----------------------------------
+Do I need to download that model as you outlined it using pip and huggingface_hub or can I just download from the browser a simple file?
+In addition, I noticed that the download statistics crashed last week for that model. Maybe another better model was just released?
+
+-----------------------------------
+One last question before you start implementing: Which programming language would you choose? I want it to be cross plattform. Dependency on python, nodejs or java would be ok.
+
+-----------------------------------
+How does the choice of the model influence the parameters our CLI has to offer?
+Could we go with a fixed and a non-fixed set of parameters? I know this from R when you give the three-dot parameter and pass it to the other function like:
+foo(a, ...) mean(a, ...)
+Is that something we can easily achieve with our CLI using Python and do you think it makes sense?
+
+-----------------------------------
+OK, we will implement it that way. Go ahead and do it. The model and the test audio are there. I created a "transcripts" directory where you can route the output into.
+
+-----------------------------------
+It's working with the CPU and it's also showing progress. I staged the current state of the files to get. So maybe you want to go ahead and implement the version using GPU?
+
+-----------------------------------
+Can't you include installation of necessary libraries? into the CLI itself in case the missing libraries are missing?
+Also for the translation using cpu.
+I suggest you check the needed libraries when a user requests operation A, B, or C.
+If something is missing, ask the user if he is okay with that in an interactive shell. if that is not easily feasible, give the user an output that tells him:
+To install missing dependencies automatcially, use the argument `--auto-install true` or some similar message. But pause the CLI so the user can actually read it. Otherwise it will close immediately.
+If auto installation is generally not possible, then tell the user the command he needs to run in the CLI output and pause.
+This way, the user gets help on the fly and doesn't need to check the README
+
+-----------------------------------
+It works well. However, the message is hard do read for the user.
+Can you try to make this more easily readable, e.g., by adding more line breaks in betwee, i.e., grouping some information in paragraphs and more clearly separating it from other info? E.g., the last question Install these dependencies now? [y/N] should come after an additional new line break
+
+-----------------------------------
+I would suggest that, if the output file is not specified, the CLI determines the path from the input file, that is, place the transcript into the same folder as the input, but under the subdir /transcriptions. Any objections? If not, do it.
+Just to be sure: If the user does not give the ".json" suffix in the output file, add it yourself. For ".srt" you seem to handle it correcly.
+Not sure how you handle it, but in a first step you can just substitute the file ending with the "\\.json$" and replacement "", ignore case. Then add ".json" and ".srt" before saving
+
+-----------------------------------
+Transcription seems to work well. I will not watch it in VLC for the time being.
+Let's move ahead and implement translation. This should easily be possible using a local model, correct?
+Translation might also involve some specific parametrization so I wonder whether we should include it all into the same CLI or create a new one...?
+
+-----------------------------------
+I want this to be even more user-friendly. In our codebase, somewhere add a config file for the default models.
+For transcription, use the whisper model that we used alongside these files:
+https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/README.md?download=true
+https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/config.json?download=true
+https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/model.bin?download=true
+https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/preprocessor_config.json?download=true
+https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/tokenizer.json?download=true
+https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/vocabulary.json?download=true
+
+Download it with curl or something and save it into models\faster-whisper-large-v3.
+My assumption is that these links will remain stable.
+Or would you suggest another approach?
+
+-----------------------------------
+Implement a prompt that asks do download models the same way we do it for GPU libraries. I am not sure about your design choice regarding "download-model". It should rather be a flag like --auto-download-model true
+
+-----------------------------------
+I suggest the transcription interface returns the full path to the JSON, so the user can pipe it as:
+python.exe -m video_audio_translator translate ... | python.exe -m video_audio_translator translate --given-lang de --requested-lang enWhat do you think? Its a little clumsy, though...
+Also, we have to handle the output language...
+By the way, the input-output-language model needs to be chosen depending on the user parametrization. We cannot just use the "https://huggingface.co/Helsinki-NLP/opus-mt-de-en" as a default, but we could try "https://huggingface.co/Helsinki-NLP/opus-mt-${input-lang}-${output-lang}"
+
+-----------------------------------
+OK, the piping is not a good approach. Let's use an orchestration command.
+You approach to handle the language pairs wasn't entirely clear to me. What about creating a small mapping in our config for those languages where a simple opus-mt-${input}-${output} language pair does not exist?
+
+-----------------------------------
+Good. Now, the only part missing is the text-to-speech. I would love to try this on the local machine as well. Do you think this can yield good results with a voice that sounds natural? It must not sound like the old TTS enginges with robotic tone. If that is the only possibility using local modals, I won't even try and go with paid remote modals right away.
+
+-----------------------------------
+Yeah, that's decent quality. Really good enough. We well use it. "Liam" is my preferred voice. How do we proceed now?
+
+-----------------------------------
+OK let's do it. But in addition to the --voice parameter, also add a --synth-model parameter (or similar). Because this model only supports a certain set of languages and I want to add more languages later.
+
+-----------------------------------
+Sounds good. Now add GPU support for synthesis. If I got that correctly, we need the same pytorch libraries for translation and synthesis. If that is the case, also implement the GPU support for translation.
+
+-----------------------------------
+Am I getting this right: You first create the clips, then concatenate them with silence, where pauses are needed? Will you be able to identify which clips were already created in case the process crashed and has to be restarted? Or do you use a guid which is discarded later?
+[Answer: It's SHA-256 hashes based on the text segement.]
+
+-----------------------------------
+I don't like the approach for automatic output file naming anymore. In each step of the chain we get deeper into the directory hierarchy. For the transcription process let's create 1 subdir called "transcripts_translations_speech". For the other steps in the chain, do not create another subdir but place the output file in the same dir as the input file. Or do you have a better suggestion for the naming of that directory?
+
+-----------------------------------
+It's currently working. I don't like the fact that it creates wav files. These are a waste of disk space. is that the default output of the synth model?
+
+-----------------------------------
+FLAC. Never heard of that... Don't we run into issues here when users may want to listen to the audio track but have no decoder?
+
+-----------------------------------
+OK, let's use FLAC as an intermediary for the single clips and another file formal for the final track. But MP3 isn't optimal. There are better options nowadays, I heard. Suggest some
+
+-----------------------------------
+Well, the whole project is about creating a translated version of a video. Video is mostly mp4, so I guess we should target m4a primarily, or am I getting something wrong?
+
+-----------------------------------
+In the given sample video, the bitrate is 125 kb/s. Can you somehow store that information in the intermediary json files you pass along our pipeline so that the synthesize command can read it and apply it for the AAC encoding? If it's not given in the json, assume 125 kb/s as the default.
+
+-----------------------------------
+
+How is the parameter called to control the bitrate of the output from synthesis?
+
+-----------------------------------
+OK, add that option " --audio-bitrate". If a bare number is given, check if its above 1000. If not, multiply it by 1000. If it matches the pattern "^123[kK]" always multiply by 1000.
+
+-----------------------------------
+Let's compact the auto-install and auto-download-model. Just use --auto-install for both purposes
+
+-----------------------------------
+OK. Something is still missing. When transcribing, we need to give the user the possibility to choose the audio track that sould be transcribed. I guess it's just a number starting from 0, correct?
+In addition, we need to implement the last step that will copy the original video and replace the audio track with our new one.
+Something special we need to consider? If not, implement it.
+
+-----------------------------------
+Two points:
+1. Why do you call that command "mux" ?
+2. "If narration runs past the video, it’s preserved; the picture isn’t extended. Audio-only inputs and short synthesis previews skip video assembly." -> What happens to the media container when audio doesn't have the same length as video?
+
+-----------------------------------
+What are the parameters for mux? input and output file?
+
+-----------------------------------
+--language is needed to tag the audio track?
+
+-----------------------------------
+Instead of "--skip-mux" add a general "--skip" argument to the pipeline.
+I can take any name that we use for the single steps in the pipeline, like "--skip mux". We can specify more than one like: "--skip transcribe --skip mux". If the user gives a non existing command, then report as an error.
+
+-----------------------------------
+Any idea/if how we could make the transcription process interruptable? That is, create a tmp output file with the transcription we have received so far? Or is the process we trigger a "all or nothing" process?
+
+-----------------------------------
+Yes, for context reason, I guess, you should pick up transcription at least 20-30 seconds before the last checkpoint. But how to you remove the overlap that was created? I guess, the more time you add before the checkpoint, the easier it will become because you will find a 1:1 overlap in the temporary transcription data and the transcription data newly received from the model. What do you think?
+
+-----------------------------------
+How much can be give Whisper as context? Could we just give the whole transcript when initiating transcription? If so, I would just do it that way. Objections?
+
+-----------------------------------
+OK, do it the way you described it.
+- Restart audio around 30 seconds before the checkpoint, at a segment boundary.
+- Supply the last 223 tokens preceding that restart position as context.
+- Replace the saved transcription from that boundary onward.
+
+-----------------------------------
+What about translation? Any possibility to implement something similar there? If not, implement it.
+
+-----------------------------------
+For both, transcription and translation, the resulting json file can become quite large. So I would avoid a checkpoint intervall that is too short to avoid many file writes. I would say 30 secs, or even 1 minute of passed processing time is enough. Not with regard to the transcribed audio track duration but with regard to the time the process is running. Also, don't save the partial files in json pretty formatting but in a one liner because the additional spaces require a lot of wasted disk space. Your opinion?
+
+-----------------------------------
+
+
+-----------------------------------

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-audio-translator"
+version = "0.1.0"
+description = "Local German transcription with JSON transcripts and VLC subtitles"
+requires-python = ">=3.11"
+dependencies = ["faster-whisper==1.2.1"]
+
+[project.optional-dependencies]
+synthesis = ["kokoro-onnx==0.6.1", "av>=11"]
+translation = [
+    "torch>=2.6,<3",
+    "transformers>=4.50,<5",
+    "sentencepiece>=0.2,<1",
+    "sacremoses>=0.1,<1",
+]
+gpu = [
+    "nvidia-cublas-cu12>=12,<13; sys_platform == 'win32' or sys_platform == 'linux'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform == 'win32' or sys_platform == 'linux'",
+    "nvidia-cuda-runtime-cu12>=12,<13; sys_platform == 'win32' or sys_platform == 'linux'",
+]
+
+[project.scripts]
+video-audio-translator = "video_audio_translator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+video_audio_translator = ["default_models.json"]

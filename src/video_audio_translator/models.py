@@ -1,0 +1,196 @@
+"""Configured model downloads using Python's standard library."""
+
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from importlib.resources import files
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+
+
+def normalize_language(value: str) -> str:
+    value = value.lower().replace("_", "-")
+    if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*", value):
+        raise ValueError(f"Invalid language code {value!r}; use codes such as de, en, or fr.")
+    return value
+
+
+def model_config(task: str, config_path: Path | None = None,
+                 source_language: str = "de", target_language: str = "en",
+                 synth_model: str | None = None) -> dict:
+    text = (config_path.expanduser().read_text(encoding="utf-8-sig") if config_path
+            else files("video_audio_translator").joinpath("default_models.json").read_text(encoding="utf-8"))
+    config = json.loads(text)
+    model = config.get(task) if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        raise ValueError(f"Model configuration is missing task {task!r}.")
+    if task == "synthesize":
+        name = synth_model or model.get("default_model")
+        available = model.get("models", {})
+        if name not in available:
+            raise ValueError(f"Unknown synthesis model {name!r}. Configured models: {', '.join(available)}.")
+        model = dict(available[name], name=name)
+    model = dict(model)
+    if task == "translate":
+        source = normalize_language(source_language)
+        target = normalize_language(target_language)
+        if source == target:
+            raise ValueError("Source and target languages are identical; no translation is needed.")
+        if "repository_template" in model:
+            model["repository"] = model["repository_template"].format(source=source, target=target)
+        elif (source, target) != ("de", "en"):
+            raise ValueError("This older config fixes the model to de-en. Add repository_template and language_pairs.")
+        if "directory_template" in model:
+            model["directory"] = model["directory_template"].format(source=source, target=target)
+        pairs = model.get("language_pairs", {})
+        if not isinstance(pairs, dict) or not isinstance(pairs.get(f"{source}-{target}", {}), dict):
+            raise ValueError("language_pairs must map source-target pairs to model settings.")
+        model.update(pairs.get(f"{source}-{target}", {}))
+        model["source_language"], model["target_language"] = source, target
+        if not isinstance(model.get("target_prefix", ""), str):
+            raise ValueError("target_prefix must be a string.")
+    for field in ("repository", "revision", "directory"):
+        if not isinstance(model.get(field), str) or not model[field].strip():
+            raise ValueError(f"Model configuration requires a nonempty {field!r} for {task}.")
+    if len(model["repository"].split("/")) != 2:
+        raise ValueError("Model repository must have the form publisher/model-name.")
+    names = model.get("files")
+    if not isinstance(names, list) or not names or len(set(map(str, names))) != len(names):
+        raise ValueError("Model files must be a nonempty list of unique filenames.")
+    for name in names:
+        if not isinstance(name, str) or not name or "\\" in name:
+            raise ValueError("Invalid filename in model configuration.")
+        path = PurePosixPath(name)
+        if path.is_absolute() or any(part in (".", "..") for part in name.split("/")) or ":" in name:
+            raise ValueError(f"Model filenames must be relative paths without traversal: {name!r}")
+    return model
+
+
+def model_url(model: dict, filename: str) -> str:
+    override = model.get("file_urls", {}).get(filename)
+    if override:
+        if not isinstance(override, str) or not override.startswith("https://"):
+            raise ValueError("Configured model download URLs must use HTTPS.")
+        return override
+    repository = quote(model["repository"], safe="/")
+    revision = quote(model["revision"], safe="")
+    name = quote(filename, safe="/")
+    return f"https://huggingface.co/{repository}/resolve/{revision}/{name}?download=true"
+
+
+def ensure_model(args) -> None:
+    from .dependencies import interactive
+
+    model = getattr(args, "resolved_model", None) or model_config(args.command, args.models_config)
+    directory = args.model_path.expanduser().resolve()
+    required = [name for name in model["files"] if not name.lower().endswith(".md")]
+    if args.command == "translate" and (directory / "model.safetensors").is_file():
+        required = [name for name in required if name != "pytorch_model.bin"]
+    missing = [name for name in required
+               if not (directory / name).is_file() or (directory / name).stat().st_size == 0]
+    if not missing:
+        return
+    print(f"\nModel files are missing or empty.\n\n"
+          f"Model: {model['repository']} (revision: {model['revision']})\n"
+          f"Destination: {directory}\n\n"
+          "Required files:\n" + "\n".join(f"  - {name}" for name in missing) +
+          "\n\nModel downloads can be large. Existing nonempty files will be reused.\n",
+          file=sys.stderr, flush=True)
+    allowed = args.auto_install is True
+    if args.auto_install is None and interactive():
+        try:
+            allowed = input("\nDownload the missing model files now? [y/N] ").strip().lower() in ("y", "yes")
+        except EOFError:
+            allowed = False
+    if not allowed:
+        manual_source = ("\n" + "\n".join(f"  {model_url(model, name)}" for name in missing)
+                         if model.get("file_urls") else
+                         f"https://huggingface.co/{model['repository']}/tree/{model['revision']}")
+        raise ValueError("Model files were not downloaded. Rerun this command with "
+                         "--auto-install true to download them automatically, "
+                         "or download them manually from " + manual_source)
+    documentation = [name for name in model["files"] if name.lower().endswith(".md")
+                     and not (directory / name).is_file()]
+    download_model(args.command, directory, args.models_config, filenames=missing + documentation,
+                   resolved_model=model)
+
+
+def download_model(task: str, destination: Path | None = None,
+                   config_path: Path | None = None, overwrite: bool = False,
+                   filenames: list[str] | None = None, resolved_model: dict | None = None) -> Path:
+    model = resolved_model or model_config(task, config_path)
+    directory = (destination or Path(model["directory"])).expanduser().resolve()
+    print(f"Model: {model['repository']} (revision: {model['revision']})\n"
+          f"Destination: {directory}\n", file=sys.stderr, flush=True)
+    selected = model["files"] if filenames is None else filenames
+    if any(name not in model["files"] for name in selected):
+        raise ValueError("Requested download file is not in the model configuration.")
+    if task == "translate":
+        url = f"https://huggingface.co/api/models/{quote(model['repository'], safe='/')}/revision/{quote(model['revision'], safe='')}"
+        try:
+            with urlopen(Request(url, headers={"User-Agent": "video-audio-translator/0.1"}), timeout=30) as response:
+                metadata = json.load(response)
+        except HTTPError as error:
+            raise ValueError(f"Cannot access translation model {model['repository']} (HTTP {error.code}). "
+                             "The requested pair/revision may be unavailable. Add a language_pairs override "
+                             "in your models config; no alternative language pair will be selected silently.") from error
+        except URLError as error:
+            raise ValueError(f"Cannot check translation model availability: {error.reason}") from error
+        available = {entry["rfilename"] for entry in metadata.get("siblings", [])}
+        absent = [name for name in selected if name not in available]
+        if absent:
+            raise ValueError(f"Model {model['repository']} does not provide: {', '.join(absent)}. "
+                             "Adjust the files list for this language_pairs entry in the models config.")
+    for name in selected:
+        target = directory.joinpath(*PurePosixPath(name).parts)
+        if not target.resolve().is_relative_to(directory):
+            raise ValueError(f"Download target escapes the model directory: {target}")
+        replace_empty = target.is_file() and target.stat().st_size == 0
+        if target.exists() and not overwrite and not replace_empty:
+            if not target.is_file():
+                raise ValueError(f"Model file path is not a regular file: {target}.")
+            print(f"Already present: {name}", file=sys.stderr, flush=True)
+            continue
+        print(f"Downloading: {name}", file=sys.stderr, flush=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            request = Request(model_url(model, name), headers={"User-Agent": "video-audio-translator/0.1"})
+            with urlopen(request, timeout=60) as response:
+                total = int(response.headers.get("Content-Length", 0))
+                if "text/html" in response.headers.get("Content-Type", "").lower():
+                    raise ValueError(f"Server returned an HTML page instead of model file {name}.")
+                received = 0
+                last_report = time.monotonic()
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.",
+                                                 suffix=".download", delete=False) as handle:
+                    temporary = Path(handle.name)
+                    while chunk := response.read(1024 * 1024):
+                        handle.write(chunk)
+                        received += len(chunk)
+                        if time.monotonic() - last_report >= 5:
+                            progress = f" ({received / total:.1%})" if total else ""
+                            print(f"  {name}: {received / 1024**2:.1f} MiB{progress}",
+                                  file=sys.stderr, flush=True)
+                            last_report = time.monotonic()
+                if not received or (total and total != received):
+                    raise ValueError(f"Incomplete download for {name}: received {received} of {total} bytes.")
+            if overwrite or replace_empty:
+                os.replace(temporary, target)
+            else:
+                # Hard linking publishes a completed file without replacing a file
+                # another process may have created while this download was running.
+                os.link(temporary, target)
+                temporary.unlink()
+            temporary = None
+            print(f"Saved: {name} ({received / 1024**2:.1f} MiB)", file=sys.stderr, flush=True)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    print(f"Model files are available in: {directory}")
+    return directory

@@ -1,0 +1,90 @@
+"""Local Marian model adapter; no network model loading."""
+
+import json
+from pathlib import Path
+
+from ..options import BackendOption
+
+
+class MarianBackend:
+    name = "marian"
+    options = {
+        "num_beams": BackendOption("generate", int, 4),
+        "max_new_tokens": BackendOption("generate", int, 256),
+        "length_penalty": BackendOption("generate", float, 1.0),
+        "no_repeat_ngram_size": BackendOption("generate", int, 0),
+        "early_stopping": BackendOption("generate", bool, True),
+        "max_input_tokens": BackendOption("tokenizer", int, 448),
+    }
+
+    @staticmethod
+    def validate_model(path: Path) -> None:
+        required = ("config.json", "source.spm", "target.spm",
+                    "vocab.json", "tokenizer_config.json")
+        missing = [name for name in required if not (path / name).is_file()]
+        if not any((path / name).is_file() for name in ("model.safetensors", "pytorch_model.bin")):
+            missing.append("model.safetensors or pytorch_model.bin")
+        if missing:
+            raise ValueError(
+                f"Translation model missing from {path}: {', '.join(missing)}.\n\n"
+                "Rerun your translation command with --auto-install true.\n\n"
+                "The selected model is determined by your source/target language pair.\n\n"
+                "Place config.json, generation_config.json, source.spm, target.spm, vocab.json, tokenizer_config.json "
+                "and the PyTorch weights together in that folder.\n"
+                "The Whisper model cannot be used for this text translation backend."
+            )
+        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        if config.get("model_type") != "marian":
+            raise ValueError("This backend requires a Marian translation model, not a Whisper or LLM model.")
+
+    def __init__(self, path: Path, options: dict, target_prefix: str = "", device: str = "cpu"):
+        if device == "cuda":
+            from ..runtime_setup import prepare_torch_cuda
+
+            prepare_torch_cuda()
+        import torch
+        from transformers import MarianMTModel, MarianTokenizer
+
+        self.torch = torch
+        self.device = device
+        self.target_prefix = target_prefix
+        self.settings = {name: spec.default for name, spec in self.options.items()}
+        self.settings.update(options)
+        for key in ("num_beams", "max_new_tokens", "max_input_tokens"):
+            if self.settings[key] <= 0:
+                raise ValueError(f"{key} must be greater than zero.")
+        if self.settings["no_repeat_ngram_size"] < 0:
+            raise ValueError("no_repeat_ngram_size must be nonnegative.")
+        self.tokenizer = MarianTokenizer.from_pretrained(str(path), local_files_only=True)
+        language_codes = getattr(self.tokenizer, "supported_language_codes", [])
+        if language_codes and target_prefix.strip() not in language_codes:
+            raise ValueError("This multilingual model needs a supported target_prefix. "
+                             "Configure it in language_pairs before translating.")
+        self.model = MarianMTModel.from_pretrained(str(path), local_files_only=True).to(device).eval()
+        model_limit = self.model.config.max_position_embeddings
+        if self.settings["max_input_tokens"] > model_limit:
+            raise ValueError(f"max_input_tokens exceeds the model's {model_limit}-token input limit.")
+        if self.settings["max_new_tokens"] >= model_limit:
+            raise ValueError(f"max_new_tokens must be less than the model's {model_limit}-token limit.")
+
+    def token_count(self, text: str) -> int:
+        return len(self.tokenizer.encode(self.target_prefix + text, add_special_tokens=True))
+
+    def translate_batch(self, texts: list[str]) -> list[str]:
+        encoded = self.tokenizer([self.target_prefix + text for text in texts],
+                                 return_tensors="pt", padding=True, truncation=False).to(self.device)
+        generate = {name: value for name, value in self.settings.items()
+                    if self.options[name].target == "generate"}
+        with self.torch.inference_mode():
+            output = self.model.generate(**encoded, do_sample=False, **generate)
+        # A generation reaching its limit without EOS must not silently lose text.
+        eos = self.model.config.eos_token_id
+        for row in output:
+            generated = row.tolist()[1:]
+            if eos not in generated or generated.index(eos) + 1 >= self.settings["max_new_tokens"]:
+                raise ValueError("Translation hit its output token limit. Increase max_new_tokens "
+                                 "or reduce max_input_tokens using --backend-option.")
+        translations = self.tokenizer.batch_decode(output, skip_special_tokens=True)
+        if any(not text.strip() for text in translations):
+            raise ValueError("The model returned an empty translation for nonempty source text.")
+        return [text.strip() for text in translations]

@@ -1,0 +1,136 @@
+{
+  "transcribe": {
+    "repository": "Systran/faster-whisper-large-v3",
+    "revision": "main",
+    "directory": "models/faster-whisper-large-v3",
+    "files": [
+      "README.md",
+      "config.json",
+      "model.bin",
+      "preprocessor_config.json",
+      "tokenizer.json",
+      "vocabulary.json"
+    ]
+  },
+  "synthesize": {
+    "default_model": "kokoro",
+    "models": {
+      "kokoro": {
+        "backend": "kokoro-onnx",
+        "repository": "hexgrad/Kokoro-82M",
+        "revision": "model-files-v1.1",
+        "directory": "models/kokoro-82m",
+        "files": ["kokoro-v1.0.onnx", "voices-v1.0.bin"],
+        "file_urls": {
+          "kokoro-v1.0.onnx": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx",
+          "voices-v1.0.bin": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
+        },
+        "voice_aliases": {"liam": "am_liam"},
+        "languages": {
+          "en": {"phonemizer": "en-us", "voice_prefixes": ["am_", "af_", "bm_", "bf_"], "default_voice": "am_liam"},
+          "en-us": {"phonemizer": "en-us", "voice_prefixes": ["am_", "af_"], "default_voice": "am_liam"},
+          "en-gb": {"phonemizer": "en-gb", "voice_prefixes": ["bm_", "bf_"], "default_voice": "bm_george"},
+          "es": {"phonemizer": "es", "voice_prefixes": ["em_", "ef_"], "default_voice": "em_alex"},
+          "fr": {"phonemizer": "fr-fr", "voice_prefixes": ["ff_"], "default_voice": "ff_siwis"},
+          "it": {"phonemizer": "it", "voice_prefixes": ["im_", "if_"], "default_voice": "im_nicola"},
+          "pt-br": {"phonemizer": "pt-br", "voice_prefixes": ["pm_", "pf_"], "default_voice": "pm_alex"},
+          "hi": {"phonemizer": "hi", "voice_prefixes": ["hm_", "hf_"], "default_voice": "hm_omega"}
+        }
+      }
+    }
+  },
+  "translate": {
+    "repository_template": "Helsinki-NLP/opus-mt-{source}-{target}",
+    "revision": "main",
+    "directory_template": "models/opus-mt-{source}-{target}",
+    "language_pairs": {
+      "en-fr": {
+        "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+        "target_prefix": ">>fr<< "
+      },
+      "en-es": {
+        "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+        "target_prefix": ">>es<< "
+      },
+      "en-pt": {
+        "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+        "target_prefix": ">>pt<< "
+      },
+      "en-it": {
+        "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+        "target_prefix": ">>it<< "
+      },
+      "en-rm": {
+        "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+        "target_prefix": ">>rm<< "
+      },
+      "en-ro": {
+        "repository": "Helsinki-NLP/opus-mt-en-roa",
+        "target_prefix": ">>ron<< "
+      },
+      "en-ca": {
+        "repository": "Helsinki-NLP/opus-mt-en-roa",
+        "target_prefix": ">>cat<< "
+      },
+      "en-gl": {
+        "repository": "Helsinki-NLP/opus-mt-en-roa",
+        "target_prefix": ">>glg<< "
+      },
+      "en-oc": {
+        "repository": "Helsinki-NLP/opus-mt-en-roa",
+        "target_prefix": ">>oci<< "
+      },
+      "en-vec": {
+        "repository": "Helsinki-NLP/opus-mt-en-roa",
+        "target_prefix": ">>vec<< "
+      },
+      "en-wa": {
+        "repository": "Helsinki-NLP/opus-mt-en-roa",
+        "target_prefix": ">>wln<< "
+      },
+      "fr-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "es-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "pt-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "it-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "rm-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "ro-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "ca-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "gl-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "oc-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "vec-en": {
+        "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+      },
+      "mul-en": {
+        "repository": "Helsinki-NLP/opus-mt-mul-en"
+      }
+    },
+    "files": [
+      "README.md",
+      "config.json",
+      "generation_config.json",
+      "tokenizer_config.json",
+      "source.spm",
+      "target.spm",
+      "vocab.json",
+      "pytorch_model.bin"
+    ]
+  }
+}
