@@ -28,21 +28,24 @@ DEFAULTS = {
 }
 
 
+def valid_review_setting(key: str, value) -> bool:
+    fallback = DEFAULTS[key]
+    if type(fallback) is bool:
+        return type(value) is bool
+    if type(fallback) is int:
+        return type(value) is int and value > 0
+    return (type(value) in (int, float) and math.isfinite(value)
+            and (0 < value <= 30 if key == "lookback-seconds" else 0 <= value <= 1))
+
+
 def review_settings(config_path=None) -> dict:
     configured = read_config(config_path).get("transcript-review", {})
     settings = dict(DEFAULTS)
     if not isinstance(configured, dict):
         return settings
-    for key, fallback in DEFAULTS.items():
+    for key in DEFAULTS:
         value = configured.get(key)
-        if type(fallback) is bool:
-            valid = type(value) is bool
-        elif type(fallback) is int:
-            valid = type(value) is int and value > 0
-        else:
-            valid = type(value) in (int, float) and math.isfinite(value)
-            valid = valid and (0 < value <= 30 if key == "lookback-seconds" else 0 <= value <= 1)
-        if valid:
+        if valid_review_setting(key, value):
             settings[key] = value
     return settings
 

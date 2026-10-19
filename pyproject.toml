@@ -12,6 +12,8 @@ dependencies = ["faster-whisper==1.2.1", "packaging>=23"]
 [project.optional-dependencies]
 multilingual = ["lingua-language-detector==2.1.1"]
 synthesis = ["kokoro-onnx==0.6.1", "av>=11"]
+silero = ["torch>=2.6,<3", "numpy>=1.26", "av>=11"]
+piper = ["piper-tts==1.3.0", "av>=11"]
 translation = [
     "torch>=2.6,<3",
     "transformers>=4.50,<5",

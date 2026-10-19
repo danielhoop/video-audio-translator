@@ -68,7 +68,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     parser = argparse.ArgumentParser(description="Transcribe, translate, synthesize narration and assemble translated videos locally.")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
-    validate_config = commands.add_parser("validate-config", help="Validate configured synthesis voice catalogs.")
+    validate_config = commands.add_parser("validate-config", help="Validate backends, models, language routing and command defaults.")
     validate_config.add_argument("--config", dest="config_path", type=Path,
                                  help="Application configuration JSON (default: packaged config.json).")
     validate_config.add_argument("--verbose", action="store_true")
@@ -178,7 +178,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     synthesize.add_argument("--list-backends", action="store_true", help="List registered synthesis backends and exit.")
     synthesize.add_argument("--input", type=Path)
     synthesize.add_argument("--output", type=Path, help="M4A or base path; saves AAC/M4A plus a JSON timing report beside the input by default.")
-    synthesize.add_argument("--synth-model", help="Configured synthesis model (default: kokoro).")
+    synthesize.add_argument("--synth-model", help="Configured synthesis model; default selected by language in config.json.")
     synthesize.add_argument("--voice", help="Comma-separated voice IDs/aliases, cycled by speaker number; English default: liam.")
     synthesize.add_argument("--speaker-voice", action="append", default=[], metavar="NUMBER=VOICE",
                             help="Override one speaker's voice; repeat for multiple speakers.")
@@ -225,7 +225,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                           help="Skip a pipeline stage; repeat for multiple stages. "
                                "Choices: validate-config, transcribe, translate, synthesize, mux. "
                                "Later stages use existing artifacts at configured/default paths.")
-    pipeline.add_argument("--synth-model", help="Configured synthesis model (default: kokoro).")
+    pipeline.add_argument("--synth-model", help="Configured synthesis model; default selected by target language in config.json.")
     pipeline.add_argument("--voice", help="Comma-separated synthesis voices, cycled by speaker number (English default: liam).")
     pipeline.add_argument("--speaker-voice", action="append", default=[], metavar="NUMBER=VOICE")
     add_diarization_arguments(pipeline)
@@ -545,8 +545,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "transcribe":
             from .models import model_config
+            from .language_support import check_transcription_language
 
             args.resolved_model = model_config(args.command, args.config_path, backend=args.backend)
+            check_transcription_language(args.resolved_model, args.language)
             if args.model_path is None:
                 args.model_path = Path(args.resolved_model["directory"])
         if args.command in ("transcribe", "translate", "synthesize") and not args.list_backend_options and args.input is None:

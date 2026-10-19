@@ -41,7 +41,7 @@ out of version control. Existing exclusions cover `models/`, `media/`, and
 | `backends/faster_whisper.py` | Local CTranslate2 Whisper adapter, option discovery, progress, transcription resume offsets/context. |
 | `translation.py`, `backends/marian.py` | Translation units, local Marian generation, source preservation, batch recovery. |
 | `language_detection.py`, `multilingual_translation.py` | Conservative segment language tagging and one-model-at-a-time translation by source language. |
-| `synthesis.py`, `backends/kokoro.py` | Passage grouping, speaker voices, clip cache, timeline placement, ONNX speech generation. |
+| `synthesis.py`, `synthesis_audio.py`, `backends/kokoro.py`, `backends/silero.py`, `backends/piper.py` | Shared passage/cache/timeline handling, audio tempo processing, and isolated speech adapters. |
 | `audio_encoding.py` | FLAC clip handling and streamed AAC/M4A output through PyAV. |
 | `diarization.py`, `diarization_runtime.py` | Native Nemotron runner, model/runtime setup, RTTM parsing, speaker assignment. |
 | `checkpoints.py` | Compact append-only journals, signatures, recovery, timed flushing. |
@@ -179,6 +179,16 @@ value when unset. Shared setup/resume/overwrite settings remain specific to each
 stage unless explicitly overridden for run.
 This refactor uses only config.json and --config: no legacy filename or flag alias.
 
+`validate-config` performs strict configuration validation even though ordinary
+CLI parsing retains its documented fallback behavior for invalid defaults. It
+checks all registered adapters without constructing engines, every declared
+translation pair's resolved file manifest, default references, synthesis catalogs,
+native model configuration hooks, dependency requirement syntax, numeric bounds,
+parameter mapping collisions, diarization setup metadata and review thresholds.
+Unknown CLI defaults, duplicated JSON keys and nonfinite config values fail.
+It aggregates independent section errors and never installs, downloads or probes
+remote model availability. It requires the application's core `packaging` dependency.
+
 ## Backend registration and parameter mappings
 
 Register adapters in config.json under `backends.transcribe`, `backends.translate`,
@@ -273,6 +283,10 @@ Resolve a pair-specific override first, then the templates:
 {
   "repository_template": "Helsinki-NLP/opus-mt-{source}-{target}",
   "directory_template": "models/opus-mt-{source}-{target}",
+  "language_support": [
+    {"source_languages": ["en"], "target_languages": ["de", "ru", "uk"]},
+    {"source_languages": ["de"], "target_languages": ["en", "uk"]}
+  ],
   "language_pairs": {
     "en-rm": {
       "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
@@ -287,6 +301,16 @@ specify directory, revision, and file lists. Target prefixes are included in
 model input/token counts, but not saved source text. Not all OPUS language pairs
 exist; do not silently pivot or select an unrelated model. Downloads use the
 resolved file URLs directly; HTTP failures report the unavailable file and URL.
+
+`language_support` groups declare supported template combinations; their Cartesian
+products are checked excluding identical languages. Existing `language_pairs`
+entries also declare support, so their overrides need no duplicate support rule.
+Pairs absent from both declarations fail before any setup/inference; add a group
+or a verified pair override when adding another available model. Templates alone
+are naming rules and do not establish that every possible pair exists.
+The transcription model's `languages` list declares supported source codes;
+diarization declares `language_independent: true` or its own `languages` list.
+Keep capability declarations synchronized with the selected model artifacts.
 There is no host-specific repository API preflight. Complete local models do not
 require an online availability check.
 
@@ -296,7 +320,11 @@ models, vocabulary, and PyTorch or safetensors weights. It loads with
 
 ### Synthesis
 
-`synthesize.default_model` selects a registry entry under `synthesize.models`.
+`synthesize.default_models_by_language` selects a registry entry by normalized
+output language; `synthesize.default_model` is the fallback. Explicit CLI or
+configured command-default model selections take precedence. `resolve_synthesis`
+uses the same resolver in standalone synthesis and pipeline preflight, and the
+pipeline retains the resolved model name for execution and output paths.
 Each entry declares its backend, directory, files/URLs, language settings,
 voice prefixes, defaults, and aliases. Kokoro uses `kokoro-onnx==0.6.1`,
 `kokoro-v1.0.onnx`, and `voices-v1.0.bin` under `models/kokoro-82m`.
@@ -305,10 +333,62 @@ Configured explicit HTTPS release URLs support hosts other than Hugging Face.
 Adding a model name alone does not implement a new engine. Register its installed
 adapter under backends.synthesize in config.json, declare dependencies and runtime versions,
 validate language/voice compatibility, and include generation settings in cache
-identity. Russian needs a compatible model and adapter; the current Kokoro
-adapter rejects it. Packaged espeak-ng supplies phonemization without hidden
+identity. The Kokoro adapter rejects Russian. Its packaged espeak-ng supplies phonemization without hidden
 model downloads. A manual espeak-ng installation can be selected through
 `PHONEMIZER_ESPEAK_LIBRARY` if needed.
+
+Russian translation uses explicit `en-ru` Marian pair configuration; `en-uk`
+is registered similarly. Neither translation model is asked to produce stress
+annotations. Translation output stays suitable for subtitles and review.
+
+`silero-ru` loads `v5_6_ru.pt` directly through
+`torch.package.PackageImporter(...).load_pickle("tts_models", "model")`.
+No torch.hub repository execution/download or separate stress service is needed.
+Its registered runtime is PyTorch, reusing CUDA setup and error context independently
+of the ONNX engines. Native stress/ё/homograph switches, types and defaults are
+declared in `backends.synthesize.silero.options`; `voice` maps to `speaker`.
+The model manifest declares its native file, 24 kHz output and bounded input
+chunk size. The adapter preserves all words, preferring sentence boundaries.
+Its native interface lacks a documented continuous numeric speed multiplier;
+`synthesis_audio.change_tempo` applies PyAV/FFmpeg `atempo` after concatenation,
+including flushing delayed audio. No pitch shift or external FFmpeg is used.
+
+`piper-ru` and `piper-uk` load approved local ONNX files with `piper-tts==1.3.0`.
+They retain their native 22,050 Hz sample rate. Configured `speaker_ids` map
+catalog IDs to native speaker indices; Ukrainian has three speakers. The native
+frontend selects text input for Ukrainian and bundled espeak-ng for Russian.
+The adapter does not add a separate accentuation model. `speed` maps reciprocally
+to native `length_scale`; native noise/normalization/volume options live in config.
+CUDA providers must initialize successfully; inference fallback is disabled.
+
+Configured synthesis classes receive `model_configuration` separately from backend
+registration. An optional model `sample_rate` overrides the adapter default without
+loading weights. Shared synthesis has no required phonemizer field and delegates
+option range checks to an optional adapter `validate_options(settings)` hook.
+Numeric option declarations can provide inclusive `minimum`/`maximum` bounds;
+the registry validates configured defaults and the shared option parser validates
+CLI values. Piper's nonnegative settings use these config bounds. Native operation
+targets select which settings each adapter forwards.
+Existing Kokoro cache signatures are preserved; new native-file model settings,
+language settings and speaker mappings participate in cache identity. Original
+transcript/subtitle text is never rewritten during synthesis.
+Adapters may supply `cache_configuration()` to contribute model-specific identity
+without teaching shared synthesis about their native settings.
+`validate_configuration()` is an optional class hook for native model settings;
+the registry invokes it when attaching a resolved model, without importing engines.
+
+`pipeline_preflight.check_translation_plan` checks declared target support before
+automatic source detection, all known source pairs at startup and newly detected
+source/tag pairs immediately after transcription. Language/model preflight precedes
+media dependency setup, output confirmations and inference. Runtime preflight
+still prepares enabled runtimes before transcription, preserving restart behavior.
+Reused tagged transcripts are checked across all languages, including passthrough
+target segments, and a single model-path override cannot select multiple pairs.
+
+Silero Russian weights are CC BY-NC 4.0; Piper runtime is GPL-3.0 and voice terms
+are independent. Release-specific Silero URLs are explicit, but are not a checksum
+pin. Piper manifests use the configured revision placeholder; use a commit hash
+and a fresh model directory when pinning a deployment.
 
 Each synthesis language declares `voice_ids`, listing its available
 voice IDs. Shared voice normalization uses this local catalog for full IDs and

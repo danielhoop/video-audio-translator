@@ -18,6 +18,11 @@ For architecture and contributor information, see [README_dev.md](README_dev.md)
 | Translation | Marian OPUS-MT models selected by language pair |
 | Text-to-speech (TTS) | Kokoro-82M through `kokoro-onnx`; default English voice: Liam (`am_liam`). [Available voices](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md) · [Listen to voices online](https://huggingface.co/spaces/hexgrad/Kokoro-TTS) |
 
+Russian uses OPUS-MT English→Russian translation and the optional Silero
+`v5_6_ru` speech model (`--synth-model silero-ru`, default voice `aidar`).
+Piper provides alternative Russian speech (`piper-ru`, Dmitri) and Ukrainian
+speech (`piper-uk`, Mykyta; also Lada and Tetiana). English→Ukrainian uses OPUS-MT.
+
 The instructions below use general terms such as “transcription model” and
 “TTS engine”. Exact identifiers and paths are shown where needed to run commands.
 Available models, languages, and settings depend on the installed backend.
@@ -129,7 +134,7 @@ after selecting the language pair. For literal URLs, changing repository/revisio
 metadata does not change the download location; edit the URLs themselves.
 
 - [transcribe](#transcribe): media to timed JSON and subtitles.
-- [validate-config](#validate-config): validate synthesis voice catalogs and model settings.
+- [validate-config](#validate-config): validate backends, model settings, language routing and command defaults.
 - [review-transcript](#review-transcript): inspect suspicious recognition and removed passages.
 - [sync-srt-to-json](#sync-srt-to-json): import manual subtitle corrections into JSON.
 - [diarize](#diarize): add speaker numbers to an existing transcript.
@@ -235,10 +240,13 @@ through the usual prompts or `--auto-install`; no separate model download is nee
 
 ### validate-config
 
-Check the configured synthesis models without downloading files or loading inference
-dependencies. For each model, the language `voice_ids` must be contained in the
-model's `voice_ids`, and `default_voice_ids` must be contained in that language's
-`voice_ids`. The command also checks synthesis model file manifests and URLs.
+Check configuration without downloading files or loading inference dependencies.
+Checks include backend registrations and dependency declarations, native parameter
+mappings, typed option defaults/bounds, model file manifests/HTTPS URLs, declared
+language capabilities, synthesis voice catalogs and speaker mappings, language
+routing references, command defaults, diarization runtime settings and transcript
+review thresholds. Duplicate JSON keys and nonfinite numbers are rejected.
+Independent section errors are reported together.
 
 ```sh
 python -m video_audio_translator validate-config
@@ -246,6 +254,9 @@ python -m video_audio_translator validate-config
 
 Use `--config PATH` to validate another configuration file. `run` performs this
 check before its other stages by default; pass `--skip validate-config` to bypass it.
+Pipeline language compatibility checks still apply when this stage is skipped.
+Validation checks declarations; it does not check remote file availability,
+download weights, probe GPUs or assess model quality.
 
 ### review-transcript
 
@@ -476,11 +487,11 @@ reusable FLAC clips in a separate `.clips/` directory.
 | --- | --- | --- |
 | `--input PATH` | Completed transcript or translation JSON. Required unless listing backend options. | None |
 | `--output PATH` | M4A, JSON report, or base path. Legacy `.wav` suffixes are normalized to `.m4a`. | `<input-folder>/<input-stem>.<model>.<voice>.m4a`; previews add `.preview` |
-| `--synth-model NAME` | Configured synthesis model, independent of the voice. | `kokoro` |
+| `--synth-model NAME` | Configured synthesis model: `kokoro`, `silero-ru`, `piper-ru`, or `piper-uk`. Independent of the voice. | Language routing: `ru` → `silero-ru`, `uk` → `piper-uk`; otherwise `kokoro` |
 | `--list-backends` | List registered synthesis adapters without input, installation, or model loading. | Disabled |
 | `--voice VOICES` | One voice ID/alias or comma-separated pool, e.g. `liam,michael`. Speaker N uses pool index N modulo pool length. | Language-specific ranked `default_voice_ids` array; English: `am_liam,am_michael` |
 | `--speaker-voice NUMBER=VOICE` | Override one speaker's voice. Repeat for multiple speakers. | No overrides |
-| `--model-path DIR` | Local files for the selected synthesis model. | `models/kokoro-82m` |
+| `--model-path DIR` | Local files for the selected synthesis model. | Selected model's directory in config; `models/kokoro-82m` for the default model |
 | `--config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--device DEVICE` | `cuda` or `cpu`. Required GPU dependencies are checked during setup. | `cuda` |
 | `--speed NUMBER` | Speaking rate multiplier, `0.5`–`2.0`. `1.2` is faster; `0.8` is slower. Use numbers, not percentage strings. | `1.0` (100%) |
@@ -520,8 +531,66 @@ missing or empty. Add preferred voices to `default_voice_ids` to set their order
 Explicit `--voice` replaces the list, and `--speaker-voice`
 overrides individual assignments. Default filenames include the pool joined by `+`.
 
-The current TTS engine integration supports `en`, `en-us`, `en-gb`, `es`, `fr`, `it`,
-`pt-br`, and `hi`. Voices must match the language.
+The default TTS model supports `en`, `en-us`, `en-gb`, `es`, `fr`, `it`,
+`pt-br`, and `hi`. Russian automatically selects `silero-ru`; Ukrainian selects
+`piper-uk`. Override the choice with `--synth-model`, for example `piper-ru` for
+alternative Russian speech. Voices must match the selected model and language.
+
+Language routing is configured once for standalone synthesis and `run`:
+
+```json
+"synthesize": {
+  "default_model": "kokoro",
+  "default_models_by_language": {
+    "ru": "silero-ru",
+    "uk": "piper-uk"
+  }
+}
+```
+
+Keep the existing `models` catalog alongside these fields. An explicit CLI model
+selection wins, followed by a configured `defaults.synthesize.synth-model`, then
+the language-specific mapping, then `default_model`. Translation keeps one default
+backend and selects its model from the source/target pair; no routing permutation
+table is required. Startup output prints the selected models and languages.
+
+**Example — translate an English transcript and synthesize Russian:**
+
+```sh
+python -m video_audio_translator translate --input media/documentary_generated/documentary.en.json --target-language ru --auto-install
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.ru.json --auto-install
+```
+
+Translation writes ordinary Russian text. The speech model adds stress internally
+and resolves homographs (words spelled alike but pronounced differently).
+The settings `put_accent`, `put_yo`, `put_stress_homo`, and `put_yo_homo` are enabled
+in config.json. For example, pass `--backend-option put_yo=false` to disable
+automatic ё restoration. These settings affect speech and its cache, not the
+translated JSON or subtitles. Names and technical vocabulary may still need
+pronunciation review. Numeric speed changes preserve pitch through audio processing.
+
+The Russian speech model is [CC BY-NC 4.0](https://github.com/snakers4/silero-models/blob/master/LICENSE).
+The alternative speech engine is [GPL-3.0](https://github.com/OHF-Voice/piper1-gpl/blob/main/COPYING),
+with separate voice terms in each upstream model card (also downloaded alongside
+its voice files). Use `--synth-model piper-ru --voice dmitri` to select it.
+
+For Ukrainian, translate with `--target-language uk`, then synthesize with
+`--synth-model piper-uk --voice mykyta`. That voice pack also contains `lada`
+and `tetiana`, usable as a speaker pool. Its native frontend accepts text directly;
+it does not provide the Russian model's automatic stress/homograph handling.
+Pronunciation and stress need listening review. Speech dependencies and weights
+are installed/downloaded only for the selected model, with the usual consent.
+
+**Example — English video to Russian narration and video:**
+
+```sh
+python -m video_audio_translator run --input media/english.mp4 --source-language en --target-language ru --synthesis-backend-option put_accent=true --auto-install
+```
+
+Use `--list-backend-options --synth-model silero-ru` (or `piper-ru`/`piper-uk`)
+on `synthesize` to list the selected adapter's configured settings without loading
+a model. Pipeline options use the existing `--synthesis-backend-option` and
+`--translation-backend-option` names.
 
 With the default TTS model, you can omit voice prefixes for every supported
 language: `adam` resolves to `am_adam` in English, `siwis` to `ff_siwis` in French,
@@ -654,6 +723,13 @@ The following differences apply when combining the stages:
 - **Backends:** use `--transcription-backend NAME` and `--translation-backend NAME`
   instead of standalone `--backend`. Omitted values use the configured backend.
   The selected `--synth-model` declares its registered synthesis backend.
+  When omitted, synthesis uses the target language's configured default model.
+  Before media/dependency setup, `run` checks the declared language capabilities
+  of every enabled model stage, including all tags in a reused source transcript.
+  Unsupported combinations fail immediately. With source `auto`, source-specific
+  checks are deferred until transcription supplies its language; newly detected
+  multilingual pairs are also checked before translation model setup. Completed
+  transcription is preserved if a newly discovered pair is unsupported.
 - **Devices:** `--device cpu|cuda` selects a device for all inference stages.
   Explicit `--transcription-device`, `--translation-device`, `--synthesis-device`,
   and `--diarization-device` override it for their respective stages, regardless

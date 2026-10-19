@@ -310,12 +310,46 @@ Compare
 Add the right paths to the objects for different comparision cases.
 
 -----------------------------------
-
-
------------------------------------
-
+OK, go ahead and implement it. Use or config.json to configure the backends as we did in other cases. Pay attention to good decoupling. If necessary, refactor existing code to achieve better decoupling.
 
 -----------------------------------
-
+Look into @doc/research-synth-russian.md and @doc/research-transl-russian.md.
+Which models should we pick as backend for seamless translation and synthesis, most importantly into Russian? Take into account if the translation adds "stress" info to the text which the synthesis model could require, depending on which you pick. We can also use English as a starting point. Doesn't need to be German to Russian.
 
 -----------------------------------
+Remember our --backend-option design conversation?
+Maybe you could introduce --backend-option-translation, --backend-option-synthesis, etc.
+And in the config define these in a way that it's all handled over the config rather than the python code. Just an idea. Decide yourself.
+
+-----------------------------------
+I suggest you add into config a map that tells the CLI to choose which backend by default for which part of the pipeline. Example
+pipeline.defaults = [{
+  "source-language" = "en",
+  "target-language" = "ru",
+  "process": "synthesize",
+  "backend": "silero-ru",
+}]
+What do you think?
+Print to the console what you would configure there. For translation, it would need both, "source-language" and "target-language", but then we could end up with a config file that contains many permutations. Do you have another suggestion that would avoid this?
+
+[The model suggests:]
+{
+  "transcribe": {
+    "backend": "faster-whisper"
+  },
+  "translate": {
+    "backend": "marian"
+  },
+  "synthesize": {
+    "default_model": "kokoro",
+    "default_models_by_language": {
+      "ru": "silero-ru",
+      "uk": "piper-uk"
+    }
+  }
+}
+
+-----------------------------------
+OK implement it. And add config validity in the existing validate-config subcommand.
+And, when starting the "run" pipeline, check for all stages, if for that target-language and source-language, the backend models provide the necessary languages. If not, show an error right away.
+

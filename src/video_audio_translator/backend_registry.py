@@ -9,13 +9,21 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from .options import BackendOption, matches_type
+from .options import BackendOption, matches_type, validate_option_range
 
 
-def read_config(path: Path | None = None) -> dict:
+def read_config(path: Path | None = None, *, strict: bool = False) -> dict:
     text = (path.expanduser().read_text(encoding="utf-8-sig") if path is not None else
             files("video_audio_translator").joinpath("config.json").read_text(encoding="utf-8"))
-    config = json.loads(text)
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate config.json key {key!r}.")
+            result[key] = value
+        return result
+
+    config = json.loads(text, object_pairs_hook=unique_object) if strict else json.loads(text)
     if not isinstance(config, dict):
         raise ValueError("config.json must contain a JSON object.")
     return config
@@ -99,14 +107,24 @@ def configured_options(definition: dict, fallback: dict | None = None) -> dict:
         target = entry.get("target")
         if not isinstance(target, str) or not target:
             raise ValueError(f"Backend option {name!r} requires a target operation.")
-        result[name] = BackendOption(target, annotation, default)
+        bounds = [entry.get("minimum"), entry.get("maximum")]
+        if any(bound is not None and (annotation not in (int, float)
+                                      or type(bound) not in (int, float) or not math.isfinite(bound))
+               for bound in bounds):
+            raise ValueError(f"Option {name!r} bounds require finite numeric values and a numeric type.")
+        if all(bound is not None for bound in bounds) and bounds[0] > bounds[1]:
+            raise ValueError(f"Option {name!r} minimum must not exceed maximum.")
+        spec = BackendOption(target, annotation, default, *bounds)
+        if default is not None:
+            validate_option_range(name, default, spec)
+        result[name] = spec
     return result
 
 
 def backend_class(task: str, name: str | None = None, config_path: Path | None = None, *,
                   model: dict | None = None) -> type:
     definition = backend_definition(task, name, config_path)
-    if model is not None:
+    if model is not None and task != "synthesize":
         definition["model"] = dict(model)
     module, class_name = definition["adapter"].split(":")
     adapter = getattr(importlib.import_module(module), class_name, None)
@@ -121,9 +139,24 @@ def backend_class(task: str, name: str | None = None, config_path: Path | None =
     attributes = {"configuration": definition, "name": definition["name"],
                   "dependencies": backend_dependencies(definition),
                   "runtime_distributions": tuple(definition.get("runtime_distributions", ())) }
+    if model is not None and task == "synthesize":
+        attributes["model_configuration"] = dict(model)
+        if "model_file" in model:
+            names = [entry["name"] for entry in model.get("files", [])]
+            if not isinstance(model["model_file"], str) or model["model_file"] not in names:
+                raise ValueError("Synthesis model_file must name a file in its files manifest.")
+        if "sample_rate" in model:
+            rate = model["sample_rate"]
+            if type(rate) is not int or rate <= 0:
+                raise ValueError("Synthesis model sample_rate must be a positive integer.")
+            attributes["sample_rate"] = rate
     if "options" in definition:
         attributes["options"] = configured_options(definition, getattr(adapter, "options", {}))
-    return type(f"Configured{class_name}", (adapter,), attributes)
+    configured = type(f"Configured{class_name}", (adapter,), attributes)
+    validator = getattr(configured, "validate_configuration", None)
+    if model is not None and validator is not None:
+        validator()
+    return configured
 
 
 def mapped_parameters(definition: dict, operation: str, values: dict) -> dict:

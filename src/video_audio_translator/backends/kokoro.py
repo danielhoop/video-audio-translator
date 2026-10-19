@@ -16,6 +16,19 @@ class KokoroBackend:
         "continuous": BackendOption("create", bool, False),
     }
 
+    @classmethod
+    def validate_configuration(cls) -> None:
+        files = {entry["name"] for entry in cls.model_configuration["files"]}
+        if not {"kokoro-v1.0.onnx", "voices-v1.0.bin"} <= files:
+            raise ValueError("Kokoro requires kokoro-v1.0.onnx and voices-v1.0.bin in its files manifest.")
+        if cls.sample_rate != 24000:
+            raise ValueError("The Kokoro adapter requires sample_rate 24000.")
+
+    @staticmethod
+    def validate_options(settings: dict) -> None:
+        if any(settings.get(key, 0) < 0 for key in ("sentence_pause", "clause_pause")):
+            raise ValueError("Pause lengths must be nonnegative.")
+
     def __init__(self, directory: Path, voice: str, language: dict, speed: float, settings: dict,
                  device: str = "cpu"):
         if device == "cuda":

@@ -273,6 +273,35 @@
 
 # Working conventions
 
+- Russian implementation now includes `silero-ru` (Silero v5_6_ru, CC BY-NC 4.0)
+  with internal automatic stress/ё/homograph handling, and `piper-ru` (Dmitri).
+  `piper-uk` contains Lada/Mykyta/Tetiana; its native frontend accepts text and
+  supplies no automatic stress disambiguation. English→Russian/Ukrainian pairs
+  use the existing Marian adapter. `synthesize.default_models_by_language` selects
+  Russian/Ukrainian models automatically; Kokoro is the fallback default. Explicit
+  --synth-model and valid command-default selections take precedence. Keep
+  translated JSON/SRT free of engine markup.
+  New backend options/types/defaults/bounds, mappings and dependencies belong in
+  config.json. Model files, sample rates and Piper native speaker IDs also live
+  there; do not hardcode those model identities in shared pipeline code.
+  Silero loads the approved local Torch package directly without torch.hub.
+  Numeric Silero speed uses pitch-preserving PyAV atempo; Piper uses reciprocal
+  length_scale. New adapters contribute model identity via cache_configuration().
+  Keep existing Kokoro clip cache identities compatible. Real speech inference
+  and audio tempo processing remain unverified in the agent environment.
+
+- Model capability checks run before media/dependency setup in run. Transcription
+  models declare `languages`; translation models declare grouped `language_support`
+  source_languages/target_languages plus existing explicit language_pairs overrides.
+  Templates alone do not declare support for arbitrary combinations. Diarization
+  declares language_independent or languages. Unknown automatic/multilingual source
+  pairs must be rechecked after transcription and before translation model setup;
+  retain completed transcription on failure. Reused tagged transcripts must check
+  every language, while target-language segments pass through. validate-config
+  checks all declarations/routing, registries/dependencies/options/mappings, model
+  manifests, CLI defaults, diarization metadata, review thresholds and duplicate
+  JSON keys. It must not install/download models or load inference libraries.
+
 - Synthesis languages declare default_voice_ids as ranked arrays, never
   scalars. In absence of --voice use that language's array, assigning speaker N
   to index N modulo array length. Explicit pools and speaker overrides take

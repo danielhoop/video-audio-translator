@@ -126,17 +126,17 @@ def voice_configuration(args, config: dict, language: dict) -> tuple[list[str], 
 
 
 def resolve_synthesis(args, language: str) -> tuple[dict, type, str, dict]:
-    config = model_config("synthesize", args.config_path, synth_model=args.synth_model)
+    config = model_config("synthesize", args.config_path, synth_model=args.synth_model, target_language=language)
     name = config["name"]
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         raise ValueError("Synthesis model names must contain only letters, numbers, underscores or hyphens.")
-    backend = get_backend_class("synthesize", config.get("backend"), args.config_path)
+    backend = get_backend_class("synthesize", config.get("backend"), args.config_path, model=config)
     supported = config.get("languages", {})
     language_settings = supported.get(normalize_language(language))
     if not language_settings:
         raise ValueError(f"Synthesis model {name!r} does not support language {language!r} in this adapter. "
                          f"Supported languages: {', '.join(supported)}. "
-                         "Select a compatible --synth-model; Russian requires another backend.")
+                         "Select a compatible --synth-model from config.json.")
     voices, _ = voice_configuration(args, config, language_settings)
     return config, backend, "+".join(voices), language_settings
 
@@ -211,8 +211,9 @@ def overlap_summary(records: list[dict], speed: float, threshold: float) -> dict
 def synthesis_options(backend_class: type, raw_options: list[str]) -> dict:
     settings = {name: spec.default for name, spec in backend_class.options.items()}
     settings.update(parse_options(raw_options, backend_class.options))
-    if any(settings.get(key, 0) < 0 for key in ("sentence_pause", "clause_pause")):
-        raise ValueError("Pause lengths must be nonnegative.")
+    validator = getattr(backend_class, "validate_options", None)
+    if validator is not None:
+        validator(settings)
     return settings
 
 
@@ -299,7 +300,7 @@ def run_synthesis(args) -> int:
         raise ValueError("Synthesis supports --device cpu or --device cuda.")
     if args.list_backend_options:
         config = model_config("synthesize", args.config_path, synth_model=args.synth_model)
-        backend = get_backend_class("synthesize", config.get("backend"), args.config_path)
+        backend = get_backend_class("synthesize", config.get("backend"), args.config_path, model=config)
         for name, spec in sorted(backend.options.items()):
             print(f"{name}: {describe_type(spec.annotation)}; default={spec.default!r}")
         return 0
@@ -307,6 +308,8 @@ def run_synthesis(args) -> int:
     document = load_transcript(input_path)
     bit_rate, bit_rate_source = narration_bit_rate(document, args.audio_bitrate)
     config, backend_class, voice, language_settings = resolve_synthesis(args, document["language"])
+    print(f"Synthesis: {config['name']} — backend {config['backend']} — language {document['language']} — voice {voice}",
+          file=sys.stderr, flush=True)
     voices, overrides = voice_configuration(args, config, language_settings)
     speaker_numbers = {}
     for segment in document["segments"]:
@@ -354,9 +357,15 @@ def run_synthesis(args) -> int:
                  "runtime": {name: runtime_version(name) for name in backend_class.runtime_distributions},
                  "device": args.device,
                  "language": document["language"],
-                 "phonemizer": language_settings["phonemizer"], "voice": voice,
+                 "phonemizer": language_settings.get("phonemizer"), "voice": voice,
                  "speed": args.speed, "settings": settings, "cache_version": 1}
     signature["backend_configuration"] = backend_class.configuration
+    # Adapters declare additional cache identity without exposing native settings
+    # to the shared timeline code. Existing adapters retain their cache keys.
+    cache_configuration = getattr(backend_class, "cache_configuration", None)
+    if cache_configuration is not None:
+        signature["model_settings"] = cache_configuration()
+        signature["language_settings"] = language_settings
     engine = None
 
     def passage_clip(text: str, passage_voice: str, speed: float, index: int):

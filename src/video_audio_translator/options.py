@@ -15,6 +15,15 @@ class BackendOption:
     target: str
     annotation: object
     default: object
+    minimum: float | None = None
+    maximum: float | None = None
+
+
+def validate_option_range(name: str, value: object, spec: BackendOption) -> None:
+    if spec.minimum is not None and value < spec.minimum:
+        raise ValueError(f"Option {name!r} must be at least {spec.minimum:g}.")
+    if spec.maximum is not None and value > spec.maximum:
+        raise ValueError(f"Option {name!r} must be at most {spec.maximum:g}.")
 
 
 def matches_type(value: object, annotation: object) -> bool:
@@ -81,5 +90,6 @@ def parse_options(raw_options: list[str], specs: dict[str, BackendOption]) -> di
                 f"Option {key!r} requires {describe_type(specs[key].annotation)}, "
                 f"got {text!r}. Use JSON syntax for booleans, numbers, lists and objects."
             )
+        validate_option_range(key, value, specs[key])
         values[key] = value
     return values

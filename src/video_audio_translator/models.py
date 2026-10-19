@@ -28,7 +28,11 @@ def model_config(task: str, config_path: Path | None = None,
     if not isinstance(model, dict):
         raise ValueError(f"Model configuration is missing task {task!r}.")
     if task == "synthesize":
-        name = synth_model or model.get("default_model")
+        routing = model.get("default_models_by_language", {})
+        if not isinstance(routing, dict):
+            raise ValueError("synthesize.default_models_by_language must be an object.")
+        language = normalize_language(target_language) if target_language else None
+        name = synth_model or routing.get(language) or model.get("default_model")
         available = model.get("models", {})
         if name not in available:
             raise ValueError(f"Unknown synthesis model {name!r}. Configured models: {', '.join(available)}.")
@@ -48,6 +52,9 @@ def model_config(task: str, config_path: Path | None = None,
         target = normalize_language(target_language)
         if source == target:
             raise ValueError("Source and target languages are identical; no translation is needed.")
+        from .language_support import check_translation_language
+
+        check_translation_language(model, source, target)
         if "repository_template" in model:
             model["repository"] = model["repository_template"].format(source=source, target=target)
         if "directory_template" in model:
