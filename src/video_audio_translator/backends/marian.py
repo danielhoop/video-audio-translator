@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 
+from ..backend_registry import native_call
 from ..options import BackendOption
+from ..models import model_filenames
 
 
 class MarianBackend:
@@ -17,10 +19,11 @@ class MarianBackend:
         "max_input_tokens": BackendOption("tokenizer", int, 448),
     }
 
-    @staticmethod
-    def validate_model(path: Path) -> None:
-        required = ("config.json", "source.spm", "target.spm",
-                    "vocab.json", "tokenizer_config.json")
+    @classmethod
+    def validate_model(cls, path: Path) -> None:
+        required = [name for name in model_filenames(cls.configuration["model"]) if not name.lower().endswith(".md")]
+        if (path / "model.safetensors").is_file():
+            required = [name for name in required if name != "pytorch_model.bin"]
         missing = [name for name in required if not (path / name).is_file()]
         if not any((path / name).is_file() for name in ("model.safetensors", "pytorch_model.bin")):
             missing.append("model.safetensors or pytorch_model.bin")
@@ -76,7 +79,8 @@ class MarianBackend:
         generate = {name: value for name, value in self.settings.items()
                     if self.options[name].target == "generate"}
         with self.torch.inference_mode():
-            output = self.model.generate(**encoded, do_sample=False, **generate)
+            parameters = native_call(self.configuration, "generate", {"sampling": False}, generate)
+            output = self.model.generate(**encoded, **parameters)
         # A generation reaching its limit without EOS must not silently lose text.
         eos = self.model.config.eos_token_id
         for row in output:

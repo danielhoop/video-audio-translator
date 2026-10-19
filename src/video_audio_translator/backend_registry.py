@@ -1,0 +1,152 @@
+"""Configuration-driven adapter registration and native parameter mappings."""
+
+import importlib
+import inspect
+import json
+import math
+import re
+from importlib.resources import files
+from pathlib import Path
+from typing import Any
+
+from .options import BackendOption, matches_type
+
+
+def read_config(path: Path | None = None) -> dict:
+    text = (path.expanduser().read_text(encoding="utf-8-sig") if path is not None else
+            files("video_audio_translator").joinpath("config.json").read_text(encoding="utf-8"))
+    config = json.loads(text)
+    if not isinstance(config, dict):
+        raise ValueError("config.json must contain a JSON object.")
+    return config
+
+
+def backend_definition(task: str, name: str | None = None, config_path: Path | None = None) -> dict:
+    config = read_config(config_path)
+    entries = config.get("backends", {}).get(task, {})
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError(f"Configure registered backends under backends.{task} in config.json.")
+    if name is None:
+        stage = config.get(task, {})
+        if task == "synthesize":
+            name = stage.get("models", {}).get(stage.get("default_model"), {}).get("backend")
+        else:
+            name = stage.get("backend")
+    entry = entries.get(name)
+    if not isinstance(entry, dict):
+        raise ValueError(f"Unknown {task} backend {name!r}. Registered backends: {', '.join(sorted(entries))}.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise ValueError("Backend names must contain only letters, numbers, underscores or hyphens.")
+    adapter = entry.get("adapter")
+    if not isinstance(adapter, str) or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*", adapter):
+        raise ValueError(f"Backend {name!r} requires adapter 'installed.module:ClassName'.")
+    if entry.get("runtime", "adapter") not in ("ctranslate2", "pytorch", "onnxruntime", "adapter", "none"):
+        raise ValueError(f"Invalid runtime for backend {name!r}.")
+    mappings = entry.get("parameter_mappings", {})
+    if not isinstance(mappings, dict):
+        raise ValueError("parameter_mappings must be an object keyed by native operation.")
+    for operation, mapping in mappings.items():
+        if not isinstance(mapping, dict):
+            raise ValueError(f"Parameter mapping for {operation!r} must be an object.")
+        for canonical, native in mapping.items():
+            native_name = native.get("name") if isinstance(native, dict) else native
+            if not isinstance(native_name, str) or not native_name.isidentifier():
+                raise ValueError(f"Invalid native parameter for {canonical!r}.")
+            if isinstance(native, dict) and native.get("transform", "identity") not in ("identity", "reciprocal"):
+                raise ValueError("Parameter transforms support only identity and reciprocal.")
+    return {**entry, "name": name, "task": task}
+
+
+def backend_dependencies(definition: dict) -> dict:
+    dependencies = definition.get("dependencies", {})
+    if not isinstance(dependencies, dict):
+        raise ValueError("Backend dependencies must map distribution names to module/requirement objects.")
+    result = {}
+    for name, entry in dependencies.items():
+        if (not isinstance(entry, dict) or not isinstance(entry.get("module"), str)
+                or not isinstance(entry.get("requirement"), str)):
+            raise ValueError(f"Invalid dependency declaration for {name!r}.")
+        result[name] = (entry["module"], entry["requirement"])
+    return result
+
+
+def option_type(name: str):
+    types = {"int": int, "float": float, "bool": bool, "str": str, "dict": dict, "any": Any}
+    if name in types:
+        return types[name]
+    if isinstance(name, str) and name.startswith("list[") and name.endswith("]"):
+        return list[option_type(name[5:-1])]
+    raise ValueError(f"Unsupported backend option type {name!r}.")
+
+
+def configured_options(definition: dict, fallback: dict | None = None) -> dict:
+    options = definition.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError("Backend options must be a JSON object.")
+    result = dict(fallback or {})
+    for name, entry in options.items():
+        if not isinstance(entry, dict) or not name.isidentifier():
+            raise ValueError(f"Invalid backend option declaration {name!r}.")
+        annotation = option_type(entry.get("type"))
+        default = entry.get("default", result[name].default if name in result else None)
+        if default is None and name in result and result[name].default is not None:
+            default = result[name].default
+        if default is not None and not matches_type(default, annotation):
+            if name in result:
+                default = result[name].default
+            else:
+                raise ValueError(f"Invalid default for backend option {name!r}.")
+        target = entry.get("target")
+        if not isinstance(target, str) or not target:
+            raise ValueError(f"Backend option {name!r} requires a target operation.")
+        result[name] = BackendOption(target, annotation, default)
+    return result
+
+
+def backend_class(task: str, name: str | None = None, config_path: Path | None = None, *,
+                  model: dict | None = None) -> type:
+    definition = backend_definition(task, name, config_path)
+    if model is not None:
+        definition["model"] = dict(model)
+    module, class_name = definition["adapter"].split(":")
+    adapter = getattr(importlib.import_module(module), class_name, None)
+    if not inspect.isclass(adapter):
+        raise ValueError(f"Registered adapter is not a class: {definition['adapter']}")
+    methods = {"transcribe": ("configure", "validate", "transcribe"),
+               "translate": ("validate_model", "token_count", "translate_batch"),
+               "synthesize": ("synthesize",)}
+    for method in methods[task]:
+        if not callable(getattr(adapter, method, None)):
+            raise ValueError(f"Adapter {definition['adapter']} must implement {method}().")
+    attributes = {"configuration": definition, "name": definition["name"],
+                  "dependencies": backend_dependencies(definition),
+                  "runtime_distributions": tuple(definition.get("runtime_distributions", ())) }
+    if "options" in definition:
+        attributes["options"] = configured_options(definition, getattr(adapter, "options", {}))
+    return type(f"Configured{class_name}", (adapter,), attributes)
+
+
+def mapped_parameters(definition: dict, operation: str, values: dict) -> dict:
+    mapping = definition.get("parameter_mappings", {}).get(operation, {})
+    result = {}
+    for canonical, value in values.items():
+        native = mapping.get(canonical, canonical)
+        if isinstance(native, dict):
+            if native.get("transform") == "reciprocal":
+                if type(value) not in (int, float) or not math.isfinite(value) or value == 0:
+                    raise ValueError(f"Cannot invert parameter {canonical!r}.")
+                value = 1 / value
+            native = native["name"]
+        if native in result:
+            raise ValueError(f"Parameter mapping produces duplicate native argument {native!r}.")
+        result[native] = value
+    return result
+
+
+def native_call(definition: dict, operation: str, controls: dict, extras: dict) -> dict:
+    """Keep application controls separate from native engine-specific options."""
+    mapped = mapped_parameters(definition, operation, controls)
+    duplicates = mapped.keys() & extras.keys()
+    if duplicates:
+        raise ValueError(f"Backend options cannot override application controls: {', '.join(sorted(duplicates))}.")
+    return {**mapped, **extras}

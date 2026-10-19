@@ -2,20 +2,13 @@
 
 from pathlib import Path
 
+from ..backend_registry import native_call
 from ..options import BackendOption
 
 
 class KokoroBackend:
     sample_rate = 24000
-    runtime_distributions = ("kokoro-onnx", "onnxruntime", "espeakng-loader", "phonemizer")
-    dependencies = {
-        "av": ("av", "av>=11"),
-        "kokoro-onnx": ("kokoro_onnx", "kokoro-onnx==0.6.1"),
-        "onnxruntime": ("onnxruntime", "onnxruntime>=1.20.1"),
-        "numpy": ("numpy", "numpy>=2.0.2"),
-        "espeakng-loader": ("espeakng_loader", "espeakng-loader>=0.2.4"),
-        "phonemizer": ("phonemizer", "phonemizer>=3.4.0"),
-    }
+    # Compiled fallbacks; valid config.json entries override these defaults.
     options = {
         "trim": BackendOption("create", bool, True),
         "sentence_pause": BackendOption("create", float, 0.25),
@@ -44,19 +37,22 @@ class KokoroBackend:
         if voice not in self.engine.voices:
             raise ValueError(f"Voice {voice!r} is not in the local Kokoro voice pack.")
         self.voice = voice
-        self.language = language["phonemizer"]
-        if self.language == "en-us" and voice.startswith(("bm_", "bf_")):
-            self.language = "en-gb"
+        self.base_language = language["phonemizer"]
         self.speed = speed
         self.settings = settings
 
-    def synthesize(self, text: str):
-        audio, sample_rate = self.engine.create(text, voice=self.voice, speed=self.speed,
-                                                lang=self.language, **self.settings)
+    def synthesize(self, text: str, *, voice: str | None = None, speed: float | None = None):
+        selected = voice or self.voice
+        if selected not in self.engine.voices:
+            raise ValueError(f"Voice {selected!r} is not in the local Kokoro voice pack.")
+        language = ("en-gb" if self.base_language == "en-us" and selected.startswith(("bm_", "bf_"))
+                    else self.base_language)
+        parameters = native_call(self.configuration, "create",
+                                 {"text": text, "voice": selected, "speed": self.speed if speed is None else speed,
+                                  "language": language}, self.settings)
+        audio, sample_rate = self.engine.create(**parameters)
         if sample_rate != self.sample_rate:
             raise ValueError(f"Unexpected Kokoro sample rate: {sample_rate}")
         return audio
 
 
-# Register future synthesis backends here; model config selects the adapter.
-SYNTHESIS_BACKENDS = {"kokoro-onnx": KokoroBackend}

@@ -1,0 +1,616 @@
+{
+  "defaults": {
+    "diarize": {
+      "input": null,
+      "output": null,
+      "media": null,
+      "audio-stream": null,
+      "config": null,
+      "overwrite": null,
+      "verbose": false,
+      "diarization-model-path": null,
+      "diarization-runtime-path": null,
+      "diarization-device": "cuda",
+      "auto-install": null,
+      "pause-on-error": "auto",
+      "device": null
+    },
+    "list-audio-tracks": {
+      "input": null,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto",
+      "config": null
+    },
+    "mux": {
+      "input": null,
+      "audio": null,
+      "output": null,
+      "language": "en",
+      "audio-stream": null,
+      "overwrite": null,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto",
+      "config": null
+    },
+    "check-gpu": {
+      "device-index": 0,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto",
+      "config": null
+    },
+    "transcribe": {
+      "backend": null,
+      "list-backends": false,
+      "model-path": null,
+      "config": null,
+      "input": null,
+      "output": null,
+      "source-language": "auto",
+      "device": "cuda",
+      "compute-type": "auto",
+      "audio-stream": 0,
+      "vad": true,
+      "initial-prompt": null,
+      "diarize": false,
+      "diarization-model-path": null,
+      "diarization-runtime-path": null,
+      "diarization-device": "cuda",
+      "multilingual-source": false,
+      "language-confidence-threshold": 0.85,
+      "resume": true,
+      "backend-option": [],
+      "list-backend-options": false,
+      "overwrite": null,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto",
+      "give-transcription-details": false
+    },
+    "translate": {
+      "backend": null,
+      "list-backends": false,
+      "input": null,
+      "output": null,
+      "model-path": null,
+      "config": null,
+      "source-language": null,
+      "target-language": null,
+      "device": "cpu",
+      "batch-size": 4,
+      "resume": true,
+      "backend-option": [],
+      "list-backend-options": false,
+      "overwrite": null,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto"
+    },
+    "synthesize": {
+      "list-backends": false,
+      "input": null,
+      "output": null,
+      "synth-model": null,
+      "voice": null,
+      "speaker-voice": [],
+      "model-path": null,
+      "config": null,
+      "device": "cuda",
+      "speed": 1.0,
+      "auto-speedup": false,
+      "retry-speedup": false,
+      "audio-bitrate": null,
+      "timing": "aligned",
+      "max-segments": null,
+      "max-drift": 3.0,
+      "overlap-threshold": 0.05,
+      "resume": true,
+      "backend-option": [],
+      "list-backend-options": false,
+      "overwrite": null,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto"
+    },
+    "run": {
+      "transcription-output": null,
+      "transcription-model-path": null,
+      "transcription-backend": null,
+      "translation-backend": null,
+      "translation-model-path": null,
+      "synthesis-model-path": null,
+      "speech-output": null,
+      "video-output": null,
+      "skip": [],
+      "synthesis-timing": null,
+      "translation-device": null,
+      "synthesis-device": null,
+      "transcription-backend-option": null,
+      "translation-backend-option": null,
+      "synthesis-backend-option": null,
+      "device": null,
+      "transcription-device": null
+    },
+    "sync-srt-to-json": {
+      "input": null,
+      "transcript": null,
+      "output": null,
+      "overwrite": null,
+      "verbose": false,
+      "pause-on-error": "auto",
+      "config": null
+    },
+    "review-transcript": {
+      "input": null,
+      "output": null,
+      "overwrite": null,
+      "verbose": false,
+      "pause-on-error": "auto",
+      "config": null
+    }
+  },
+  "backends": {
+    "transcribe": {
+      "faster-whisper": {
+        "adapter": "video_audio_translator.backends.faster_whisper:FasterWhisperBackend",
+        "runtime": "ctranslate2",
+        "version_distribution": "faster-whisper",
+        "runtime_distributions": [
+          "faster-whisper",
+          "ctranslate2",
+          "av",
+          "tokenizers"
+        ],
+        "dependencies": {
+          "faster-whisper": {
+            "module": "faster_whisper",
+            "requirement": "faster-whisper==1.2.1"
+          },
+          "ctranslate2": {
+            "module": "ctranslate2",
+            "requirement": "ctranslate2>=4,<5"
+          },
+          "av": {
+            "module": "av",
+            "requirement": "av>=11"
+          },
+          "numpy": {
+            "module": "numpy",
+            "requirement": "numpy"
+          },
+          "onnxruntime": {
+            "module": "onnxruntime",
+            "requirement": "onnxruntime>=1.14,<2"
+          },
+          "tokenizers": {
+            "module": "tokenizers",
+            "requirement": "tokenizers>=0.13,<1"
+          },
+          "huggingface-hub": {
+            "module": "huggingface_hub",
+            "requirement": "huggingface-hub>=0.21"
+          },
+          "tqdm": {
+            "module": "tqdm",
+            "requirement": "tqdm>=4.23"
+          },
+          "PyYAML": {
+            "module": "yaml",
+            "requirement": "PyYAML>=5.3"
+          }
+        },
+        "parameter_mappings": {
+          "transcribe": {
+            "language": "language",
+            "task": "task",
+            "vad": "vad_filter",
+            "initial_prompt": "initial_prompt",
+            "word_timestamps": "word_timestamps",
+            "without_timestamps": "without_timestamps",
+            "multilingual_source": "multilingual"
+          }
+        },
+        "model": {
+          "repository": "Systran/faster-whisper-large-v3",
+          "revision": "main",
+          "directory": "models/faster-whisper-large-v3",
+          "files": [
+            {
+              "name": "README.md",
+              "url": "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/README.md?download=true"
+            },
+            {
+              "name": "config.json",
+              "url": "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/config.json?download=true"
+            },
+            {
+              "name": "model.bin",
+              "url": "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/model.bin?download=true"
+            },
+            {
+              "name": "preprocessor_config.json",
+              "url": "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/preprocessor_config.json?download=true"
+            },
+            {
+              "name": "tokenizer.json",
+              "url": "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/tokenizer.json?download=true"
+            },
+            {
+              "name": "vocabulary.json",
+              "url": "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/vocabulary.json?download=true"
+            }
+          ]
+        }
+      }
+    },
+    "translate": {
+      "marian": {
+        "adapter": "video_audio_translator.backends.marian:MarianBackend",
+        "runtime": "pytorch",
+        "version_distribution": "transformers",
+        "runtime_distributions": [
+          "torch",
+          "transformers",
+          "sentencepiece",
+          "sacremoses"
+        ],
+        "dependencies": {
+          "torch": {
+            "module": "torch",
+            "requirement": "torch>=2.6,<3"
+          },
+          "transformers": {
+            "module": "transformers",
+            "requirement": "transformers>=4.50,<5"
+          },
+          "sentencepiece": {
+            "module": "sentencepiece",
+            "requirement": "sentencepiece>=0.2,<1"
+          },
+          "sacremoses": {
+            "module": "sacremoses",
+            "requirement": "sacremoses>=0.1,<1"
+          }
+        },
+        "parameter_mappings": {
+          "generate": {
+            "sampling": "do_sample"
+          }
+        },
+        "options": {
+          "num_beams": {
+            "target": "generate",
+            "type": "int",
+            "default": 4
+          },
+          "max_new_tokens": {
+            "target": "generate",
+            "type": "int",
+            "default": 256
+          },
+          "length_penalty": {
+            "target": "generate",
+            "type": "float",
+            "default": 1.0
+          },
+          "no_repeat_ngram_size": {
+            "target": "generate",
+            "type": "int",
+            "default": 0
+          },
+          "early_stopping": {
+            "target": "generate",
+            "type": "bool",
+            "default": true
+          },
+          "max_input_tokens": {
+            "target": "tokenizer",
+            "type": "int",
+            "default": 448
+          }
+        },
+        "model": {
+          "repository_template": "Helsinki-NLP/opus-mt-{source}-{target}",
+          "revision": "main",
+          "directory_template": "models/opus-mt-{source}-{target}",
+          "language_pairs": {
+            "en-fr": {
+              "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+              "target_prefix": ">>fr<< "
+            },
+            "en-es": {
+              "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+              "target_prefix": ">>es<< "
+            },
+            "en-pt": {
+              "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+              "target_prefix": ">>pt<< "
+            },
+            "en-it": {
+              "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+              "target_prefix": ">>it<< "
+            },
+            "en-rm": {
+              "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
+              "target_prefix": ">>rm<< "
+            },
+            "en-ro": {
+              "repository": "Helsinki-NLP/opus-mt-en-roa",
+              "target_prefix": ">>ron<< "
+            },
+            "en-ca": {
+              "repository": "Helsinki-NLP/opus-mt-en-roa",
+              "target_prefix": ">>cat<< "
+            },
+            "en-gl": {
+              "repository": "Helsinki-NLP/opus-mt-en-roa",
+              "target_prefix": ">>glg<< "
+            },
+            "en-oc": {
+              "repository": "Helsinki-NLP/opus-mt-en-roa",
+              "target_prefix": ">>oci<< "
+            },
+            "en-vec": {
+              "repository": "Helsinki-NLP/opus-mt-en-roa",
+              "target_prefix": ">>vec<< "
+            },
+            "en-wa": {
+              "repository": "Helsinki-NLP/opus-mt-en-roa",
+              "target_prefix": ">>wln<< "
+            },
+            "fr-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "es-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "pt-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "it-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "rm-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "ro-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "ca-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "gl-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "oc-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "vec-en": {
+              "repository": "Helsinki-NLP/opus-mt-ROMANCE-en"
+            },
+            "mul-en": {
+              "repository": "Helsinki-NLP/opus-mt-mul-en"
+            }
+          },
+          "files": [
+            {
+              "name": "README.md",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/README.md?download=true"
+            },
+            {
+              "name": "config.json",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/config.json?download=true"
+            },
+            {
+              "name": "generation_config.json",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/generation_config.json?download=true"
+            },
+            {
+              "name": "tokenizer_config.json",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/tokenizer_config.json?download=true"
+            },
+            {
+              "name": "source.spm",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/source.spm?download=true"
+            },
+            {
+              "name": "target.spm",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/target.spm?download=true"
+            },
+            {
+              "name": "vocab.json",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/vocab.json?download=true"
+            },
+            {
+              "name": "pytorch_model.bin",
+              "url": "https://huggingface.co/{repository}/resolve/{revision}/pytorch_model.bin?download=true"
+            }
+          ]
+        }
+      }
+    },
+    "synthesize": {
+      "kokoro-onnx": {
+        "adapter": "video_audio_translator.backends.kokoro:KokoroBackend",
+        "runtime": "onnxruntime",
+        "version_distribution": "kokoro-onnx",
+        "runtime_distributions": [
+          "kokoro-onnx",
+          "onnxruntime",
+          "espeakng-loader",
+          "phonemizer"
+        ],
+        "dependencies": {
+          "av": {
+            "module": "av",
+            "requirement": "av>=11"
+          },
+          "kokoro-onnx": {
+            "module": "kokoro_onnx",
+            "requirement": "kokoro-onnx==0.6.1"
+          },
+          "onnxruntime": {
+            "module": "onnxruntime",
+            "requirement": "onnxruntime>=1.20.1"
+          },
+          "numpy": {
+            "module": "numpy",
+            "requirement": "numpy>=2.0.2"
+          },
+          "espeakng-loader": {
+            "module": "espeakng_loader",
+            "requirement": "espeakng-loader>=0.2.4"
+          },
+          "phonemizer": {
+            "module": "phonemizer",
+            "requirement": "phonemizer>=3.4.0"
+          }
+        },
+        "parameter_mappings": {
+          "create": {
+            "text": "text",
+            "voice": "voice",
+            "speed": "speed",
+            "language": "lang"
+          }
+        },
+        "options": {
+          "trim": {
+            "target": "create",
+            "type": "bool",
+            "default": true
+          },
+          "sentence_pause": {
+            "target": "create",
+            "type": "float",
+            "default": 0.25
+          },
+          "clause_pause": {
+            "target": "create",
+            "type": "float",
+            "default": 0.1
+          },
+          "continuous": {
+            "target": "create",
+            "type": "bool",
+            "default": false
+          }
+        }
+      }
+    }
+  },
+  "transcribe": {
+    "backend": "faster-whisper"
+  },
+  "diarize": {
+    "backend": "nemo-speech-cpp",
+    "repository": "nvidia/Nemotron-3-Diarization",
+    "revision": "f667ed73aee57d40cc39428eb768b4fd87a0a29e",
+    "directory": "models/nemotron-3-diarization",
+    "files": [
+      {
+        "name": "Nemotron-3-Diarization.q8_0.gguf",
+        "url": "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/f667ed73aee57d40cc39428eb768b4fd87a0a29e/Nemotron-3-Diarization.q8_0.gguf?download=true"
+      }
+    ],
+    "runtime_version": "0.2.0",
+    "runtime_directory": "models/runtimes"
+  },
+  "synthesize": {
+    "default_model": "kokoro",
+    "models": {
+      "kokoro": {
+        "backend": "kokoro-onnx",
+        "repository": "hexgrad/Kokoro-82M",
+        "revision": "model-files-v1.1",
+        "directory": "models/kokoro-82m",
+        "files": [
+          {
+            "name": "kokoro-v1.0.onnx",
+            "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx"
+          },
+          {
+            "name": "voices-v1.0.bin",
+            "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
+          }
+        ],
+        "voice_aliases": {
+          "liam": "am_liam",
+          "michael": "am_michael"
+        },
+        "voice_ids": ["af_heart","af_alloy","af_aoede","af_bella","af_jessica","af_kore","af_nicole","af_nova","af_river","af_sarah","af_sky","am_adam","am_echo","am_eric","am_fenrir","am_liam","am_michael","am_onyx","am_puck","am_santa","bf_alice","bf_emma","bf_isabella","bf_lily","bm_daniel","bm_fable","bm_george","bm_lewis","ef_dora","em_alex","em_santa","ff_siwis","hf_alpha","hf_beta","hm_omega","hm_psi","if_sara","im_nicola","pf_dora","pm_alex","pm_santa"],
+        "languages": {
+          "en": {
+            "phonemizer": "en-us",
+            "voice_prefixes": ["am_","af_","bm_","bf_"],
+            "voice_ids": ["af_heart","af_alloy","af_aoede","af_bella","af_jessica","af_kore","af_nicole","af_nova","af_river","af_sarah","af_sky","am_adam","am_echo","am_eric","am_fenrir","am_liam","am_michael","am_onyx","am_puck","am_santa","bf_alice","bf_emma","bf_isabella","bf_lily","bm_daniel","bm_fable","bm_george","bm_lewis"],
+            "default_voice_ids": [
+			  "am_liam","am_fenrir","am_eric","am_michael","am_echo","am_adam","am_puck","am_onyx",
+			  "af_heart","af_aoede","af_sarah","af_alloy","af_jessica","af_bella","af_kore","af_nova","af_river","af_sky"]
+          },
+          "en-us": {
+            "phonemizer": "en-us",
+            "voice_prefixes": ["am_","af_"],
+            "voice_ids": ["af_heart","af_alloy","af_aoede","af_bella","af_jessica","af_kore","af_nicole","af_nova","af_river","af_sarah","af_sky","am_adam","am_echo","am_eric","am_fenrir","am_liam","am_michael","am_onyx","am_puck","am_santa"],
+            "default_voice_ids": [
+			  "am_liam","am_fenrir","am_eric","am_michael","am_echo","am_adam","am_puck","am_onyx",
+			  "af_heart","af_aoede","af_sarah","af_alloy","af_jessica","af_bella","af_kore","af_nova","af_river","af_sky"]
+          },
+          "en-gb": {
+            "phonemizer": "en-gb",
+            "voice_prefixes": ["bm_","bf_"],
+            "voice_ids": ["bf_alice","bf_emma","bf_isabella","bf_lily","bm_daniel","bm_fable","bm_george","bm_lewis"],
+            "default_voice_ids": ["bm_george"]
+          },
+          "es": {
+            "phonemizer": "es",
+            "voice_prefixes": ["em_","ef_"],
+            "voice_ids": ["ef_dora","em_alex","em_santa"],
+            "default_voice_ids": ["em_alex", "ef_dora", "em_santa"]
+          },
+          "fr": {
+            "phonemizer": "fr-fr",
+            "voice_prefixes": ["ff_"],
+            "voice_ids": ["ff_siwis"],
+            "default_voice_ids": ["ff_siwis"]
+          },
+          "it": {
+            "phonemizer": "it",
+            "voice_prefixes": ["im_","if_"],
+            "voice_ids": ["if_sara","im_nicola"],
+            "default_voice_ids": ["im_nicola"]
+          },
+          "pt-br": {
+            "phonemizer": "pt-br",
+            "voice_prefixes": ["pm_","pf_"],
+            "voice_ids": ["pf_dora","pm_alex","pm_santa"],
+            "default_voice_ids": ["pm_alex"]
+          },
+          "hi": {
+            "phonemizer": "hi",
+            "voice_prefixes": ["hm_","hf_"],
+            "voice_ids": ["hf_alpha","hf_beta","hm_omega","hm_psi"],
+            "default_voice_ids": ["hm_omega"]
+          }
+        }
+      }
+    }
+  },
+  "translate": {
+    "backend": "marian"
+  },
+  "transcript-review": {
+    "lookback-seconds": 20.0,
+    "minimum-matching-words": 8,
+    "zero-duration-word-fraction": 0.5,
+    "minimum-zero-duration-words": 3,
+    "repetition-word-coverage": 0.6,
+    "repetition-similarity": 0.85,
+    "removal-zero-duration-word-fraction": 0.8,
+    "low-word-probability": 0.2,
+    "removal-low-probability-word-fraction": 0.5,
+    "auto-remove-repetitions": true
+  }
+}

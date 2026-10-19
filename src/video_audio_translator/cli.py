@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import math
 import re
 import sys
 import time
@@ -11,7 +12,8 @@ from pathlib import Path
 
 from . import __version__
 from .options import describe_type, parse_options
-from .output import check_outputs, output_paths, write_outputs
+from .output import OperationCancelled, check_outputs, default_transcription_output, output_paths, write_outputs
+from .gpu_errors import failure_message, gpu_call, print_cpu_fallback
 
 
 def boolean_argument(value: str) -> bool:
@@ -45,22 +47,70 @@ def add_dependency_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Pause errors in interactive terminals (default: auto); never disables pauses.")
 
 
-def build_parser() -> argparse.ArgumentParser:
+def add_diarization_arguments(parser: argparse.ArgumentParser, *, standalone: bool = False) -> None:
+    if not standalone:
+        parser.add_argument("--diarize", action="store_true", help="Detect speakers locally with Nemotron (default: disabled).")
+    parser.add_argument("--diarization-model-path", type=Path, help="Local Nemotron GGUF model directory.")
+    parser.add_argument("--diarization-runtime-path", type=Path, help="Path to an existing nemo-speech executable.")
+    parser.add_argument("--diarization-device", choices=["cpu", "cuda"], default="cuda",
+                        help="Speaker detection device (default: cuda; no silent CPU fallback).")
+
+
+def add_multilingual_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--multilingual-source", action="store_true",
+                        help="Transcribe mixed-language input and tag segments using local text language detection (default: disabled).")
+    parser.add_argument("--language-confidence-threshold", type=float, default=0.85,
+                        help="Only switch a segment away from the overall source language above this confidence (default: 0.85).")
+
+
+def build_parser(config_path: Path | None = None, *, use_config_defaults: bool = True,
+                 invocation: list[str] | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Transcribe, translate, synthesize narration and assemble translated videos locally.")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
+    validate_config = commands.add_parser("validate-config", help="Validate configured synthesis voice catalogs.")
+    validate_config.add_argument("--config", dest="config_path", type=Path,
+                                 help="Application configuration JSON (default: packaged config.json).")
+    validate_config.add_argument("--verbose", action="store_true")
+    validate_config.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
+    review = commands.add_parser("review-transcript", help="Report suspicious transcript segments in SRT style.")
+    review.add_argument("--input", type=Path, required=True, help="Transcript JSON; never modified.")
+    review.add_argument("--output", type=Path, help="Optional review report file; default: console.")
+    review.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    review.add_argument("--verbose", action="store_true")
+    review.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
+    sync = commands.add_parser("sync-srt-to-json", help="Import edited subtitles into a transcript JSON.")
+    sync.add_argument("--input", type=Path, required=True, help="Edited SRT file.")
+    sync.add_argument("--transcript", type=Path, help="Original JSON; default: the SRT path with .json suffix.")
+    sync.add_argument("--output", type=Path, help="JSON output; default: update the input transcript JSON in place.")
+    sync.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    sync.add_argument("--verbose", action="store_true")
+    sync.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
+    diarize = commands.add_parser("diarize", help="Add speaker numbers to an existing transcript using its original media.")
+    diarize.add_argument("--input", type=Path, required=True, help="Completed source transcription JSON.")
+    diarize.add_argument("--output", type=Path, help="JSON/SRT output; default: <input-stem>.diarized.json")
+    diarize.add_argument("--media", type=Path, help="Override the original media path stored in the transcript.")
+    diarize.add_argument("--audio-stream", type=int, help="Override the source audio track stored in the transcript.")
+    diarize.add_argument("--config", dest="config_path", type=Path)
+    diarize.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    diarize.add_argument("--verbose", action="store_true")
+    add_diarization_arguments(diarize, standalone=True)
+    diarize.add_argument("--device", choices=["cpu", "cuda"],
+                         help="Speaker detection device; --diarization-device takes precedence.")
+    add_dependency_arguments(diarize)
     tracks = commands.add_parser("list-audio-tracks", help="List audio track numbers, languages and codecs.")
     tracks.add_argument("--input", type=Path, required=True)
     tracks.add_argument("--verbose", action="store_true")
     add_dependency_arguments(tracks)
-    mux = commands.add_parser("mux", help="Copy original video and replace all audio with AAC narration.")
+    mux = commands.add_parser("mux", help="Copy original video and replace the selected audio track with AAC narration.")
     mux.add_argument("--input", type=Path, required=True, help="Original video file.")
     mux.add_argument("--audio", type=Path, required=True, help="Synthesized AAC/M4A narration.")
     mux.add_argument("--output", type=Path, help="MP4 path; default: <audio-folder>/<video-stem>.<language>.mp4")
     mux.add_argument("--language", default="en", help="Narration language (default: en).")
-    mux.add_argument("--audio-stream", type=int, default=0,
-                     help="Original zero-based audio track used for timing alignment (default: 0).")
-    mux.add_argument("--overwrite", action="store_true")
+    mux.add_argument("--audio-stream", type=int,
+                     help="Original zero-based audio track to replace and align to. "
+                          "Default: source.audio_stream from the narration JSON report, otherwise 0.")
+    mux.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     mux.add_argument("--verbose", action="store_true")
     add_dependency_arguments(mux)
     gpu = commands.add_parser("check-gpu", help="Check CUDA devices and runtime libraries without loading a model.")
@@ -68,14 +118,16 @@ def build_parser() -> argparse.ArgumentParser:
     gpu.add_argument("--verbose", action="store_true")
     add_dependency_arguments(gpu)
     transcribe = commands.add_parser("transcribe", help="Transcribe audio/video locally; write JSON and SRT.")
-    transcribe.add_argument("--backend", choices=["faster-whisper"], default="faster-whisper")
+    transcribe.add_argument("--backend", help="Registered transcription backend; default from config.json.")
+    transcribe.add_argument("--list-backends", action="store_true", help="List registered transcription backends and exit.")
     transcribe.add_argument("--model-path", type=Path,
-                            help="Local CTranslate2 model directory (default from model config).")
-    transcribe.add_argument("--models-config", type=Path, help="Override the packaged default_models.json.")
+                            help="Local transcription model directory (default from config.json).")
+    transcribe.add_argument("--config", dest="config_path", type=Path, help="Override the packaged config.json.")
     transcribe.add_argument("--input", type=Path, help="Input video or audio file.")
     transcribe.add_argument("--output", type=Path,
-                            help="JSON or SRT path; writes both siblings. Default: <input-folder>/generated/<input-stem>.<language>.json")
-    transcribe.add_argument("--language", default="de", help="Source language code or auto (default: de).")
+                            help="JSON or SRT path; writes both siblings. Default: <input-folder>/<input-stem>_generated/<input-stem>.<language>.json")
+    transcribe.add_argument("--source-language", "--language", dest="language", default="auto",
+                            help="Source language code or auto (default: auto); --language is a compatibility alias.")
     transcribe.add_argument("--device", choices=["cpu", "cuda"], default="cuda",
                             help="Transcription device (default: cuda).")
     transcribe.add_argument("--compute-type", default="auto",
@@ -87,25 +139,31 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--vad", action=argparse.BooleanOptionalAction, default=True,
                             help="Detect speech and skip nonspeech regions (enabled by default).")
     transcribe.add_argument("--initial-prompt", help="Optional source-language names or vocabulary hints.")
+    add_diarization_arguments(transcribe)
+    add_multilingual_arguments(transcribe)
     transcribe.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                             help="Resume a matching partial transcription with 30s overlap (default: enabled).")
     transcribe.add_argument("--backend-option", action="append", default=[], metavar="KEY=VALUE",
                             help="Repeatable typed backend option; JSON values or plain strings.")
     transcribe.add_argument("--list-backend-options", action="store_true",
                             help="List supported backend options and exit without loading a model.")
-    transcribe.add_argument("--overwrite", action="store_true", help="Replace both existing output files.")
+    transcribe.add_argument("--give-transcription-details", action="store_true",
+                            help="Include word timings/probabilities and recognition metrics in JSON (default: disabled).")
+    transcribe.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false", help="Replace both existing output files.")
     transcribe.add_argument("--verbose", action="store_true", help="Enable debug logs and error tracebacks.")
     add_dependency_arguments(transcribe)
     translate = commands.add_parser("translate", help="Translate a JSON transcript locally.")
-    translate.add_argument("--backend", choices=["marian"], default="marian")
+    translate.add_argument("--backend", help="Registered translation backend; default from config.json.")
+    translate.add_argument("--list-backends", action="store_true", help="List registered translation backends and exit.")
     translate.add_argument("--input", type=Path, help="JSON transcript produced by transcribe.")
     translate.add_argument("--output", type=Path,
                            help="Output base, JSON or SRT path. Default: <input-folder>/<stem>.<target-language>.json")
     translate.add_argument("--model-path", type=Path,
-                           help="Local Marian model directory (default from model config).")
-    translate.add_argument("--models-config", type=Path, help="Override the packaged default_models.json.")
+                           help="Local translation model directory (default from config.json).")
+    translate.add_argument("--config", dest="config_path", type=Path, help="Override the packaged config.json.")
     translate.add_argument("--source-language", help="Optional assertion; otherwise read from the transcript.")
-    translate.add_argument("--target-language", default="en", help="Target language code (default: en).")
+    translate.add_argument("--target-language",
+                           help="Required output language code; no default or automatic target selection.")
     translate.add_argument("--device", type=str.lower, default="cpu",
                            help="Translation device: cpu (default) or cuda.")
     translate.add_argument("--batch-size", type=int, default=4)
@@ -113,58 +171,85 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Reuse completed batches from a matching translation checkpoint (default: enabled).")
     translate.add_argument("--backend-option", action="append", default=[], metavar="KEY=VALUE")
     translate.add_argument("--list-backend-options", action="store_true")
-    translate.add_argument("--overwrite", action="store_true")
+    translate.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     translate.add_argument("--verbose", action="store_true")
     add_dependency_arguments(translate)
     synthesize = commands.add_parser("synthesize", help="Generate local voice-only narration from a timed JSON transcript.")
+    synthesize.add_argument("--list-backends", action="store_true", help="List registered synthesis backends and exit.")
     synthesize.add_argument("--input", type=Path)
     synthesize.add_argument("--output", type=Path, help="M4A or base path; saves AAC/M4A plus a JSON timing report beside the input by default.")
     synthesize.add_argument("--synth-model", help="Configured synthesis model (default: kokoro).")
-    synthesize.add_argument("--voice", help="Voice ID or alias; English default: am_liam (liam).")
+    synthesize.add_argument("--voice", help="Comma-separated voice IDs/aliases, cycled by speaker number; English default: liam.")
+    synthesize.add_argument("--speaker-voice", action="append", default=[], metavar="NUMBER=VOICE",
+                            help="Override one speaker's voice; repeat for multiple speakers.")
     synthesize.add_argument("--model-path", type=Path)
-    synthesize.add_argument("--models-config", type=Path)
+    synthesize.add_argument("--config", dest="config_path", type=Path)
     synthesize.add_argument("--device", type=str.lower, default="cuda", help="cuda (default) or cpu.")
     synthesize.add_argument("--speed", type=float, default=1.0)
+    synthesize.add_argument("--auto-speedup", nargs="?", const=True, default=False,
+                            type=boolean_argument, metavar="true|false",
+                            help="Regenerate overrunning passages at a higher speed (aligned timing only; default: false).")
+    synthesize.add_argument("--retry-speedup", nargs="?", const=True, default=False,
+                            type=boolean_argument, metavar="true|false",
+                            help="Allow up to three speed adjustments per passage; requires --auto-speedup (default: false).")
     add_audio_bitrate_argument(synthesize)
     synthesize.add_argument("--timing", choices=["aligned", "sequential"], default="aligned")
     synthesize.add_argument("--max-segments", type=int, help="Preview the first N input segments.")
     synthesize.add_argument("--max-drift", type=float, default=3.0, help="Warn beyond this many seconds of timing drift.")
+    synthesize.add_argument("--overlap-threshold", type=float, default=0.05,
+                            help="Warn if the share of generated speech overrunning the next source start "
+                                 "exceeds this fraction, from 0 to 1 (default: 0.05).")
     synthesize.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                             help="Reuse matching cached clips (default: enabled).")
     synthesize.add_argument("--backend-option", action="append", default=[], metavar="KEY=VALUE")
     synthesize.add_argument("--list-backend-options", action="store_true")
-    synthesize.add_argument("--overwrite", action="store_true")
+    synthesize.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     synthesize.add_argument("--verbose", action="store_true")
     add_dependency_arguments(synthesize)
     pipeline = commands.add_parser("run", help="Transcribe, translate, synthesize narration and assemble a translated MP4.")
     pipeline.add_argument("--input", type=Path, required=True)
-    pipeline.add_argument("--source-language", "--language", default="de",
-                          help="Spoken language or auto (default: de).")
+    pipeline.add_argument("--source-language", "--language", default="auto",
+                          help="Spoken language or auto (default: auto).")
     pipeline.add_argument("--target-language", required=True)
     pipeline.add_argument("--output", type=Path, help="Translated output base/JSON/SRT path.")
     pipeline.add_argument("--transcription-output", type=Path, help="Optional intermediate transcript output.")
     pipeline.add_argument("--transcription-model-path", type=Path)
+    pipeline.add_argument("--transcription-backend", help="Registered transcription backend; default from config.json.")
+    pipeline.add_argument("--translation-backend", help="Registered translation backend; default from config.json.")
     pipeline.add_argument("--translation-model-path", type=Path)
     pipeline.add_argument("--synthesis-model-path", type=Path)
     pipeline.add_argument("--speech-output", type=Path, help="Optional narration M4A/base path.")
     pipeline.add_argument("--video-output", type=Path, help="Translated MP4 path; default: beside narration.")
     pipeline.add_argument("--skip", action="append", default=[],
-                          choices=["transcribe", "translate", "synthesize", "mux"], metavar="STAGE",
+                          choices=["validate-config", "transcribe", "translate", "synthesize", "mux"], metavar="STAGE",
                           help="Skip a pipeline stage; repeat for multiple stages. "
-                               "Choices: transcribe, translate, synthesize, mux. "
+                               "Choices: validate-config, transcribe, translate, synthesize, mux. "
                                "Later stages use existing artifacts at configured/default paths.")
     pipeline.add_argument("--synth-model", help="Configured synthesis model (default: kokoro).")
-    pipeline.add_argument("--voice", help="Synthesis voice (English default: am_liam).")
+    pipeline.add_argument("--voice", help="Comma-separated synthesis voices, cycled by speaker number (English default: liam).")
+    pipeline.add_argument("--speaker-voice", action="append", default=[], metavar="NUMBER=VOICE")
+    add_diarization_arguments(pipeline)
+    add_multilingual_arguments(pipeline)
     pipeline.add_argument("--speed", type=float, default=1.0)
+    pipeline.add_argument("--auto-speedup", nargs="?", const=True, default=False,
+                          type=boolean_argument, metavar="true|false",
+                          help="Automatically speed up overrunning synthesis passages (default: false).")
+    pipeline.add_argument("--retry-speedup", nargs="?", const=True, default=False,
+                          type=boolean_argument, metavar="true|false",
+                          help="Allow repeated passage speed adjustments; requires --auto-speedup (default: false).")
     add_audio_bitrate_argument(pipeline)
     pipeline.add_argument("--synthesis-timing", choices=["aligned", "sequential"], default="aligned")
     pipeline.add_argument("--max-segments", type=int, help="Limit synthesis to a preview of N translated segments.")
     pipeline.add_argument("--max-drift", type=float, default=3.0)
+    pipeline.add_argument("--overlap-threshold", type=float, default=0.05,
+                          help="Synthesis overlap warning threshold as a fraction from 0 to 1 (default: 0.05).")
     pipeline.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                           help="Resume transcription/translation checkpoints and reuse synthesis clips (default: enabled).")
-    pipeline.add_argument("--models-config", type=Path)
-    pipeline.add_argument("--device", choices=["cpu", "cuda"], default="cuda",
-                          help="Transcription device (default: cuda).")
+    pipeline.add_argument("--config", dest="config_path", type=Path)
+    pipeline.add_argument("--device", choices=["cpu", "cuda"],
+                          help="Device for all inference stages unless a stage-specific device is given.")
+    pipeline.add_argument("--transcription-device", choices=["cpu", "cuda"], default="cuda",
+                          help="Override --device for transcription (stage default: cuda).")
     pipeline.add_argument("--translation-device", choices=["cpu", "cuda"], default="cpu")
     pipeline.add_argument("--synthesis-device", choices=["cpu", "cuda"], default="cuda",
                           help="Synthesis device (default: cuda).")
@@ -173,17 +258,46 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Zero-based input audio track (default: 0); discover tracks with list-audio-tracks.")
     pipeline.add_argument("--vad", action=argparse.BooleanOptionalAction, default=True)
     pipeline.add_argument("--initial-prompt")
+    pipeline.add_argument("--give-transcription-details", action="store_true")
     pipeline.add_argument("--batch-size", type=int, default=4, help="Translation batch size.")
     pipeline.add_argument("--transcription-backend-option", action="append", default=[], metavar="KEY=VALUE")
     pipeline.add_argument("--translation-backend-option", action="append", default=[], metavar="KEY=VALUE")
     pipeline.add_argument("--synthesis-backend-option", action="append", default=[], metavar="KEY=VALUE")
-    pipeline.add_argument("--overwrite", action="store_true")
+    pipeline.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     pipeline.add_argument("--verbose", action="store_true")
     add_dependency_arguments(pipeline)
+    for child in commands.choices.values():
+        for action in child._actions:
+            if action.dest == "overwrite":
+                action.help = ("Existing outputs: omit to ask interactively; bare flag or true replaces; "
+                               "false aborts on conflicts. Noninteractive runs never prompt.")
+        if not any(action.dest == "config_path" for action in child._actions):
+            child.add_argument("--config", dest="config_path", type=Path,
+                               help="Application configuration JSON (default: packaged config.json).")
+    if use_config_defaults:
+        from .cli_defaults import apply_config_defaults
+
+        apply_config_defaults(parser, config_path, invocation)
     return parser
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.command == "validate-config":
+        from .config_validation import run_config_validation
+
+        return run_config_validation(args.config_path)
+    if args.command == "review-transcript":
+        from .transcript_review import run_review
+
+        return run_review(args)
+    if args.command == "sync-srt-to-json":
+        from .srt_sync import run_sync
+
+        return run_sync(args)
+    if args.command == "diarize":
+        from .diarization import run_diarization
+
+        return run_diarization(args)
     if args.command == "list-audio-tracks":
         from .media import list_audio_tracks
 
@@ -216,14 +330,14 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             print(f"Library directory: {directory}")
         print("Runtime checks passed. Model memory use and full inference have not been checked.")
         return 0
-    from .backends.faster_whisper import FasterWhisperBackend
+    from .backend_registry import backend_class
 
-    backend = FasterWhisperBackend()
+    backend = backend_class("transcribe", args.backend, args.config_path, model=args.resolved_model)()
     if args.list_backend_options:
         for name, spec in sorted(backend.options.items()):
             print(f"{name} ({spec.target}): {describe_type(spec.annotation)}; default={spec.default!r}")
         print("vad_parameters accepts a JSON object with these fields:")
-        for name, spec in sorted(backend.vad_options.items()):
+        for name, spec in sorted(getattr(backend, "vad_options", {}).items()):
             print(f"  {name}: {describe_type(spec.annotation)}; default={spec.default!r}")
         return 0
     if args.input is None:
@@ -236,20 +350,28 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         raise ValueError(f"Input file not found: {input_path}")
     # Do not permit an arbitrary language string to become a path component.
     if not args.language.isalpha():
-        raise ValueError("--language must be a language code such as de, en, or auto.")
+        raise ValueError("--source-language must be a language code such as de, en, or auto.")
     args.language = args.language.lower()
-    output = args.output or input_path.parent / "generated" / f"{input_path.stem}.{args.language}.json"
+    if not math.isfinite(args.language_confidence_threshold) or not 0 <= args.language_confidence_threshold <= 1:
+        raise ValueError("--language-confidence-threshold must be a finite fraction between 0 and 1.")
+    detected_output = args.output is None and args.language == "auto"
+    output = args.output or default_transcription_output(input_path, args.language)
     paths = output_paths(output.expanduser().resolve())
-    check_outputs(paths, input_path, model_path, args.overwrite)
+    # The .auto path supplies a stable recovery journal, not the final filename.
+    if detected_output:
+        check_outputs(paths, input_path, model_path, True)
+    else:
+        args.overwrite = check_outputs(paths, input_path, model_path, args.overwrite)
     options = parse_options(args.backend_option, backend.options)
-    backend.configure(args.device, args.compute_type)
+    if args.diarize and options.get("word_timestamps") is False:
+        raise ValueError("--diarize requires word timestamps; omit word_timestamps=false.")
+    gpu_call(args, backend.configure, args.device, args.compute_type)
     from .models import ensure_model
 
     ensure_model(args)
     backend.validate(model_path, args.language, options)
-    if args.device == "cuda":
-        print(f"CUDA ready on device(s) {backend.gpu_info['device_indices']}; "
-              f"cuDNN {backend.gpu_info['cudnn_version']}.", file=sys.stderr, flush=True)
+    if args.device == "cuda" and getattr(backend, "gpu_info", None):
+        print(f"CUDA ready: {backend.gpu_info}", file=sys.stderr, flush=True)
 
     from .media import decode_audio
     from .checkpoints import TranscriptionCheckpoint, file_identity
@@ -260,13 +382,31 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     signature = {
         "application_version": __version__, "backend": backend.name,
         "input": file_identity(input_path), "audio_stream": args.audio_stream,
-        "model": [file_identity(model_path / name) for name in (
-            "model.bin", "config.json", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")],
+        "model": [file_identity(model_path / entry["name"]) for entry in args.resolved_model["files"]
+                  if not entry["name"].lower().endswith(".md")],
         "language": args.language, "vad": args.vad, "initial_prompt": args.initial_prompt,
         "device": backend.device, "compute_type": backend.compute_type, "backend_options": options,
-        "runtime": {name: version(name) for name in ("faster-whisper", "ctranslate2", "av", "tokenizers")},
+        "runtime": {name: version(name) for name in backend.runtime_distributions},
+        "backend_configuration": backend.configuration,
     }
+    if args.multilingual_source:
+        signature["multilingual_source"] = True
     checkpoint = TranscriptionCheckpoint(checkpoint_path, signature, resume=args.resume)
+
+    def transcription_info(info: dict) -> None:
+        nonlocal paths
+        checkpoint.set_info(info)
+        if detected_output:
+            from .models import normalize_language
+
+            language = normalize_language(info["language"])
+            if language == "auto":
+                raise ValueError("The transcription model did not return a detected language.")
+            paths = output_paths(default_transcription_output(input_path, language))
+            args.overwrite = check_outputs(paths, input_path, model_path, args.overwrite)
+
+    if checkpoint.info.get("language"):
+        transcription_info(checkpoint.info)
     print(f"Transcription checkpoint: {checkpoint_path}", file=sys.stderr, flush=True)
     if checkpoint.segments:
         print(f"Resuming at {checkpoint.start_seconds:.1f}s; retaining {checkpoint.keep} segments "
@@ -290,14 +430,17 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             last_report = now
 
     try:
-        segments, info = backend.transcribe(
+        segments, info = gpu_call(args, backend.transcribe,
             audio, model_path, args.language, args.vad, args.initial_prompt, options, progress,
             start_seconds=checkpoint.start_seconds, initial_segments=checkpoint.retained_segments,
             context_text=checkpoint.context_text,
             detected_language=checkpoint.info.get("language"),
-            on_info=checkpoint.set_info, on_segment=checkpoint.add_segment,
+            on_info=transcription_info, on_segment=checkpoint.add_segment,
+            multilingual_source=args.multilingual_source,
         )
         checkpoint.finish()
+        # Resolve even if a future backend returns metadata without a callback.
+        transcription_info(info)
     except BaseException:
         checkpoint.preserve_pending()
         print(f"\nSaved transcription remains at:\n{checkpoint_path}\n"
@@ -312,10 +455,11 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                    "sample_rate_hz": 16000, "duration_seconds": len(audio) / 16000,
                    **audio_metadata},
         "language": info["language"],
-        "speakers": [{"id": "narrator", "label": "Narrator", "assignment": "single_speaker_assumption"}],
+        "speakers": [{"id": 0, "label": "Speaker 0", "assignment": "single_speaker_assumption"}],
         "processing": {
             "application_version": __version__, "backend": backend.name,
-            "backend_version": version("faster-whisper"), "model_path": str(model_path),
+            "backend_version": version(backend.configuration["version_distribution"])
+            if backend.configuration.get("version_distribution") else None, "model_path": str(model_path),
             "device": backend.device, "compute_type": backend.compute_type,
             "gpu": getattr(backend, "gpu_info", None),
             "requested_language": args.language, "vad": args.vad,
@@ -326,8 +470,37 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         "segments": segments,
         "text": " ".join(segment["text"] for segment in segments),
     }
+    if args.diarize:
+        from .diarization import annotate_transcript
+
+        try:
+            document = annotate_transcript(document, audio, args, paths[0].parent)
+        except BaseException:
+            print(f"Recognition checkpoint retained at {checkpoint_path}. Rerun to retry speaker detection.",
+                  file=sys.stderr, flush=True)
+            raise
     try:
-        write_outputs(document, paths, args.overwrite)
+        if args.multilingual_source:
+            from .language_detection import annotate_languages
+
+            document = annotate_languages(document, args.language_confidence_threshold)
+        from .transcript_review import analyze_transcript, review_settings
+
+        document = analyze_transcript(document, review_settings(args.config_path), apply_removals=True)
+        review = document["transcript_review"]
+        removed = sum(entry["action"] == "removed" for entry in review["removed_passages"])
+        if review["flagged_segments"] or removed:
+            from .dependencies import format_command
+
+            review_command = [sys.executable, "-m", "video_audio_translator", "review-transcript",
+                              "--input", str(paths[0])]
+            if args.config_path is not None:
+                review_command.extend(["--config", str(args.config_path)])
+            print(f"Transcript review: {review['flagged_segments']} flagged segment(s), "
+                  f"{removed} removed passage(s). Inspect with:\n"
+                  f"  {format_command(review_command)}",
+                  file=sys.stderr, flush=True)
+        write_outputs(document, paths, args.overwrite, transcription_details=args.give_transcription_details)
     except BaseException:
         print(f"Transcription checkpoint retained at {checkpoint_path}.", file=sys.stderr, flush=True)
         raise
@@ -337,43 +510,73 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         print(f"Warning: outputs were saved, but checkpoint cleanup failed: {error}", file=sys.stderr)
     if not segments:
         print("No speech was recognized; wrote an empty transcript and subtitle file.", file=sys.stderr)
-    print(f"Wrote {len(segments)} segments:\n{paths[0]}\n{paths[1]}")
+    print(f"Wrote {len(document['segments'])} segments:\n{paths[0]}\n{paths[1]}")
     args.result_json = paths[0]
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    args.invocation = list(sys.argv[1:] if argv is None else argv)
+    print(flush=True)
+    invocation = list(sys.argv[1:] if argv is None else argv)
+    bootstrap = argparse.ArgumentParser(add_help=False)
+    bootstrap.add_argument("--config", type=Path)
+    configuration, _ = bootstrap.parse_known_args(invocation)
+    try:
+        parser = build_parser(configuration.config, invocation=invocation)
+    except (ValueError, OSError) as error:
+        print(f"Error reading configuration: {error}", file=sys.stderr)
+        return 1
+    args = parser.parse_args(invocation)
+    args.invocation = invocation
+    supplied = {value.split("=", 1)[0] for value in invocation if value.startswith("--")}
+    if args.command in ("transcribe", "diarize") and "--diarization-device" not in supplied:
+        if "--device" in supplied or (args.command == "diarize" and args.device is not None):
+            args.diarization_device = args.device
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
     try:
         from .dependencies import ensure_dependencies
 
-        if args.command == "transcribe" and args.model_path is None:
+        if getattr(args, "list_backends", False):
+            from .backend_registry import read_config
+
+            for name, entry in sorted(read_config(args.config_path).get("backends", {}).get(args.command, {}).items()):
+                print(f"{name}: {entry['adapter']}")
+            return 0
+
+        if args.command == "transcribe":
             from .models import model_config
 
-            args.model_path = Path(model_config(args.command, args.models_config)["directory"])
+            args.resolved_model = model_config(args.command, args.config_path, backend=args.backend)
+            if args.model_path is None:
+                args.model_path = Path(args.resolved_model["directory"])
         if args.command in ("transcribe", "translate", "synthesize") and not args.list_backend_options and args.input is None:
             raise ValueError("--input is required unless --list-backend-options is used")
-        if args.command not in ("translate", "run", "synthesize"):
+        if args.command not in ("translate", "run", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         return run(args, parser)
+    except OperationCancelled as error:
+        print(str(error), file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\nOperation interrupted.", file=sys.stderr)
         return 130
     except ImportError as error:
         from .dependencies import operation_packages, format_command, pause_on_error
 
+        active = getattr(args, "active_command", args.command)
+        selected = (getattr(args, "transcription_backend", None) if active == "transcribe" and args.command == "run"
+                    else getattr(args, "translation_backend", None) if active == "translate" and args.command == "run"
+                    else getattr(args, "resolved_model", {}).get("backend") or getattr(args, "backend", None))
         command = format_command([sys.executable, "-m", "pip", "install",
-                                  *(item[1] for item in operation_packages(getattr(args, "active_command", args.command)).values())])
-        print(f"Dependency could not be loaded: {error}.\nRepair dependencies with:\n{command}", file=sys.stderr)
+                                  *(item[1] for item in operation_packages(active, selected, getattr(args, "config_path", None)).values())])
+        print(f"Dependency could not be loaded: {failure_message(args, error)}.\nRepair dependencies with:\n{command}", file=sys.stderr)
+        print_cpu_fallback(args, error)
         if args.verbose:
             logging.exception("Dependency loading failed")
         pause_on_error(args.pause_on_error)
         return 1
     except Exception as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"Error: {failure_message(args, error)}", file=sys.stderr)
         if getattr(args, "active_device", getattr(args, "device", None)) == "cuda" and (
             "out of memory" in str(error).lower() or "cuda_error_out_of_memory" in str(error).lower()
         ):
@@ -381,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
                   "--batch-size, or select CPU for the affected operation. Transcription can also "
                   "use --compute-type int8_float16.",
                   file=sys.stderr)
+        print_cpu_fallback(args, error)
         if args.verbose:
             logging.exception("Operation failed")
         from .dependencies import pause_on_error

@@ -7,8 +7,9 @@
   `translate` provides local text translation; `synthesize` provides voice-only TTS.
 - The final new track should contain TTS narration only. Do not reconstruct music.
   Feed the existing mixed audio directly into transcription for this first iteration.
-- Sentence timing can drift by several seconds. Exact word alignment, lip sync,
-  diarization and a separate forced-alignment model are unnecessary initially.
+- Sentence timing can drift by several seconds. Exact word alignment, lip sync
+  and a separate forced-alignment model are unnecessary initially. Diarization is
+  now authorized for interviews, opt-in and disabled for ordinary narration.
 - Review transcription by loading German SRT subtitles in VLC with the original video.
 - Local TTS is preferred if quality is good. Hosted TTS is acceptable up to USD 5
   per hour of audio; include retries when designing budget controls later.
@@ -28,7 +29,10 @@
   structured/scalar values; plain strings also accepted. No arbitrary Python eval.
 - `--list-backend-options` lists supported names/types without model loading.
 - Common flags and task/timeline controls cannot be overridden through backend options.
-- German (`de`), CUDA INT8/FP16, speech detection and word timestamps are defaults.
+- Automatic source-language detection (`auto`), CUDA INT8/FP16, speech detection
+  and word timestamps are defaults. Explicit --source-language de selects German.
+  Transcribe and run use --source-language as the primary flag; --language remains
+  a compatibility alias. Translate's --source-language asserts the JSON language.
   Transcription and synthesis default to CUDA; translation defaults to CPU.
   Explicit --device cpu enables CPU transcription with automatic INT8 precision.
   No silent CPU fallback.
@@ -39,14 +43,37 @@
 - Model setup is integrated into transcribe/translate; there is no download-model command.
   Prompt for missing model downloads in interactive terminals. `--auto-install true`
   (or bare flag) authorizes downloads; false declines without asking. Noninteractive
-  runs fail with guidance unless authorized. Keep this separate from --auto-install.
+  runs fail with guidance unless authorized. The same flag controls package setup.
   Default repositories, revisions, directories and file lists live in the packaged
-  `src/video_audio_translator/default_models.json`. Include this JSON in distributions.
-- `--models-config PATH` overrides the config for transcribe/translate;
+  `src/video_audio_translator/config.json`. Include this JSON in distributions.
+- `--config PATH` selects application configuration for every subcommand;
   `--model-path` overrides its directory. Config-relative directories resolve against
   cwd. Backend compatibility is still checked by each adapter.
+- Register installed backend adapters, dependencies, runtime families and native
+  parameter mappings under backends.<stage>.<backend> in config.json. There is no
+  legacy configuration filename or flag alias. Transcription/translation model
+  repositories, directories, revisions and download file manifests live in each
+  backend's model object. Validation reads that same resolved file manifest;
+  Markdown documentation files are optional at inference time. Synthesis models
+  retain separate manifests under synthesize.models.<model>.
+- Each model files entry is {"name": "relative-filename", "url": "https://..."}.
+  Download directly from that URL; no implicit Hugging Face URL construction or
+  file_urls compatibility mapping. Resolve optional {repository}/{revision}/
+  {source}/{target} URL placeholders after language-pair overrides. Literal URLs
+  do not change when descriptive repository/revision metadata changes. Pin URLs
+  themselves for reproducibility unless they use a revision placeholder.
+- CLI defaults live under defaults.<command>, with exact hyphenated argument
+  names and no leading --. Explicit CLI values win; missing/invalid values use
+  compiled fallbacks. Valid configured defaults may satisfy otherwise required
+  arguments, including input and target-language. --config itself is a bootstrap
+  selector and cannot select another file recursively through defaults.
+- run inherits validated defaults from the owning standalone commands through
+  RUN_DEFAULT_SOURCES. Keep defaults.run limited to orchestration-only arguments;
+  do not duplicate shared flags such as source-language, target-language or speed.
+  Unset namespaced overrides inherit the matching stage's default. Preserve each
+  stage's setup/resume/overwrite settings unless run explicitly overrides them.
 - Download only after user consent or --auto-install true, before inference. Use
-  standard-library HTTP streaming to Hugging Face resolve URLs. Skip existing
+  standard-library HTTP streaming to configured HTTPS URLs. Skip existing
   nonempty files, replace empty files after approval, stage incomplete downloads, check Content-Length when available,
   and publish complete files. No checksum claim for existing model files.
 - Defaults use revision `main`; allow exact commit hashes for reproducibility.
@@ -55,13 +82,32 @@
   source-language segments, optional word timestamps and recognition metrics.
   SRT is always generated alongside it. Times are seconds from decoded audio start.
 - SRT splitting uses word timings where possible; keep every recognized word.
-  The narrator speaker label is a single-speaker assumption, not detected identity.
+  The default speaker_id and speakers[].id are integer 0 (single-speaker
+  assumption), not the string narrator. Missing speaker IDs also default to 0
+  throughout translation, synthesis and subtitle correction. --diarize adds actual
+  within-recording speaker clustering, not personal identity recognition.
 - Output paths ending in `.json` or `.srt` select the same pair. Default:
-  `<input-folder>/generated/<input-stem>.<requested-language>.json` and matching
-  `.srt`. Create that subdirectory automatically. Explicit `--output` overrides this.
+  `<input-folder>/<input-stem>_generated/<input-stem>.<language>.json` and matching `.srt`.
+  With auto, use the model's detected language for final filenames but retain a
+  stable <input-stem>.auto.partial.jsonl recovery journal. Validate final paths
+  once language metadata arrives. Explicit --output names are preserved.
+  The pipeline follows result_json after transcription. With --skip transcribe
+  and auto naming, discover a unique source transcript matching media/track;
+  reject ambiguity with --transcription-output guidance and exclude translations.
+  Create the <input-stem>_generated subdirectory automatically beside the media.
+  Use the same naming helper for standalone transcription, auto-language final
+  naming, pipeline preflight and skipped-stage discovery.
 - When explicit output has neither a `.json` nor `.srt` suffix, append `.json`;
   preserve the full base filename, including language suffixes such as `.de`.
-- Protect existing outputs unless `--overwrite` is supplied. Stage complete outputs
+- --overwrite is tri-state for every output-writing command: omitted/null prompts
+  with [y,N] on existing outputs in interactive terminals; bare/true allows
+  replacement; explicit false aborts on conflicts. Never prompt/read stdin when
+  noninteractive: fail with guidance instead. Decline/Enter/EOF cancels the entire
+  operation/pipeline. Store resolved approval on the stage namespace to avoid
+  repeated prompts. Preflight known pipeline paths before inference; defer paths
+  requiring language detection until resolved. Preserve earlier completed stages
+  if cancellation happens later. Input/model protections always remain in force.
+  Stage complete outputs
   before publishing; each replacement is atomic, the pair is not a single transaction.
 - All filesystem locations are configurable. Resolve relative paths against cwd.
 - JSON export converts nonfinite metadata/metrics to `null` while keeping strict
@@ -83,7 +129,8 @@
 - Translation has since been authorized: keep it in the same CLI as `translate`,
   with its own backend adapter and validated `--backend-option` settings.
 - `run` orchestrates transcription, translation, synthesis and video assembly internally, with no pipes.
-  --source-language defaults to de (auto allowed), --target-language is required.
+  --source-language defaults to auto; --target-language is required unless a valid
+  defaults.translate.target-language is configured (also inherited by run).
   --device selects transcription hardware; --translation-device and --synthesis-device
   select hardware for the other stages, defaulting to CPU for translation and CUDA
   for synthesis. Separate model
@@ -96,14 +143,15 @@
   assembly automatically. Explicit --video-output requires an enabled mux stage,
   video input and no preview; synthesis may be skipped when reusing narration.
 - Translation source is read from the transcript. --source-language, when supplied,
-  must match. --target-language defaults to en on standalone translate. Output JSON,
+  must match. --target-language is required for translate and run unless explicitly
+  configured as a default; never infer the output language. Option listing needs no target language. Output JSON,
   filenames and model selection use the resolved pair; reject identical languages.
 - Model config now uses repository_template/directory_template with {source}/{target},
   plus language_pairs overrides keyed source-target. Prefer mapping entries over
   templates. Example en-rm uses opus-mt-en-ROMANCE and target_prefix ">>rm<< ".
   This prefix is applied to model input/token counting, not stored source text.
-- Check translation repository/revision and requested filenames before downloads.
-  Fail with guidance for unavailable models; never silently pivot or choose another
+- Download translation files from their resolved configured URLs without a
+  host-specific repository API check. Fail with guidance for unavailable models; never silently pivot or choose another
   language. Complete local model use requires no online availability check.
 - First translation backend: Marian, default de-en resolves to Helsinki-NLP/opus-mt-de-en. This is a
   compact CPU baseline, not a claim of current state-of-the-art translation quality.
@@ -132,13 +180,13 @@
 - Keep --synth-model independent from --voice. First model is kokoro, through the
   kokoro-onnx 0.6.1 adapter with CUDA default and explicit CPU support through
   ONNX Runtime. Default English voice am_liam; Liam/liam alias accepted.
-  Synthesis model registry lives under synthesize.models in default_models.json.
+  Synthesis model registry lives under synthesize.models in config.json.
   Each model declares backend, files/URLs, languages, per-language voice defaults
   and compatible voice prefixes. Unsupported languages fail before setup/inference.
 - Russian is not supported by this Kokoro adapter. Add a compatible model entry and
   registered backend adapter with its own dependencies/runtime versions later;
   do not silently synthesize Russian using an English voice/model.
-- Kokoro ONNX and voice archive use explicit HTTPS release URLs in file_urls.
+- Kokoro ONNX and voice archive use explicit HTTPS release URLs in files entries.
   Reuse download consent and dependency consent mechanisms. Bundled espeak-ng is
   provided by espeakng-loader; this avoids hidden phonemizer model downloads.
 - First adapter supports en/en-us/en-gb/es/fr/it/pt-br/hi. Japanese/Chinese require
@@ -147,8 +195,35 @@
 - --speed defaults to 1.0; --max-segments N previews the first N source segments.
   Group adjacent text into natural passages. --timing aligned adds source pauses
   and shifts speech later to avoid overlap; sequential ignores source positions.
-  Never truncate speech or automatically change speed. Warn beyond --max-drift
+  Never truncate speech; only change speed automatically with explicit --auto-speedup.
+  Warn beyond --max-drift
   (default 3 seconds), and when audio extends beyond the original timeline.
+- Synthesize/run --overlap-threshold is a finite fraction from 0 to 1, default
+  0.05. Measure grouped passage overruns at source starts before shifting playback:
+  min(clip duration, max(0, source start + clip duration - next source start)).
+  Sum over boundaries and divide by total clip duration, excluding inserted
+  silence/padding; include cached clips. Report seconds, fraction, boundary counts
+  and suggested speed in overlap_diagnostics, plus per-passage overlap/duration.
+  Warn after successful aligned synthesis only when fraction > threshold, with
+  estimated --speed current_speed*(1+fraction). Only change speed automatically
+  with explicit --auto-speedup;
+  if the estimate exceeds 2.0, explain the limit rather than suggest an invalid
+  command. Sequential mode records diagnostics without this warning. Threshold
+  changes must not invalidate cached audio. Previews measure generated passages.
+- Synthesize/run --auto-speedup accepts bare/true/false, default false, and requires
+  aligned timing. For each passage with a following source start, generate/reuse
+  the requested-speed clip, then adjust on its own source-start-based overlap at
+  current_speed*(1+overlap_seconds/current_clip_duration), capped at 2.0. First
+  retry uses requested speed; subsequent retries use selected speed and remaining
+  own overlap. Apply once by default. --retry-speedup bare/true enables at most
+  three adjustments; false is default and this flag requires --auto-speedup.
+  Exclude inherited delay from retry eligibility and formula. Record own overlap,
+  inherited delay/overlap and actual-timeline overlap separately. Stop on no improvement or no available window,
+  and retain the shorter candidate. Last passage is not adjusted. Preserve speech
+  and warn/shift later passages on residual overlap. Threshold affects warnings
+  only, not retry eligibility. One TTS session accepts per-call speed; cache keys
+  use actual speed and preserve base clip compatibility. Reports retain selected
+  passage speed, initial duration, retry history, stop reason and residual overlap.
 - Cache complete passage FLACs under `<output-stem>.clips/`, keyed by text, model
   identity/files, voice, language, speed, options and runtime versions. --resume is
   enabled by default; --no-resume regenerates clips. --overwrite protects/replaces
@@ -159,7 +234,7 @@
 
 - `models/faster-whisper-large-v3/`: supplied model files.
 - `media/documentary.mp4`: supplied sample video.
-- `media/generated/`: shared default output directory for the sample pipeline.
+- `media/documentary_generated/`: default output directory for the sample pipeline.
   Transcription creates this directory; translation and synthesis write beside
   their respective inputs, without adding stage directories. Explicit output
   paths override defaults. Existing files are not moved or renamed.
@@ -182,9 +257,214 @@
   these checks before decoding. Use `--device cuda --compute-type int8_float16`.
 - GPU example output: `--output transcripts/documentary.de.gpu.json`, preserving
   the existing CPU transcript. GPU diagnostics are recorded in JSON processing metadata.
-- See README.md for examples, output schema and limitations.
+- README.md is the user guide: installation followed by argument tables
+  (argument, description, default) and examples for individual commands. The run
+  section links to stage tables and explains only pipeline-specific differences.
+  Order sections transcribe, diarize, translate, synthesize, mux, run,
+  list-audio-tracks, check-gpu, followed by output layout, recovery and
+  troubleshooting. Keep documented arguments synchronized with cli.py.
+- Name current default models in the README overview, then use general terms
+  such as transcription model, translation model and TTS engine in user-facing
+  explanations. Preserve exact CLI identifiers, paths and compatibility details
+  where needed. README_dev.md retains engine-specific implementation details.
+- README_dev.md is the developer guide: architecture, model configuration,
+  runtime setup, JSON contracts, checkpoint/cache internals and validation limits.
+  Keep implementation details there and link both guides to each other.
 
 # Working conventions
+
+- Synthesis languages declare default_voice_ids as ranked arrays, never
+  scalars. In absence of --voice use that language's array, assigning speaker N
+  to index N modulo array length. Explicit pools and speaker overrides take
+  precedence. English/en-us defaults rank am_liam then am_michael; other languages
+  retain their original first voice in singleton arrays until configured otherwise.
+  Each language declares voice_ids listing its full available catalog.
+  Missing/null/empty default_voice_ids falls back to that language's catalog. Normalize
+  aliases and validate compatibility against the local catalog, never voice_prefixes.
+  Prefix metadata is optional; models without prefixes must work. Preserve users'
+  configured voice ranking when editing configuration.
+
+- run --device cpu/cuda is an optional global inference-device override. Explicit
+  --transcription-device/--translation-device/--synthesis-device/--diarization-device
+  take precedence independently of argument order. With no global value preserve
+  stage defaults. defaults.run.device is null and belongs to orchestration;
+  transcription-device inherits defaults.transcribe.device. Standalone transcribe
+  explicitly given --device also selects nested diarization unless its specific
+  flag is supplied. Standalone diarize accepts --device with the same precedence.
+
+- Translation progress prints only when the completed integer percentage increases,
+  with percentage immediately before completed/total units. Apply per language pair
+  for multilingual translation and initialize the threshold from resumed units.
+
+- New transcription export runs transcript_review after speaker/language tagging,
+  before compact export removes words/metrics. Discard whole zero-duration
+  segments. Automatically remove only exact repeated spans of >=8 whole words,
+  >=80% zero-duration words and >=50% probabilities <0.2, with valid confidence
+  for every word. Compare same-speaker/language earlier segments, default 20 s
+  gap from prior end to current start, maximum configurable lookback 30 s.
+  Settings live in top-level transcript-review in config.json; invalid/missing
+  values use compiled fallbacks. Analyze zero-time subruns within longer matches.
+  Retain valid surrounding text and source IDs; audit every removed passage's
+  text/time/evidence. Do not mutate inference checkpoints or source media.
+- Flag substantial text repetition/approximate similarity or many zero-duration
+  words without deleting on those grounds alone. Persist review reasons/evidence
+  and transcript_review.removed_passages despite compact export. Partial removals
+  leave a review flag. review-transcript --input JSON prints annotated SRT-style
+  entries or writes --output PATH; never change input JSON. Reanalyze existing
+  input without applying removals, labeling proposals as suggested removal and
+  saved removals as removed. No inference or optional dependencies. File output
+  follows tri-state overwrite behavior. Default CLI args go in
+  defaults.review-transcript; run inherits transcription behavior automatically.
+
+- Generated SRTs also repair hyphenated compound boundaries. Using shared
+  text_boundaries.compound_continuation, move the prior cue's trailing fragment
+  into the next cue without whitespace, with matching speaker/language and
+  <=0.5 s gap (50 ms overlap allowed). Preserve the prior cue's remaining text
+  and timings; when the prior cue is only the fragment, absorb it and extend the
+  next start time. Track both owners for SRT synchronization. Original JSON
+  segments stay unchanged. Sync considers current, single-word-only and raw cue
+  layouts for existing subtitle files. Suspended compounds remain separate.
+
+- Before translation token-limit splitting, join adjacent hyphenated word
+  fragments (Pinch- / Effekt -> Pinch-Effekt) without adding whitespace. Apply
+  to existing and new transcripts, in standalone and multilingual translation.
+  Require the same speaker/language, a gap of at most 0.5 s (allow 50 ms overlap),
+  a letter at the next fragment's start and a word character directly before
+  ASCII/nonbreaking/Unicode hyphen. Preserve suspended compounds such as
+  Ein- und Ausgang (und/oder/sowie/beziehungsweise/bzw/and/or). Keep original JSON,
+  retain both source segment IDs, and treat the combined word as indivisible
+  during token-limit splitting. Do not infer/rejoin words without a hyphen.
+
+- GPU failures must print the exact CPU argument: standalone transcribe/translate/
+  synthesize use --device cpu; run uses --device cpu, --translation-device cpu or
+  --synthesis-device cpu respectively. Diarization always uses
+  --diarization-device cpu, including when nested in transcription. Keep failed
+  operation/device context on exceptions via gpu_errors.gpu_call for setup/model
+  loading/inference, so parent pipeline errors point to the right option.
+  check-gpu has no CPU mode: suggest transcribe --device cpu instead. Preserve
+  explicit device choice; never silently fall back. Do not suggest CPU for
+  unrelated input/output errors or when the failed operation already uses CPU.
+
+- correct_srt.py is a separate repository script for existing UTF-8 SRT files:
+  --input PATH, optional --output PATH (default <input-stem>.corrected.srt), and
+  tri-state --overwrite. Reuse the tolerant parser and subtitle merge rules;
+  preserve the input file. SRT-only input lacks speaker/language boundaries.
+  Fractional SRT seconds accept 1-3 digits and are right-padded to milliseconds.
+
+- SRT presentation merges a single-word cue into the previous cue across gaps
+  up to 0.2 s (allow 1 ms timestamp overlap), with matching speaker/language and
+  combined limits of 8 s / 126 characters. Extend the previous end time. Keep
+  source JSON segment text/timing unchanged. output.subtitle_layout records cue
+  owners for synchronization. sync-srt-to-json chooses the merged or original
+  layout by exact anchor count and retains whole segments only when every related
+  cue, including cues shared by merged segments, remains unchanged.
+
+- Print one blank line immediately on CLI entry, before argument parsing or any
+  processing, so all output (including help and errors) is separated from the
+  shell command. Keep this in main, shared by module and installed entry points.
+
+- sync-srt-to-json imports edited UTF-8 subtitles without inference/dependencies.
+  --input is SRT; --transcript defaults to its JSON sibling; --output defaults to
+  that same transcript JSON (update in place, no .corrected file). Use the shared
+  tri-state overwrite confirmation before replacing JSON. Normalize the input SRT in place without an
+  extra confirmation: consecutive indices from 1, comma timestamps with exactly
+  three millisecond digits, blank block separators. Preserve cue text, line breaks
+  and styling; no merging or rewrapping. --overwrite controls JSON only. Stage SRT
+  after successful parsing/synchronization, publish JSON then atomically replace
+  SRT; individual replacements are atomic, the pair is not. No separate corrected
+  SRT. Cue numbering does not affect alignment.
+  Tolerate missing/repeated/gapped cue numbers and missing blank separators/indices.
+  Skip empty timed cues and orphan indices after deletion/merging, with a notice.
+  Fail on malformed nonempty content with file, line numbers and the exact raw
+  SRT block.
+  Existing outputs require confirmation or --overwrite true, including in-place
+  JSON edits. --overwrite false refuses them without asking.
+  Match normalized cue text plus millisecond start/end using sequence anchors,
+  accounting for multiple SRT cues per JSON segment. Retain complete unchanged
+  segments; reconstruct changed ranges and partially retained fragments per cue.
+  Changed cues inherit preceding segment speaker/language, falling back to the
+  first affected original segment at the start. Discard stale words/metrics.
+- --give-transcription-details defaults false in transcribe (run inherits it).
+  Omit words and recognition metrics from final JSON by default; preserve full
+  internal/checkpoint details for subtitle splitting and nested speaker detection.
+  Compact segments retain subtitle_cues when needed to reproduce the original
+  SRT cue layout. Translation/TTS accept segments without words. Standalone
+  diarization without retained words cannot split segments at speaker changes.
+
+- Opt-in --multilingual-source on transcribe/run enables multilingual ASR decoding
+  and Lingua text tagging after optional speaker splitting. Install the optional
+  lingua-language-detector==2.1.1 package using existing prompts/--auto-install;
+  models are bundled. --language-confidence-threshold defaults to 0.85, finite
+  [0,1]. Overall explicit/initially detected source language remains the fallback
+  and default filename code. Only switch a segment to another language when its
+  top text-detector confidence is strictly > threshold; equal/lower falls back.
+  Store selected segment.language and language_detection proposal/confidence/
+  selected_language/fallback_applied/review metadata, plus top-level languages
+  and detector summary. Allow manual tag edits. Scores are not calibrated truth.
+  Tag each text segment independently of Whisper window language; no automatic
+  within-segment language splitting. Preserve raw ASR journals and include the
+  multilingual decoding flag in their signature. Threshold is postprocessing.
+- Translation automatically honors segment language tags (or overall fallback),
+  groups all work per language without crossing source language/speaker boundaries,
+  loads each pair model once, and releases it before loading the next. Target-
+  language segments pass through. Restore original chronological order/IDs on
+  output copies. Preserve source tags and original transcript. Multiple source
+  pairs require config model directories, not one --model-path. Prepare all model
+  files/dependencies before inference. Use language-specific .partial.<code>.jsonl
+  journals with normal compact/buffered recovery; retain all until final JSON/SRT
+  publication. If overall source==target, use .translated.<target> output suffix.
+  --multilingual-source with --skip transcribe requires a tagged existing JSON;
+  translation itself detects tags without needing the flag or language detector.
+- Multilingual inference and language-specific recovery have not been executed
+  in the agent environment. No tests were requested for this implementation.
+
+- Opt-in --diarize on transcribe/run enables NVIDIA Nemotron-3-Diarization; default
+  false. Do not download/install its dependencies unless enabled or the standalone
+  diarize command is requested. Standalone diarize reads completed source JSON and
+  its source media/track, with --media/--audio-stream overrides, and writes distinct
+  <input-stem>.diarized.json/SRT by default. Original inputs are protected.
+- Use the official Q8 GGUF through NeMo-Speech.cpp 0.2.0 in a child process, avoiding
+  Transformers 5/NeMo package conflicts with Marian's existing Transformers 4.x.
+  Model repo/revision/files and runtime parent/version are in config.json.
+  --auto-install and existing prompts cover model and native archive installation.
+  Runtime assets have pinned SHA256, validated paths and atomic directory publish.
+  Install under ignored models/runtimes, with process-local library paths only.
+  Do not install system drivers. Runtime/model paths are configurable through
+  --diarization-runtime-path/--diarization-model-path. Device is independent via
+  --diarization-device cpu/cuda (default cuda), with no silent CPU fallback.
+- Detect on the same decoded mono 16 kHz stream as Whisper. Native CLI requires a
+  temporary PCM WAV; remove it and RTTM on exit. v3-offline is a stateful chunked
+  preset, not a full attention pass; retain global speaker identity across chunks.
+  Remap final RTTM labels to integer IDs starting at 0 in first-arrival order,
+  maximum eight. Assign by temporal overlap to complete words and split segments
+  at speaker changes without dropping recognized text. Retain recognition_segment_id,
+  speaker_assignment_approximate and overlapping_speech flags; preserve unsplittable
+  text with approximate dominant/nearest assignment. Warn on ambiguity/overlap.
+- Diarization modifies only final exported transcript data, not raw ASR checkpoints.
+  Failure preserves the recognition journal for retry; speaker detection itself
+  reruns and partial speaker assignments are never published. With --skip transcribe,
+  --diarize requires already diarized JSON; use standalone diarize first and pass
+  --transcription-output. It is part of transcribe in the pipeline, not a fifth
+  independently skippable stage. Translation already preserves speaker IDs and
+  never merges different speakers.
+- The default synthesis model supports prefix-free voice names across supported
+  languages through its configured voice_ids catalog. Resolve by
+  language-compatible prefix (adam -> am_adam, French siwis -> ff_siwis,
+  Spanish alex -> em_alex, Portuguese alex -> pm_alex). Pools and speaker
+  overrides share normalization; keep full IDs valid and reject ambiguous names.
+  Other models do not implicitly inherit this catalog.
+- --voice accepts a comma-separated pool, cycling by integer speaker ID modulo
+  voice count. --speaker-voice NUMBER=VOICE is repeatable and overrides the pool;
+  reject duplicates, unknown IDs, malformed assignments and incompatible languages.
+  Liam and Michael aliases map to am_liam and am_michael. One voice keeps legacy
+  behavior. Multiple voices use a '+' filename label; explicit output paths still
+  override. Reuse one Kokoro ONNX session while selecting a voice per passage.
+  Cache signatures use each actual voice rather than the whole mapping; store
+  speaker/voice per report passage and the resolved mapping at top level.
+  Overlapping source speech is synthesized sequentially, not mixed or cloned.
+- Native inference and installations have not been executed here. Windows binary
+  loading, 4 GB GPU fit and real German interview diarization quality remain
+  unverified. No tests were requested for this implementation turn.
 
 - Pipeline --skip is repeatable, using the command names transcribe, translate,
   synthesize and mux; argparse rejects unknown names. This replaces both old
@@ -269,11 +549,19 @@
   lists indices, language/title, channels, codec and bitrate without loading models.
   Pipeline validates the selected track before inference.
 - Video assembly is now authorized. mux --input VIDEO --audio NARRATION.m4a
-  --language en creates a new MP4 with copied video streams and exactly one AAC
-  narration track; no video/audio re-encoding. Original audio, subtitle and data
-  tracks are omitted. --audio-stream identifies the source timing origin; preserve
+  --language en creates a new MP4 with copied video streams and AAC narration
+  replacing only the selected original audio track; no video/audio re-encoding.
+  Preserve other audio tracks, stream order, metadata and dispositions. Subtitle
+  and data tracks are omitted. --audio-stream identifies replacement and timing origin; preserve
   picture timestamps and offset replacement audio to that original track's start.
   Interleave copied packets by decoding time, and skip only empty flush packets.
+- Persist source.audio_stream through transcription, translation and synthesis
+  report JSON. Standalone/pipeline mux reads the adjacent synthesis report unless
+  --audio-stream was explicitly supplied; fall back to 0 when metadata is absent.
+  Validate report/media identity and track range; moved paths can use an explicit
+  override. Never mistake default pipeline 0 for an explicit override when reusing
+  narration from another track. Preserving separate music tracks does not mix
+  music with speech; most players select one audio track at a time.
 - Mux output is staged and published atomically with existing overwrite protection;
   inputs are protected. Pipeline checks the final MP4 destination before inference.
   MP4 codec incompatibility fails clearly; completed intermediate artifacts survive

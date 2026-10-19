@@ -11,9 +11,11 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import __version__
-from .backends.marian import MarianBackend
+from .backend_registry import backend_class
 from .options import describe_type, parse_options
 from .output import check_outputs, output_paths, write_outputs
+from .gpu_errors import gpu_call
+from .text_boundaries import compound_continuation
 
 
 def load_transcript(path: Path) -> dict:
@@ -36,6 +38,10 @@ def load_transcript(path: Path) -> dict:
     for segment in segments:
         if not isinstance(segment, dict) or not isinstance(segment.get("text"), str):
             raise ValueError("Each transcript segment must have text and timing information.")
+        if "language" in segment:
+            if not isinstance(segment["language"], str):
+                raise ValueError("Segment language tags must be language code strings.")
+            normalize_language(segment["language"])
         identifier = segment.get("id")
         if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError("Transcript segment IDs must be nonempty, unique strings.")
@@ -51,7 +57,32 @@ def load_transcript(path: Path) -> dict:
 
 def default_output(input_path: Path, source_language: str, target_language: str) -> Path:
     stem = re.sub(r"\." + re.escape(source_language) + r"$", "", input_path.stem, flags=re.IGNORECASE)
+    if source_language == target_language:
+        return input_path.parent / f"{stem}.translated.{target_language}.json"
     return input_path.parent / f"{stem}.{target_language}.json"
+
+
+def join_compound_fragments(segments: list[dict], fallback_language: str | None = None):
+    """Join adjacent hyphenated word fragments without editing the source JSON."""
+    current = None
+    for original in segments:
+        segment = dict(original)
+        segment["_source_segment_ids"] = [original["id"]]
+        left = current["text"].rstrip() if current else ""
+        right = segment["text"].lstrip()
+        if (current and compound_continuation(left, right)
+                and -0.05 <= segment["start"] - current["end"] <= 0.5
+                and current.get("speaker_id", 0) == segment.get("speaker_id", 0)
+                and current.get("language", fallback_language) == segment.get("language", fallback_language)):
+            current["text"] = left + right
+            current["end"] = max(current["end"], segment["end"])
+            current["_source_segment_ids"].extend(segment["_source_segment_ids"])
+        else:
+            if current is not None:
+                yield current
+            current = segment
+    if current is not None:
+        yield current
 
 
 def source_pieces(segment: dict, backend):
@@ -82,16 +113,16 @@ def source_pieces(segment: dict, backend):
         offset += len(chunk)
         yield {
             "start": start, "end": segment["start"] + duration * offset / total,
-            "source_text": chunk, "source_segment_ids": [segment["id"]],
-            "speaker_id": segment.get("speaker_id", "narrator"),
+            "source_text": chunk, "source_segment_ids": segment.get("_source_segment_ids", [segment["id"]]),
+            "speaker_id": segment.get("speaker_id", 0),
             "timing_approximate": len(chunks) > 1,
         }
 
 
-def translation_units(segments: list[dict], backend) -> list[dict]:
+def translation_units(segments: list[dict], backend, source_language: str | None = None) -> list[dict]:
     units = []
     current = None
-    for segment in segments:
+    for segment in join_compound_fragments(segments, source_language):
         for piece in source_pieces(segment, backend):
             if current:
                 text = current["source_text"] + " " + piece["source_text"]
@@ -118,9 +149,12 @@ def run_translation(args) -> int:
     if args.device not in ("cpu", "cuda"):
         raise ValueError("Translation supports --device cpu or --device cuda.")
     if args.list_backend_options:
-        for name, spec in sorted(MarianBackend.options.items()):
+        adapter = backend_class("translate", args.backend, args.config_path)
+        for name, spec in sorted(adapter.options.items()):
             print(f"{name} ({spec.target}): {describe_type(spec.annotation)}; default={spec.default!r}")
         return 0
+    if not args.target_language:
+        raise ValueError("--target-language is required. Specify an output language, for example --target-language en.")
     input_path = args.input.expanduser().resolve()
     document = load_transcript(input_path)
     from .models import model_config, normalize_language
@@ -129,43 +163,50 @@ def run_translation(args) -> int:
     if args.source_language and normalize_language(args.source_language) != source_language:
         raise ValueError("--source-language disagrees with the language stored in the transcript.")
     target_language = normalize_language(args.target_language)
-    args.resolved_model = model_config("translate", args.models_config, source_language, target_language)
+    if document.get("language_detection") or any("language" in segment for segment in document["segments"]):
+        from .multilingual_translation import run_multilingual_translation
+
+        return run_multilingual_translation(args, document, input_path, source_language, target_language)
+    args.resolved_model = model_config("translate", args.config_path, source_language, target_language,
+                                       backend=args.backend)
+    adapter = backend_class("translate", args.resolved_model["backend"], args.config_path, model=args.resolved_model)
     if args.model_path is None:
         args.model_path = Path(args.resolved_model["directory"])
     model_path = args.model_path.expanduser().resolve()
     paths = output_paths((args.output or default_output(input_path, source_language, target_language)).expanduser().resolve())
-    check_outputs(paths, input_path, model_path, args.overwrite)
+    args.overwrite = check_outputs(paths, input_path, model_path, args.overwrite)
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be greater than zero.")
-    options = parse_options(args.backend_option, MarianBackend.options)
+    options = parse_options(args.backend_option, adapter.options)
     from .models import ensure_model
 
     ensure_model(args)
-    MarianBackend.validate_model(model_path)
+    adapter.validate_model(model_path)
     from .dependencies import ensure_dependencies
 
     ensure_dependencies(args)
     started = time.monotonic()
     print(f"Loading local {source_language}-to-{target_language} model on {args.device}: {model_path}",
           file=sys.stderr, flush=True)
-    backend = MarianBackend(model_path, options, target_prefix=args.resolved_model.get("target_prefix", ""),
-                            device=args.device)
-    units = translation_units(document["segments"], backend)
+    backend = gpu_call(args, adapter, model_path, options, target_prefix=args.resolved_model.get("target_prefix", ""),
+                      device=args.device)
+    units = translation_units(document["segments"], backend, source_language)
     from .checkpoints import TranslationCheckpoint, file_identity
 
     checkpoint_path = paths[0].with_suffix(".partial.jsonl")
     if checkpoint_path == input_path or checkpoint_path.is_relative_to(model_path):
         raise ValueError(f"Checkpoint must not replace the input or a model file: {checkpoint_path}")
     signature = {
-        "task": "translate", "application_version": __version__, "backend": "marian",
+        "task": "translate", "application_version": __version__, "backend": adapter.name,
+        "backend_configuration": adapter.configuration,
         "input": file_identity(input_path), "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
         "model": [file_identity(path) for path in sorted(model_path.iterdir())
                   if path.is_file() and path.suffix.lower() in (".json", ".spm", ".bin", ".safetensors")],
-        "repository": args.resolved_model["repository"], "revision": args.resolved_model["revision"],
+        "repository": args.resolved_model.get("repository"), "revision": args.resolved_model.get("revision"),
         "source_language": source_language, "target_language": target_language,
         "target_prefix": backend.target_prefix, "backend_options": backend.settings,
         "batch_size": args.batch_size, "device": args.device,
-        "runtime": {name: version(name) for name in ("torch", "transformers", "sentencepiece", "sacremoses")},
+        "runtime": {name: version(name) for name in adapter.runtime_distributions},
         "units_count": len(units),
         "units_sha256": hashlib.sha256(json.dumps(units, ensure_ascii=False, sort_keys=True,
                                                    allow_nan=False).encode("utf-8")).hexdigest(),
@@ -173,6 +214,7 @@ def run_translation(args) -> int:
     checkpoint = TranslationCheckpoint(checkpoint_path, signature, units, resume=args.resume)
     translated = checkpoint.segments
     resumed_units = len(translated)
+    last_percent = resumed_units * 100 // max(1, len(units))
     print(f"Translation checkpoint: {checkpoint_path}", file=sys.stderr, flush=True)
     if resumed_units:
         print(f"Resuming translation: reusing {resumed_units}/{len(units)} completed units.",
@@ -180,7 +222,7 @@ def run_translation(args) -> int:
     try:
         for offset in range(resumed_units, len(units), args.batch_size):
             batch = units[offset:offset + args.batch_size]
-            texts = backend.translate_batch([unit["source_text"] for unit in batch])
+            texts = gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch])
             if len(texts) != len(batch):
                 raise ValueError("Translation backend returned the wrong number of results.")
             completed = [{"id": f"translation-{offset + index + 1:06d}", **unit,
@@ -189,8 +231,11 @@ def run_translation(args) -> int:
             # Validate completed batches immediately; disk writes are buffered
             # to the wall-clock checkpoint interval.
             checkpoint.add_batch(completed)
-            print(f"  {len(translated) / len(units):6.1%} | translated {len(translated)}/{len(units)} units | "
-                  f"elapsed {time.monotonic() - started:.0f}s", file=sys.stderr, flush=True)
+            percent = len(translated) * 100 // len(units)
+            if percent > last_percent:
+                print(f"  {percent:3d}% | {len(translated)}/{len(units)} units | "
+                      f"elapsed {time.monotonic() - started:.0f}s", file=sys.stderr, flush=True)
+                last_percent = percent
         checkpoint.finish()
     except BaseException:
         checkpoint.preserve_pending()
@@ -205,12 +250,13 @@ def run_translation(args) -> int:
         "source": document.get("source"), "speakers": document.get("speakers", []),
         "original_transcription": document,
         "processing": {
-            "task": "translate", "backend": "marian", "device": args.device,
+            "task": "translate", "backend": adapter.name, "device": args.device,
+            "backend_configuration": adapter.configuration,
             "gpu": getattr(args, "gpu_info", None),
             "application_version": __version__, "model_path": str(model_path),
-            "repository": args.resolved_model["repository"], "revision": args.resolved_model["revision"],
+            "repository": args.resolved_model.get("repository"), "revision": args.resolved_model.get("revision"),
             "target_prefix": args.resolved_model.get("target_prefix", ""),
-            "transformers_version": version("transformers"), "torch_version": version("torch"),
+            "runtime": {name: version(name) for name in adapter.runtime_distributions},
             "input_transcript": str(input_path), "backend_options": backend.settings,
             "resumed_units": resumed_units,
             "batch_size": args.batch_size, "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -226,7 +272,7 @@ def run_translation(args) -> int:
         checkpoint_path.unlink()
     except OSError as error:
         print(f"Warning: outputs were saved, but checkpoint cleanup failed: {error}", file=sys.stderr)
-    if args.device == "cuda":
+    if args.device == "cuda" and adapter.configuration.get("runtime") == "pytorch":
         # Release PyTorch's cached VRAM before a subsequent ONNX synthesis stage.
         del backend
         import torch

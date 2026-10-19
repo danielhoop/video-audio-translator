@@ -7,9 +7,10 @@ name = "video-audio-translator"
 version = "0.1.0"
 description = "Local German transcription with JSON transcripts and VLC subtitles"
 requires-python = ">=3.11"
-dependencies = ["faster-whisper==1.2.1"]
+dependencies = ["faster-whisper==1.2.1", "packaging>=23"]
 
 [project.optional-dependencies]
+multilingual = ["lingua-language-detector==2.1.1"]
 synthesis = ["kokoro-onnx==0.6.1", "av>=11"]
 translation = [
     "torch>=2.6,<3",
@@ -30,4 +31,4 @@ video-audio-translator = "video_audio_translator.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-video_audio_translator = ["default_models.json"]
+video_audio_translator = ["config.json"]

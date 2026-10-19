@@ -179,6 +179,143 @@ What about translation? Any possibility to implement something similar there? If
 For both, transcription and translation, the resulting json file can become quite large. So I would avoid a checkpoint intervall that is too short to avoid many file writes. I would say 30 secs, or even 1 minute of passed processing time is enough. Not with regard to the transcribed audio track duration but with regard to the time the process is running. Also, don't save the partial files in json pretty formatting but in a one liner because the additional spaces require a lot of wasted disk space. Your opinion?
 
 -----------------------------------
+OK. I have a new use case now.
+There are German interviews that I would like the international audience to hear. Here, thereare, of course, several voices speaking. Does whisper support speaker differentiation? If so, you could add it into the json to each text segment. Just add numbers and count them upwards, either starting from 0 or from 1.
+How to handle those voices later in the synthesis? Probably easy because for each segment you would use different voices from the TTS engine. The user would need to have the possibility to assign to the speaker number the TTS voice like "--speaker-voice 0=liam --speaker-voice 1=michael" or something similar. If there are more speakers than voices, we would recycle the given voices, i.e. for 2 we would take liam again, for 3 michael, and so on. Ideas for an improved design?
+
+-----------------------------------
+Let's try the "NVIDIA Nemotron-3-Diarization". Handle the necessary installations the same way we do it in other occations. But for speaker differentiation, we will use a parameter that actively enables it. It will be disabled by default. Suggest an argument name.
+
+-----------------------------------
+The current README.md doesn't offer a lot of value for the user.
+We need a user centric README.md and a developer centric README_dev.md (or make a suggestion).
+In the README.md, right after explaining the basic installation setup, you have to explain all potential arguments that can be used for a subcommand like transcribe. For each subcommand, then give an example code snipped on how to call it.
+Give the argument description in a markdown table with first column the argument name, second column the argument description, and third column the default value, if there is one.
+
+-----------------------------------
+I want the tool to be ready for diarization combined with translation. For that purpose, we would typically take audio files as an input, not video. Therefore, for the whole process, accept the input also to be an audio file and save that info somewhere in the json meta data. If it was an audio file in the beginning, and if the audio file had only one track, mux doesn't make sense. If there was more than 1 audio track mux can make sense, i.e., we replace specific audio track(s) that we used for extraction/transcription.
+
+-----------------------------------
+I have an idea.
+When synthesizing, the app can determine how often and for how many seconds the end of the synthesized segment overlaps with the start timestamp of the new segment. We could calculate the sum of overlapping seconds. From that, calculate the share of synthesized audio that overlaps, in comparison to the total length of synthesized audio. If that is above a threshold, let's say, more than 5% issue a warning to the user after synthesis. Tell the user that X % of the synthesized audio overlaps with the following segments. That means that the synthetization speed should be increased by that factor. Give the user the suggested parametrization like "--speed A", where A is calculated as the given speed in the current synthetization run, multiplied by (1 + overlap), i.e., suggestion: "-- {speed * (1 + overlap)"
+Make the 5% threshold configurable as a parameter. Use 5% as default. But as 0.05.
+What do you thinkg?
+
+-----------------------------------
+Now, what if we go one step further. Each time, the synthesis of a segment is performed, or after synthetization of all segments, the app goes through them and checks for overlap. If there is one, the app re-synthesizes the segment that causes the overlap and increases the speed for that segment. The formula would be quite simple:
+speed_for_segment = speed_given * (1 + overlap_secs/segment_length_secs).
+Apply this kind of feature only if "--auto-speedup" flag is set by the user as such or as "true".
+Feasible? If so, go ahead and implement it.
+
+-----------------------------------
+You should be able to keep apart the overlap that results from a previous audio segment and the current one. Apply the formula only once to increase speed per segment. Don't retry if there is still a small overlap. Or if you have implemented the retry already, add an additional flag like "--retry-speedup" or chose a better wording if you find one.
+
+-----------------------------------
+Then, there is another edge case I was thinking about.
+What if the original audio contains several languages? Couldn't we add a language tag to each block in the transcript and use a separate translation model for one segment or the other in the same transcript file? Otherwise, what whould happen to the tranlsation? It could yield strange results, couldn't it?
+
+-----------------------------------
+OK we will implement it as suggested. But add to "--multilingual" some word that makes clear to the user that its about the transcription process, or that its about the source or input file. Give me some suggestions and I will choose
+
+-----------------------------------
+I like "--multilingual-source". But one more question: Does the transcription model really decide for each segment the language? When we choose this approach and we tell the model to be flexible with the language detection, could we end up in a situation where small segments are by accident classified in the wrong language because the model doesn't have enough context to make a good decision?
+
+[The model sugests to use a separate model only for language classification based on text]
+
+-----------------------------------
+Yes, but from my experience I think that Whisper handles, e.g., English words or segments within a German sentence well.
+For more safety, I would like the language detection model to give a measure of certainty.
+Let's say, our original audio is German.
+Even though a short segment is entirely German, the language detection model leans towards classifying it as English. But the certainty is like 55%. In that case, I would rather use the German as fallback. Only apply another language than the one given in the overall audio if the probability is larger than 85%. Is that doable?
+
+-----------------------------------
+Great. Implement it like this.
+
+-----------------------------------
+I realized some flaws in the transcript already before we implemented this feature. So it has nothing to do with it.
+Therefore, I would like to try an even more reliable transcription model. Is there a slower, more accurate whisper model? If so, this gives us the opportunity to work on decoulping our own CLI API from the APIs that we use in the background. E.g., did you consistently implement the approach in the beginning where we talked about something like "--tts-parameter speed=1.2" or something along those lines, so when a certain TTS engine uses "speed" and another uses "velocity", the user can specify this without us needing to adapt the source code of our own CLI.
+
+-----------------------------------
+Yes, let's do this. Use our file 'default_models.json' for this, but as I suggested in the beginning, call it more generically "config.json". Or do you have a better idea?
+
+-----------------------------------
+In that config file, also allow the user to set the defaults, like the 0.85 threshold we talked about. Or the "auto" for the language. All defaults, write into the config. If the user deleted it from the config, or the value in the config is not valid, use hard-coded defaults the way they are defined right now. Allow default also for params that yet have no default, like --target-language.
+
+-----------------------------------
+The config is missing the required files that should be downloaded for the transcription engine, for example. Also move that into the config file.
+For the default parameters in config.json remove the ones for "run" if their already given for ther subcommands, because run is only an orchestrator. In the "run" section declare defaults only for arguments that are not given in any other block.
+
+-----------------------------------
+From this config
+"repository": "Systran/faster-whisper-large-v3",
+          "revision": "main",
+          "directory": "models/faster-whisper-large-v3",
+          "files": [
+            "README.md",
+            "config.json",
+            "model.bin",
+            "preprocessor_config.json",
+            "tokenizer.json",
+            "vocabulary.json"
+          ]
+You still need information how to create the download URL excatly, don't you? Therefore, you hide logic in the code.
+I would suggest you make an explicit map like:
+"files": [
+  {"name": "README.md", "url": "https://..."}
+]
+Do you agree?
+
+-----------------------------------
+I came across a manual transcription correction use case.
+This can be done easily by the user in the srt file. However, in the json, it's too complicated.
+So, I want the user to be able to adapt the srt file. Then run a command like: sync-srt-to-json or something similar. The program goes through all srt entries and checks if an identical entry in the json is there. If not it, the algorithm needs to do something along the lines of:
+If text in segment i does not match,
+from segment i to iterate over the following segments and check how many do not match until the next exact match.
+all segments in between (the non matching ones),
+copy 1:1 from srt into json.
+
+The problem here is, that we will loose a lot of meta information like the time stamps for the single words and accuracy. But we don't need this anyway, do we? As for language, or speaker id, take the values from the segment `i-1`. By the way, can we disable by default, and enable with a flag like "--give-transcription-details" that bunch of extra meta info?
+
+-----------------------------------
+I don't like the overwrite behavior for the case that --overwrite is not activated and the file exists. This will interrupt a "run" pipeline. If "--overwrite false" is set explicitly, then, yes, abort as is the case now. But if "--overwrite" is not set at all, then ask interactively with [y,N] options. If N, then cancle the whole process. Implement this for all subcommands, not only for "run".
+
+-----------------------------------
+I received this error:
+Error: Invalid SRT block: expected an index, timing line, and subtitle text.
+
+I guess the problem is that I deleted a whole segment from the srt file and integrated it into another one.
+Try to handle this gracefully. If necessary, just re-number the segments in the srt file. Also create a "corrected" srt file.
+If you can implement a tolerant parser, and if normal video players like VLC can also handle non-consecutive numbers, we don't need to create a corrected srt.
+If you still fail, show the user the exact SRT block that was being handled when the error occurred.
+
+-----------------------------------
+In the config.json, we define the default_voice_ids as a scaler. However, I want it to be an array. Our program should take the most highly ranked voiced from that array when more than 1 speaker is given according to the JSON metadata. In effect, if its an english segment, and speaker 1, take from the english voices the default_voice_ids[1 % len(default_voice_ids)]. As speaker_id and default_voice_ids are both arrays starting with 0, that will work. And we will recycle voices in case there are not enough of them.
+
+-----------------------------------
+I am thinking about a subcommand "validate-config".
+For the time being, it will take the "voice_ids" per model as overarching set and validate if all sets given in languages.<language>.voice_ids is a subset of "voice_ids" and if languages.<language>.default_voice_ids is a subset of languages.<language>.voice_ids.
+
+This command will be included into our "run" pileine. And it can also be skipped with "run --skip validate-config"
+Implement this new feature. If there are other validations already in place in the codebase, move them into this new subcommand. If some validation can only performed when a model was already downloaded - but yet it isn't - then skip that validation.
+
+-----------------------------------
+The error message is okay and human readable. To make it even easier for the user to find the error, after this message
+"Synthesis model 'kokoro', language 'en-us' default_voice_ids contains IDs absent from language voice_ids: xam_liam"
+Add:
+Compare
+  synthesize.models.kokoro.languages.`en-us`.default_voice_ids
+  to
+  synthesize.models.kokoro.languages.`en-us`.voice_ids
+
+Add the right paths to the objects for different comparision cases.
+
+-----------------------------------
+
+
+-----------------------------------
+
+
+-----------------------------------
 
 
 -----------------------------------

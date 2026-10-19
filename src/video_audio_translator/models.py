@@ -1,16 +1,16 @@
 """Configured model downloads using Python's standard library."""
 
-import json
 import os
 import re
 import sys
 import tempfile
 import time
-from importlib.resources import files
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+
+from .backend_registry import backend_definition, read_config
 
 
 def normalize_language(value: str) -> str:
@@ -21,11 +21,9 @@ def normalize_language(value: str) -> str:
 
 
 def model_config(task: str, config_path: Path | None = None,
-                 source_language: str = "de", target_language: str = "en",
-                 synth_model: str | None = None) -> dict:
-    text = (config_path.expanduser().read_text(encoding="utf-8-sig") if config_path
-            else files("video_audio_translator").joinpath("default_models.json").read_text(encoding="utf-8"))
-    config = json.loads(text)
+                 source_language: str = "de", target_language: str | None = None,
+                 synth_model: str | None = None, backend: str | None = None) -> dict:
+    config = read_config(config_path)
     model = config.get(task) if isinstance(config, dict) else None
     if not isinstance(model, dict):
         raise ValueError(f"Model configuration is missing task {task!r}.")
@@ -36,15 +34,22 @@ def model_config(task: str, config_path: Path | None = None,
             raise ValueError(f"Unknown synthesis model {name!r}. Configured models: {', '.join(available)}.")
         model = dict(available[name], name=name)
     model = dict(model)
+    if task in ("transcribe", "translate"):
+        definition = backend_definition(task, backend, config_path)
+        if definition["name"] != model.get("backend") and not isinstance(definition.get("model"), dict):
+            raise ValueError(f"Backend {definition['name']!r} needs its own model settings in "
+                             f"backends.{task}.{definition['name']}.model.")
+        model.update(definition.get("model", {}))
+        model["backend"] = definition["name"]
     if task == "translate":
+        if not target_language:
+            raise ValueError("Translation requires an explicit target language (--target-language).")
         source = normalize_language(source_language)
         target = normalize_language(target_language)
         if source == target:
             raise ValueError("Source and target languages are identical; no translation is needed.")
         if "repository_template" in model:
             model["repository"] = model["repository_template"].format(source=source, target=target)
-        elif (source, target) != ("de", "en"):
-            raise ValueError("This older config fixes the model to de-en. Add repository_template and language_pairs.")
         if "directory_template" in model:
             model["directory"] = model["directory_template"].format(source=source, target=target)
         pairs = model.get("language_pairs", {})
@@ -54,41 +59,59 @@ def model_config(task: str, config_path: Path | None = None,
         model["source_language"], model["target_language"] = source, target
         if not isinstance(model.get("target_prefix", ""), str):
             raise ValueError("target_prefix must be a string.")
-    for field in ("repository", "revision", "directory"):
-        if not isinstance(model.get(field), str) or not model[field].strip():
-            raise ValueError(f"Model configuration requires a nonempty {field!r} for {task}.")
-    if len(model["repository"].split("/")) != 2:
-        raise ValueError("Model repository must have the form publisher/model-name.")
-    names = model.get("files")
-    if not isinstance(names, list) or not names or len(set(map(str, names))) != len(names):
-        raise ValueError("Model files must be a nonempty list of unique filenames.")
-    for name in names:
+    if not isinstance(model.get("directory"), str) or not model["directory"].strip():
+        raise ValueError(f"Model configuration requires a nonempty directory for {task}.")
+    entries = model.get("files")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Model files must be a nonempty list of objects with name and url.")
+    resolved = []
+    names = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Each model file must be an object with name and url.")
+        name = entry.get("name")
         if not isinstance(name, str) or not name or "\\" in name:
             raise ValueError("Invalid filename in model configuration.")
         path = PurePosixPath(name)
         if path.is_absolute() or any(part in (".", "..") for part in name.split("/")) or ":" in name:
             raise ValueError(f"Model filenames must be relative paths without traversal: {name!r}")
+        if name.casefold() in names:
+            raise ValueError(f"Duplicate model filename: {name!r}")
+        names.add(name.casefold())
+        url = entry.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError(f"Model file {name!r} requires a download URL.")
+        try:
+            url = url.format(**{key: quote(str(model[field]), safe="/" if key == "repository" else "")
+                                for key, field in (("repository", "repository"), ("revision", "revision"),
+                                                   ("source", "source_language"), ("target", "target_language"))
+                                if isinstance(model.get(field), str) and model[field]})
+        except (KeyError, ValueError, IndexError, AttributeError) as error:
+            raise ValueError(f"Invalid URL template for model file {name!r}: {error}") from error
+        if urlsplit(url).scheme != "https" or not urlsplit(url).netloc:
+            raise ValueError(f"Model file {name!r} requires an absolute HTTPS URL.")
+        resolved.append(dict(entry, name=name, url=url))
+    model["files"] = resolved
     return model
 
 
+def model_filenames(model: dict) -> list[str]:
+    return [entry["name"] for entry in model["files"]]
+
+
 def model_url(model: dict, filename: str) -> str:
-    override = model.get("file_urls", {}).get(filename)
-    if override:
-        if not isinstance(override, str) or not override.startswith("https://"):
-            raise ValueError("Configured model download URLs must use HTTPS.")
-        return override
-    repository = quote(model["repository"], safe="/")
-    revision = quote(model["revision"], safe="")
-    name = quote(filename, safe="/")
-    return f"https://huggingface.co/{repository}/resolve/{revision}/{name}?download=true"
+    for entry in model["files"]:
+        if entry["name"] == filename:
+            return entry["url"]
+    raise ValueError(f"Requested download file is not in the model configuration: {filename!r}")
 
 
 def ensure_model(args) -> None:
     from .dependencies import interactive
 
-    model = getattr(args, "resolved_model", None) or model_config(args.command, args.models_config)
+    model = getattr(args, "resolved_model", None) or model_config(args.command, args.config_path)
     directory = args.model_path.expanduser().resolve()
-    required = [name for name in model["files"] if not name.lower().endswith(".md")]
+    required = [name for name in model_filenames(model) if not name.lower().endswith(".md")]
     if args.command == "translate" and (directory / "model.safetensors").is_file():
         required = [name for name in required if name != "pytorch_model.bin"]
     missing = [name for name in required
@@ -96,7 +119,7 @@ def ensure_model(args) -> None:
     if not missing:
         return
     print(f"\nModel files are missing or empty.\n\n"
-          f"Model: {model['repository']} (revision: {model['revision']})\n"
+          f"Model: {model.get('repository', model['directory'])} (revision: {model.get('revision', 'unspecified')})\n"
           f"Destination: {directory}\n\n"
           "Required files:\n" + "\n".join(f"  - {name}" for name in missing) +
           "\n\nModel downloads can be large. Existing nonempty files will be reused.\n",
@@ -108,15 +131,13 @@ def ensure_model(args) -> None:
         except EOFError:
             allowed = False
     if not allowed:
-        manual_source = ("\n" + "\n".join(f"  {model_url(model, name)}" for name in missing)
-                         if model.get("file_urls") else
-                         f"https://huggingface.co/{model['repository']}/tree/{model['revision']}")
+        manual_source = "\n" + "\n".join(f"  {name}: {model_url(model, name)}" for name in missing)
         raise ValueError("Model files were not downloaded. Rerun this command with "
                          "--auto-install true to download them automatically, "
                          "or download them manually from " + manual_source)
-    documentation = [name for name in model["files"] if name.lower().endswith(".md")
+    documentation = [name for name in model_filenames(model) if name.lower().endswith(".md")
                      and not (directory / name).is_file()]
-    download_model(args.command, directory, args.models_config, filenames=missing + documentation,
+    download_model(args.command, directory, args.config_path, filenames=missing + documentation,
                    resolved_model=model)
 
 
@@ -125,27 +146,12 @@ def download_model(task: str, destination: Path | None = None,
                    filenames: list[str] | None = None, resolved_model: dict | None = None) -> Path:
     model = resolved_model or model_config(task, config_path)
     directory = (destination or Path(model["directory"])).expanduser().resolve()
-    print(f"Model: {model['repository']} (revision: {model['revision']})\n"
+    print(f"Model: {model.get('repository', model['directory'])} (revision: {model.get('revision', 'unspecified')})\n"
           f"Destination: {directory}\n", file=sys.stderr, flush=True)
-    selected = model["files"] if filenames is None else filenames
-    if any(name not in model["files"] for name in selected):
+    names = model_filenames(model)
+    selected = names if filenames is None else filenames
+    if any(name not in names for name in selected):
         raise ValueError("Requested download file is not in the model configuration.")
-    if task == "translate":
-        url = f"https://huggingface.co/api/models/{quote(model['repository'], safe='/')}/revision/{quote(model['revision'], safe='')}"
-        try:
-            with urlopen(Request(url, headers={"User-Agent": "video-audio-translator/0.1"}), timeout=30) as response:
-                metadata = json.load(response)
-        except HTTPError as error:
-            raise ValueError(f"Cannot access translation model {model['repository']} (HTTP {error.code}). "
-                             "The requested pair/revision may be unavailable. Add a language_pairs override "
-                             "in your models config; no alternative language pair will be selected silently.") from error
-        except URLError as error:
-            raise ValueError(f"Cannot check translation model availability: {error.reason}") from error
-        available = {entry["rfilename"] for entry in metadata.get("siblings", [])}
-        absent = [name for name in selected if name not in available]
-        if absent:
-            raise ValueError(f"Model {model['repository']} does not provide: {', '.join(absent)}. "
-                             "Adjust the files list for this language_pairs entry in the models config.")
     for name in selected:
         target = directory.joinpath(*PurePosixPath(name).parts)
         if not target.resolve().is_relative_to(directory):
@@ -189,6 +195,11 @@ def download_model(task: str, destination: Path | None = None,
                 temporary.unlink()
             temporary = None
             print(f"Saved: {name} ({received / 1024**2:.1f} MiB)", file=sys.stderr, flush=True)
+        except HTTPError as error:
+            raise ValueError(f"Cannot download {name} (HTTP {error.code}). Check its configured URL:\n"
+                             f"{model_url(model, name)}") from error
+        except URLError as error:
+            raise ValueError(f"Cannot download {name}: {error.reason}") from error
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

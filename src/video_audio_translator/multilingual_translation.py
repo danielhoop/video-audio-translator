@@ -1,0 +1,196 @@
+"""Translate tagged source languages one model at a time, retaining source order."""
+
+import argparse
+import gc
+import hashlib
+import itertools
+import json
+import sys
+import time
+from datetime import datetime, timezone
+from importlib.metadata import version
+from pathlib import Path
+
+from . import __version__
+from .backend_registry import backend_class
+from .checkpoints import TranslationCheckpoint, file_identity
+from .dependencies import ensure_dependencies
+from .models import ensure_model, model_config, normalize_language
+from .options import parse_options
+from .output import check_outputs, output_paths, write_outputs
+from .gpu_errors import gpu_call
+from .translation import default_output, translation_units
+
+
+def run_multilingual_translation(args, document: dict, input_path: Path,
+                                 fallback: str, target: str) -> int:
+    if args.batch_size <= 0:
+        raise ValueError("--batch-size must be greater than zero.")
+    paths = output_paths((args.output or default_output(input_path, fallback, target)).expanduser().resolve())
+    def selected_language(segment):
+        return normalize_language(segment.get("language", fallback))
+    languages = list(dict.fromkeys(selected_language(segment) for segment in document["segments"]
+                                  if segment["text"].strip()))
+    needed = [language for language in languages if language != target]
+    if args.model_path is not None and len(needed) > 1:
+        raise ValueError("--model-path cannot select multiple translation language pairs. "
+                         "Configure their directories with --config instead.")
+    setups = {}
+    for language in needed:
+        config = model_config("translate", args.config_path, language, target, backend=args.backend)
+        directory = (args.model_path or Path(config["directory"])).expanduser().resolve()
+        args.overwrite = check_outputs(paths, input_path, directory, args.overwrite)
+        setup = argparse.Namespace(**vars(args))
+        setup.command = "translate"
+        setup.model_path, setup.resolved_model = directory, config
+        setups[language] = setup
+    # Check output protection even for an entirely target-language transcript.
+    if not setups:
+        args.overwrite = check_outputs(paths, input_path, None, args.overwrite)
+    # Complete all downloads/setup before inference or runtime restart.
+    for setup in setups.values():
+        adapter = backend_class("translate", setup.resolved_model["backend"], args.config_path, model=setup.resolved_model)
+        parse_options(args.backend_option, adapter.options)
+        ensure_model(setup)
+        adapter.validate_model(setup.model_path)
+    if setups:
+        for setup in setups.values():
+            ensure_dependencies(setup)
+    started = time.monotonic()
+    source_order = {segment["id"]: index for index, segment in enumerate(document["segments"])}
+    ordered_runs = [(language, list(run)) for language, run in
+                    itertools.groupby(document["segments"], key=selected_language)]
+    translated = []
+    checkpoints = []
+    model_reports = []
+    resumed_units = 0
+    input_hash = hashlib.sha256(input_path.read_bytes()).hexdigest()
+    runtime = {}
+    print(f"Translating source languages: {', '.join(languages) or '(empty transcript)'}. "
+          "Each required model is loaded at most once.", file=sys.stderr, flush=True)
+    for language in languages:
+        runs = [run for tag, run in ordered_runs if tag == language]
+        if language == target:
+            for run in runs:
+                for segment in run:
+                    if not segment["text"].strip():
+                        continue
+                    translated.append({
+                        "start": segment["start"], "end": segment["end"],
+                        "text": segment["text"].strip(), "source_text": segment["text"].strip(),
+                        "source_segment_ids": [segment["id"]], "source_order": source_order[segment["id"]],
+                        "speaker_id": segment.get("speaker_id", 0), "words": [],
+                        "source_language": language, "language": target, "translation_skipped": True,
+                        "timing_approximate": False,
+                    })
+            continue
+        setup = setups[language]
+        adapter = backend_class("translate", setup.resolved_model["backend"], args.config_path, model=setup.resolved_model)
+        options = parse_options(args.backend_option, adapter.options)
+        model_runtime = {name: version(name) for name in adapter.runtime_distributions}
+        runtime.update(model_runtime)
+        backend = None
+        checkpoint = None
+        try:
+            print(f"Loading {language}-to-{target} model on {args.device}: {setup.model_path}",
+                  file=sys.stderr, flush=True)
+            backend = gpu_call(args, adapter, setup.model_path, options,
+                              target_prefix=setup.resolved_model.get("target_prefix", ""), device=args.device)
+            # Build units within contiguous language runs, not filtered disjoint text.
+            units = []
+            for run in runs:
+                for unit in translation_units(run, backend, language):
+                    unit.update({"source_language": language,
+                                 "source_order": source_order[unit["source_segment_ids"][0]]})
+                    units.append(unit)
+            checkpoint_path = paths[0].with_name(paths[0].stem + f".partial.{language}.jsonl")
+            if checkpoint_path == input_path or checkpoint_path.is_relative_to(setup.model_path):
+                raise ValueError(f"Checkpoint must not replace the input or a model file: {checkpoint_path}")
+            signature = {
+                "task": "translate_multilingual", "application_version": __version__, "backend": adapter.name,
+                "backend_configuration": adapter.configuration,
+                "input": file_identity(input_path), "input_sha256": input_hash,
+                "model": [file_identity(path) for path in sorted(setup.model_path.iterdir())
+                          if path.is_file() and path.suffix.lower() in (".json", ".spm", ".bin", ".safetensors")],
+                "repository": setup.resolved_model.get("repository"), "revision": setup.resolved_model.get("revision"),
+                "source_language": language, "target_language": target,
+                "target_prefix": backend.target_prefix, "backend_options": backend.settings,
+                "batch_size": args.batch_size, "device": args.device, "runtime": model_runtime,
+                "units_count": len(units),
+                "units_sha256": hashlib.sha256(json.dumps(units, ensure_ascii=False, sort_keys=True,
+                                                           allow_nan=False).encode("utf-8")).hexdigest(),
+            }
+            checkpoint = TranslationCheckpoint(checkpoint_path, signature, units, resume=args.resume)
+            checkpoints.append(checkpoint)
+            resumed = len(checkpoint.segments)
+            last_percent = resumed * 100 // max(1, len(units))
+            resumed_units += resumed
+            print(f"Translation checkpoint: {checkpoint_path} ({resumed}/{len(units)} units reused).",
+                  file=sys.stderr, flush=True)
+            for offset in range(resumed, len(units), args.batch_size):
+                batch = units[offset:offset + args.batch_size]
+                texts = gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch])
+                if len(texts) != len(batch):
+                    raise ValueError("Translation backend returned the wrong number of results.")
+                checkpoint.add_batch([{"id": f"translation-{offset + index + 1:06d}", **unit,
+                                       "text": text, "words": []}
+                                      for index, (unit, text) in enumerate(zip(batch, texts))])
+                percent = len(checkpoint.segments) * 100 // len(units)
+                if percent > last_percent:
+                    print(f"  {language} -> {target}: {percent:3d}% | "
+                          f"{len(checkpoint.segments)}/{len(units)} units | "
+                          f"elapsed {time.monotonic() - started:.0f}s", file=sys.stderr, flush=True)
+                    last_percent = percent
+            checkpoint.finish()
+            translated.extend({**segment, "language": target, "translation_skipped": False}
+                              for segment in checkpoint.segments)
+            model_reports.append({"source_language": language, "target_language": target,
+                                  "backend": adapter.name, "backend_configuration": adapter.configuration,
+                                  "model_path": str(setup.model_path), "repository": setup.resolved_model.get("repository"),
+                                  "revision": setup.resolved_model.get("revision"), "target_prefix": backend.target_prefix,
+                                  "backend_options": backend.settings, "resumed_units": resumed})
+        except BaseException:
+            if checkpoint is not None:
+                checkpoint.preserve_pending()
+            print("\nCompleted language batches remain in their translation checkpoints. "
+                  "Rerun with the same input/settings to resume; skip earlier completed pipeline stages.",
+                  file=sys.stderr, flush=True)
+            raise
+        finally:
+            # Do not retain one backend while allocating the next language model.
+            if backend is not None:
+                del backend
+                gc.collect()
+                if args.device == "cuda" and adapter.configuration.get("runtime") == "pytorch":
+                    import torch
+
+                    torch.cuda.empty_cache()
+    translated.sort(key=lambda segment: (segment["start"], segment["source_order"]))
+    for index, segment in enumerate(translated, 1):
+        segment["id"] = f"translation-{index:06d}"
+    output = {
+        "schema_version": "1.0", "created_at": datetime.now(timezone.utc).isoformat(),
+        "language": target, "source_language": fallback, "source_languages": languages,
+        "timestamp_unit": "seconds", "timestamp_origin": document.get("timestamp_origin"),
+        "source": document.get("source"), "speakers": document.get("speakers", []),
+        "original_transcription": document,
+        "processing": {"task": "translate", "backends": sorted({item["backend"] for item in model_reports}), "device": args.device,
+                       "multilingual_source": True, "application_version": __version__,
+                       "input_transcript": str(input_path), "models": model_reports, "runtime": runtime,
+                       "resumed_units": resumed_units, "batch_size": args.batch_size,
+                       "elapsed_seconds": round(time.monotonic() - started, 3)},
+        "segments": translated, "text": " ".join(segment["text"] for segment in translated),
+    }
+    try:
+        write_outputs(output, paths, args.overwrite)
+    except BaseException:
+        print("Translation checkpoints retained because final publication failed.", file=sys.stderr, flush=True)
+        raise
+    for checkpoint in checkpoints:
+        try:
+            checkpoint.path.unlink()
+        except OSError as error:
+            print(f"Warning: output saved, but checkpoint cleanup failed: {error}", file=sys.stderr)
+    args.result_json = paths[0]
+    print(f"Wrote {len(translated)} translated units:\n{paths[0]}\n{paths[1]}")
+    return 0

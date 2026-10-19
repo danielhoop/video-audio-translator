@@ -1,693 +1,879 @@
 # Video/audio translator
 
-Local documentary dubbing pipeline: **German transcription** using
-Whisper large-v3 through faster-whisper. Generates a reusable JSON transcript and
-German SRT subtitles for reviewing recognition accuracy in VLC. The `translate`
-subcommand adds local German-to-English translation with timed English JSON/SRT.
-The `synthesize` subcommand generates voice-only narration. The `mux` subcommand
-copies the original video into a new MP4 with the narration replacing its audio.
-Background music reconstruction and voice cloning are not included.
+Create a translated version of a local video or audio file using local models:  
+**transcribe → translate → synthesize speech → assemble video**.
 
-## Install
+Run the whole pipeline or review and rerun each step separately. The replacement
+audio contains narration only; music and ambience mixed into the replaced track
+are not recreated. Other original audio tracks are preserved in the final video.
+For architecture and contributor information, see [README_dev.md](README_dev.md).
 
-Python **3.11 or newer** on Windows, Linux or macOS. Python 3.13 is installed on
-the development machine. Use an isolated environment; activation is optional.
+## Current default models
 
-Windows PowerShell, from the repository root:
+| Purpose | Current default |
+| --- | --- |
+| Transcription | Whisper large-v3 through the `faster-whisper` backend |
+| Speaker detection (optional) | NVIDIA Nemotron-3-Diarization |
+| Text language detection (optional) | Lingua, used with `--multilingual-source` to label transcript segments |
+| Translation | Marian OPUS-MT models selected by language pair |
+| Text-to-speech (TTS) | Kokoro-82M through `kokoro-onnx`; default English voice: Liam (`am_liam`). [Available voices](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md) · [Listen to voices online](https://huggingface.co/spaces/hexgrad/Kokoro-TTS) |
+
+The instructions below use general terms such as “transcription model” and
+“TTS engine”. Exact identifiers and paths are shown where needed to run commands.
+Available models, languages, and settings depend on the installed backend.
+
+## Installation
+
+Use Python **3.11–3.13** and run these commands from the repository root.
+The project requires Python >=3.11; the current TTS engine dependency supports up to 3.13.
+
+**Windows PowerShell:**
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\Activate.ps1
 ```
 
-Linux/macOS:
+**Linux/macOS:**
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
+source .venv/bin/activate
 ```
 
-Examples below use `python` to mean the environment's interpreter. Either activate
-the environment or replace `python` with its full path as above. Installation
-needs internet access. Missing models can be downloaded before inference with consent;
-inference itself uses local files.
-PyAV bundles FFmpeg libraries, so no separate FFmpeg executable is required.
-
-CPU transcription and progress reporting have been confirmed working by the user.
-GPU execution additionally requires the optional runtime dependencies below.
-
-## Local files
-
-Default models are configured in
-`src/video_audio_translator/default_models.json`. Each task specifies a Hugging Face
-repository, revision, local directory, and file list. The downloader constructs the
-`https://huggingface.co/<repository>/resolve/<revision>/<file>?download=true` URLs.
-All six requested Whisper files, including README.md, are configured.
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator transcribe --input media/documentary.mp4 --auto-install true
-.\.venv\Scripts\python.exe -m video_audio_translator translate --input media/generated/documentary.de.json --auto-install true
-```
-
-Both operations check for missing model files and prompt in interactive terminals:
-`Download the missing model files now? [y/N]`. `--auto-install true` (or the
-bare flag) authorizes downloading without a prompt. `--auto-install false`
-disables downloads and prompts. Noninteractive runs never wait for input; without
-authorization they print guidance and exit with an error. `--auto-install` controls
-Python dependencies independently; it does not authorize model downloads.
-
-Downloads use Python's standard library; no curl or Hugging Face CLI installation
-is needed. After setup, the requested operation continues. Existing nonempty files
-are skipped. Downloads stream to temporary files, report progress, check available
-Content-Length and publish only complete files. A failed download removes its
-temporary file; rerunning skips the files already completed but restarts the failed
-file from the beginning. Empty model files are replaced after download approval.
-Existing files are not checksum-verified. For a suspect model, use a fresh model
-directory. `--overwrite` applies only to transcript outputs, not model weights.
-
-`main` is the configured revision. These URLs usually remain usable, but files on
-`main` can change. For reproducible downloads, replace `revision` with an exact
-repository commit hash. After changing revisions, use a new model
-directory so cached files are not mixed with files from another revision.
-
-`--models-config path/to/models.json` selects an alternate config file for
-`transcribe` or `translate`. Relative directories remain relative
-to the current working directory, including with a custom config. `--model-path`
-overrides the configured directory. Configuration does not change supported backend
-architectures; translation language pairs resolve through templates and overrides
-described below. The packaged JSON is included in installations.
-Inference still reads local files only; approved downloads happen during setup.
-
-```text
-models/faster-whisper-large-v3/   # Local CTranslate2 model
-media/documentary.mp4            # Input video (or any other audio/video path)
-transcripts/                    # Generated JSON and SRT
-src/video_audio_translator/      # Python package
-```
-
-Download the files from [Systran/faster-whisper-large-v3](https://huggingface.co/Systran/faster-whisper-large-v3/tree/main)
-using a browser, preserving their names, and place them together in the model folder:
-`model.bin`, `config.json`, `preprocessor_config.json`, `tokenizer.json`, `vocabulary.json`.
-Do not substitute a PyTorch `.pt` or GGUF model; those use different runtimes.
-Model, input and output paths are configurable and may be outside the repository.
-Relative paths are resolved from the current working directory.
-`media/`, `models/`, `transcripts/`, and `.venv/` are ignored by Git.
-
-## Transcribe
-
-The CLI checks dependencies for the requested operation before processing media.
-CPU transcription checks the recognition/decoding packages; CUDA transcription
-and `check-gpu` additionally check runtime library loading. Existing working manual
-CUDA installations are accepted without requiring NVIDIA pip packages.
-
-When a required package/library is missing, an interactive terminal shows the exact
-installation command and asks `Install these dependencies now? [y/N]`. Choosing yes
-runs pip with the same Python interpreter as the CLI and then continues the request.
-GPU packages are large downloads. Drivers and system runtimes cannot be installed
-through pip; errors explain the manual steps. Installing pip packages does not
-guarantee that incompatible or corrupt native libraries can be repaired automatically.
-
-For automatic installation without a question, add `--auto-install true` (or just
-`--auto-install`). To prevent installation and prompts, use `--auto-install false`.
-If installation is declined, unavailable or fails, the command prints next steps.
-Errors pause with `Press Enter to close...` when attached to an interactive terminal.
-Use `--pause-on-error never` to disable this behavior. Redirected/noninteractive runs
-never wait for keyboard input and exit with a nonzero status on failure.
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator transcribe `
-  --input media/documentary.mp4 `
-  --output transcripts/documentary.de.gpu.json `
-  --device cuda --auto-install true
-```
-
-After installing GPU libraries the CLI restarts the same operation in a fresh Python
-process. On Linux it supplies the NVIDIA pip-package library directories through
-LD_LIBRARY_PATH for that process. It does not modify system environment settings.
-Bootstrap still requires Python and this CLI package to be installed initially;
-the setup here concerns operation-specific dependencies.
-
-```powershell
-python -m video_audio_translator transcribe --input ".\media\documentary.mp4"
-```
-
-Defaults: local `models/faster-whisper-large-v3`, German (`de`), CUDA with INT8/FP16,
-first audio stream, speech detection (VAD) enabled, word timestamps enabled.
-Output defaults to `media/generated/documentary.de.json` and
-`media/generated/documentary.de.srt`. The `generated/` directory is created
-beside the input file, including when the input is outside this repository.
-For arbitrary inputs the default stem is `<input-stem>.<requested-language>`;
-automatic language detection uses the suffix `.auto`.
-
-Explicit paths and options:
-
-```powershell
-python -m video_audio_translator transcribe `
-  --backend faster-whisper `
-  --model-path ".\models\faster-whisper-large-v3" `
-  --input ".\media\documentary.mp4" `
-  --output ".\transcripts\documentary.de.json" `
-  --language de `
-  --device cpu `
-  --backend-option beam_size=5 `
-  --backend-option condition_on_previous_text=false
-```
-
-An explicit `--output` can be a base filename or end in `.json` or `.srt`; both
-sibling files are always written. If neither recognized suffix is present, `.json`
-is appended, preserving dots in the base name (e.g. `documentary.de` produces
-`documentary.de.json` and `documentary.de.srt`).
-Existing files are protected unless `--overwrite` is supplied. Decoding
-or recognition failure leaves no new final outputs. Both files are staged first;
-each final file is replaced atomically, but replacing an existing pair is not a
-transaction across both files. A process/machine failure between replacements can
-leave a mismatched pair; rerun with `--overwrite` in that case.
-
-Other common flags:
-
-| Flag | Meaning |
-| --- | --- |
-| `--language de` | Original language; `auto` enables detection. |
-| `--audio-stream 0` | Zero-based **audio** stream index, not absolute container stream index. |
-| `--vad` / `--no-vad` | Enable/disable speech detection. |
-| `--initial-prompt "..."` | Source-language terminology and proper-name hints. |
-| `--resume` / `--no-resume` | Resume a matching transcription checkpoint (default), or start afresh. |
-| `--device cpu` / `--device cuda` | CPU or NVIDIA CUDA execution (default: CUDA for transcription). |
-| `--compute-type auto` | INT8 on CPU; INT8/FP16 on CUDA. Explicit precision is also accepted. |
-| `--verbose` | Debug logs and error tracebacks. |
-| `--list-backend-options` | Show backend-specific names, types, defaults; no input/model required. |
-
-### Backend-specific parameters
-
-```powershell
-python -m video_audio_translator transcribe --list-backend-options
-python -m video_audio_translator transcribe --help
-```
-
-Repeat `--backend-option KEY=VALUE`. Use JSON for numbers, lowercase booleans,
-`null`, arrays, and objects; ordinary strings need no JSON quoting. For strings
-that look like JSON values, include JSON double quotes to force a string.
-PowerShell example of a list:
-
-```powershell
-python -m video_audio_translator transcribe --input media/documentary.mp4 `
-  --backend-option 'temperature=[0.0,0.2,0.4]' `
-  --backend-option cpu_threads=8
-```
-
-`cpu_threads`, `num_workers`, and `device_index` configure model loading. Other
-listed options configure transcription. `vad_parameters` accepts a JSON object;
-its supported field names are also shown by `--list-backend-options`.
-Unknown keys, duplicate keys, incompatible types and selected invalid ranges
-are rejected before loading model weights. The backend retains responsibility
-for its remaining semantic constraints. Common parameters cannot be overridden
-through backend options. Task, timestamp mode, multilingual detection and clipping
-are reserved to preserve German transcription and the original audio timeline.
-`word_timestamps=false` is available if segment timing is sufficient.
-
-### Hardware
-
-CPU works on Windows/Linux/macOS. Large-v3 may be slow on CPU. NVIDIA acceleration
-requires compatible CUDA 12 cuBLAS and cuDNN 9 libraries in the library search path;
-installing an NVIDIA driver alone may not supply them. See
-[faster-whisper GPU requirements](https://github.com/SYSTRAN/faster-whisper#gpu).
-
-Install the optional GPU dependencies into the same virtual environment (large
-downloads: NVIDIA cuBLAS, CUDA runtime and cuDNN packages):
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -e ".[gpu]"
-.\.venv\Scripts\python.exe -m video_audio_translator check-gpu
-```
-
-On Windows the application discovers the installed NVIDIA packages' DLL directories
-and registers them for the current process. No system PATH changes or CUDA Toolkit
-installation are needed with these packages; a compatible NVIDIA driver is required.
-A manual CUDA 12/cuDNN 9 installation on PATH is also supported.
-
-On Linux, make the pip packages' libraries discoverable **before** starting Python:
-
-```sh
-.venv/bin/python -m pip install -e '.[gpu]'
-export LD_LIBRARY_PATH="$(.venv/bin/python -c 'from importlib.metadata import distribution; from pathlib import Path; packages=("nvidia-cuda-runtime-cu12", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"); print(":".join(sorted({str(Path(distribution(p).locate_file(f)).parent) for p in packages for f in distribution(p).files or [] if ".so" in str(f) and "/lib/" in str(f)})))')${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-.venv/bin/python -m video_audio_translator check-gpu
-```
-
-`check-gpu --device-index 0` verifies device availability, supported precision,
-and loading cuBLAS/cuDNN without loading the model or decoding media. It does not
-guarantee sufficient VRAM or exercise every cuDNN inference kernel. Errors exit
-with a nonzero status and report missing setup steps. The transcription command
-performs the same checks before audio decoding. Multi-GPU selections through
-`--backend-option 'device_index=[0,1]'` validate all selected devices.
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator transcribe `
-  --input media/documentary.mp4 `
-  --output transcripts/documentary.de.gpu.json `
-  --device cuda --compute-type int8_float16
-```
-
-The development machine has an RTX 3050 laptop GPU with 4 GB VRAM. Quantization
-reduces memory use but does not guarantee that this model fits with all settings.
-There is no automatic switch to CPU if CUDA fails; use `--device cpu` explicitly.
-Apple GPU execution is not supported by this backend.
-An out-of-memory error reports possible next steps. Keep model workers at their
-default of one on the 4 GB GPU; increasing workers can increase memory consumption.
-The existing CPU transcript is preserved by the separate `.gpu` output name above.
-
-## Review in VLC
-
-Open the original documentary, then choose **Subtitle > Add Subtitle File** and
-select `media/generated/documentary.de.srt` (or your explicit output path).
-An SRT with the same stem as the video,
-placed alongside the video, can also be discovered automatically by VLC.
-
-SRT is UTF-8 with millisecond timestamps. Cues are split using word timing when
-available, targeting 84 characters and six seconds, with 42-character line wrapping.
-Without reliable word coverage the full segment text is preserved. These targets
-are heuristics, not a guarantee of exactly two lines or grammatical sentence breaks.
-
-Music is fed directly to recognition. VAD skips likely nonspeech regions but does
-not separate music from speech. Recognition can miss words or invent text; model
-metrics are diagnostic signals, not calibrated correctness probabilities.
-
-## JSON format (schema version 1.0)
-
-The JSON is the canonical pipeline artifact; SRT is the review/export format.
-All timestamps are seconds relative to the **start of the decoded audio stream**.
-The normal documentary case assumes that audio starts with the video; container
-edit lists, discontinuities or unusual audio/video start offsets may need a subtitle
-delay in VLC and are not corrected here.
-
-Top-level fields include `schema_version`, `created_at`, `timestamp_unit`,
-`timestamp_origin`, `source`, `language`, `speakers`, `processing`, `segments`, `text`.
-Processing records model path, dependency version, device, effective decoding/VAD
-settings and elapsed time. Segments have stable sequential IDs, `start`, `end`,
-`text`, `speaker_id`, optional word timings (an empty list when disabled), and
-recognition metrics. The single `narrator` label is an assumption, not diarization.
-Nonfinite numeric metadata (`inf`, `-inf`, `NaN`) is exported as JSON `null`;
-this includes unbounded backend settings such as VAD maximum speech duration.
-Segment and word timestamps must remain finite and valid; invalid timing is rejected.
-Word text retains leading spaces from the backend; segment text is trimmed.
-No-speech input produces an empty segment list and SRT with a console notice.
-
-Future stages will synthesize the translated English text as speech,
-and place it approximately on the original timeline. A few seconds of sentence
-drift is acceptable; exact word placement and lip synchronization are unnecessary.
-
-## Translate a transcript locally
-
-Use the same CLI with the **translate** subcommand. It reads the transcription's
-**JSON** file, not the video or SRT, and writes translated JSON and SRT.
-The first backend uses [Helsinki-NLP/opus-mt-de-en](https://huggingface.co/Helsinki-NLP/opus-mt-de-en),
-a compact Marian German-to-English model suitable for trying on CPU. This is a
-baseline, not a claim that this older model provides the best available translation.
-Names, technical terminology and cross-sentence references still need review.
-
-### Download the translation model
-
-The translation model is separate from Whisper. Download these files from the
-[model files page](https://huggingface.co/Helsinki-NLP/opus-mt-de-en/tree/main) into
-`models/opus-mt-de-en/`:
-
-- `config.json`
-- `generation_config.json`
-- `tokenizer_config.json`
-- `source.spm`
-- `target.spm`
-- `vocab.json`
-- `pytorch_model.bin` (or `model.safetensors`, if available)
-
-Alternatively, with the Hugging Face CLI installed in the environment:
-
-```powershell
-.\.venv\Scripts\hf.exe download Helsinki-NLP/opus-mt-de-en --local-dir models/opus-mt-de-en --include config.json generation_config.json tokenizer_config.json source.spm target.spm vocab.json pytorch_model.bin
-```
-
-To download missing files through the translation command itself:
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator translate --input media/generated/documentary.de.json --auto-install true
-```
-
-Model loading is local-only. Missing model files prompt for download before any
-translation dependency downloads. `--model-path` can point to a different local
-copy of the Marian model for the selected language pair. Other model architectures
-need their own adapters; swapping arbitrary model directories is not supported.
-
-### Run
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator translate --input media/generated/documentary.de.json --auto-install true
-```
-
-Default outputs: `media/generated/documentary.en.json` and `.srt`.
-Without `--auto-install true`, an interactive terminal asks before installing missing
-translation packages. The optional manual installation is
-`python -m pip install -e ".[translation]"`. CPU is the default; `--device cuda`
-enables GPU translation with CUDA-enabled PyTorch. Installation may download a large PyTorch
-wheel. Once packages and model files are present, inference works offline.
-
-Common options: `--input`, `--output`, `--model-path`, `--backend marian`,
-`--source-language de` (optional assertion), `--target-language en` (default: en), `--device cpu`, `--batch-size 4`,
-`--resume`/`--no-resume`, `--overwrite`, `--verbose`, and the shared dependency/pause options.
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator translate --list-backend-options
-.\.venv\Scripts\python.exe -m video_audio_translator translate --input media/generated/documentary.de.json --backend-option num_beams=5 --backend-option max_new_tokens=384
-```
-
-Translation keeps the complete German transcript under `original_transcription`.
-Each English segment records `source_text`, `source_segment_ids` and its source
-time window. Adjacent recognition fragments are joined until a sentence ending,
-speaker change, pause over two seconds or token limit. Overlong source segments
-are split at word boundaries; their internal times are distributed proportionally
-and marked `timing_approximate`. There is no target word alignment: English word
-timings are empty, and SRT uses the translated unit's complete source window.
-Long translated units can have more than two subtitle lines. This stage does not
-fit synthesized speech duration or guarantee sentence/document-level consistency.
-Model input is never silently truncated; incomplete generation fails with guidance.
-
-## Interrupt and resume translation
-
-Translation buffers completed batches and appends them to a journal beside its final
-output, for example `media/generated/documentary.en.partial.jsonl`. Ctrl+C or a
-crash leaves completed batches available. Rerun the same `translate` command to
-reuse them automatically and continue with the next batch; an unfinished batch
-is generated again. No overlap or text matching is needed.
-
-The input transcript (including its content hash), model files, language pair,
-target prefix, generation settings, device, batch size, runtime versions and
-grouped source units must match. Incompatible checkpoints produce an error with
-guidance to use another output path or `--no-resume`. Completed records are
-validated against their source units and IDs; a torn final journal record is
-ignored. Completed batches are validated before progress is printed; pending
-records are written and synced at a 60-second wall-clock interval, checked as
-batches finish. Completion and graceful interruption/error force a final flush.
-The model is still loaded and source units rebuilt to validate a resume, but
-completed batches do not run translation inference again.
-
-The checkpoint is retained after errors and removed only after both final JSON
-and SRT are saved. `--no-resume` starts a new checkpoint; it does not authorize
-overwriting final files (`--overwrite` remains required). Processing metadata
-records how many units were reused. Partial journals are internal recovery files,
-not input for synthesis.
-
-To resume a pipeline that already completed transcription, retain that completed
-JSON and add `--skip transcribe` to `run`; keep translation enabled so it can resume.
-This also avoids regenerating the source transcript and invalidating its checkpoint.
-
-## Interrupt and resume transcription
-
-Transcription saves completed segments to a persistent journal alongside its final
-output, for example `media/generated/documentary.de.partial.jsonl`. Completed
-segments are buffered, then appended and synced at a 60-second wall-clock interval,
-checked as segments arrive. Completion and graceful interruption/error force a
-final flush of eligible records. Ctrl+C or a crash leaves that
-checkpoint available; rerun the same command to resume automatically.
-
-Resume retains the saved prefix and restarts at a segment boundary roughly 30
-seconds before the last saved speech (or from the beginning for shorter progress).
-It prefers a nearby earlier pause when possible. The last 223 Whisper tokens from
-the retained text before that boundary are supplied as context. Text after the
-boundary is replaced, rather than matched or appended twice; word and segment
-timestamps remain relative to the original audio start. Previously detected
-language is reused when `--language auto` was selected.
-
-The previous saved tail stays intact until new segments catch up with it, or the
-resumed pass successfully finishes. A second interruption during that overlap
-therefore preserves the older checkpoint. An incomplete last journal record from
-a crash is ignored on restart; malformed complete records are reported as errors.
-The journal is removed only after both final JSON and SRT outputs are saved.
-
-Input/model paths, sizes and modification times, audio track, language, runtime
-versions and transcription settings must match. A mismatch stops with guidance;
-`--no-resume` deliberately starts a new checkpoint. Final outputs still require
-`--overwrite` to replace. The journal is internal recovery data, not an input for
-`translate`; downstream stages receive only completed transcript JSON.
-
-Resume works in `transcribe` and `run`. In `run`, `--resume`/`--no-resume` controls
-transcription recovery, translation recovery and synthesis clip reuse. Keep transcription enabled
-to resume a partial transcript; `--skip transcribe` requires a completed JSON.
-The source audio is still decoded again on restart; only recognition work before
-the restart boundary is avoided. Restarting does not restore Whisper's exact
-internal state, so text in the replaced section can change.
-
-Both journals use compact JSONL: one JSON record per line, without indentation
-or separator spaces. Writes append only new records, not the whole transcript.
-The save interval uses elapsed processing time (`monotonic` clock), never the
-audio position. A forced termination can lose work since the last disk flush;
-an individual long-running inference step can delay the next interval check.
-Graceful Ctrl+C saves completed pending work. During transcription overlap, the
-old durable tail is retained until its replacement catches up or finishes.
-
-## Run the whole pipeline
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator run --input media/documentary.mp4 --source-language de --target-language en --auto-install true
-```
-
-`run` performs transcription, translation, synthesis and video assembly sequentially,
-passing artifact paths internally. For video input, the fourth step creates
-`media/generated/documentary.en.mp4` by copying video and AAC packets without
-re-encoding. Original audio tracks are replaced with the single narration track.
-There are no shell pipes or progress messages to parse. The German transcript is
-saved first under `media/generated/`; English translations and narration are saved
-in the same directory. Translation and synthesis always default to the directory
-of their input file, including when it is outside `generated/`.
-Use `--skip synthesize --skip mux` to stop after translation. If translation fails, the source transcript remains
-available: retry with standalone `translate` rather than repeating transcription.
-Existing output protection still applies; `--overwrite` explicitly replaces outputs.
-
-Use `--skip mux` to stop after narration, or `--video-output path/to/translated.mp4`
-to override the final video path. By default the MP4 is saved beside the narration.
-Audio-only inputs and `--max-segments` synthesis previews skip video assembly.
-Supplying `--video-output` requires a video input, an enabled mux stage and no
-preview. Synthesis can be skipped when an existing narration file is available.
-
-`--skip` is repeatable and accepts exactly `transcribe`, `translate`, `synthesize`
-or `mux`. Unknown names are CLI errors. For example, to reuse the existing German
-transcript, translate it, and synthesize narration without assembling video:
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator run --input media/documentary.mp4 --target-language en --skip transcribe --skip mux --auto-install
-```
-
-Skipping a stage skips only that operation. If a later enabled stage needs its
-output, that artifact must already exist. Default paths stay the same; use
-`--transcription-output`, `--output`, or `--speech-output` to select existing
-transcription JSON, translated JSON, or narration M4A respectively. A missing
-artifact produces an error with its expected path and the relevant option.
-Skipped stages do not install dependencies, download models, or overwrite their
-artifacts. Progress numbering counts only enabled stages. Skipping all stages
-exits without doing work. The earlier stage-specific skip flags have been removed.
-
-### Select an audio track
-
-Audio tracks are numbered separately from container streams: `0` is the first
-audio track, `1` the second. Discover languages, titles, codecs and bitrates with:
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator list-audio-tracks --input media/documentary.mp4
-```
-
-Then add `--audio-stream 1` to `transcribe` or `run` to select the second track.
-The selected track supplies the transcription, source bitrate and timing origin.
-The default remains `--audio-stream 0`.
-
-### Assemble a video from existing narration
-
-If assembly fails, keep the completed artifacts and retry just this step:
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator mux --input media/documentary.mp4 --audio media/generated/documentary.en.kokoro.am_liam.m4a --language en
-```
-
-Use the same `--audio-stream` chosen for transcription to preserve its timing
-offset relative to the picture. The default is zero. `--output` selects a custom
-MP4 path; `--overwrite` replaces an existing output. The original video and
-replacement audio are always protected. Missing PyAV dependencies use the same
-interactive setup and `--auto-install` behavior as other commands.
-
-Assembly copies video streams and the one AAC narration stream; existing audio,
-subtitles and data tracks are omitted. It keeps the original video timestamps and
-aligns narration to the selected original audio track's start. Neither stream is
-cut to match the other's duration. If narration extends past the picture, a warning
-is printed; there is no generated freeze frame or stretched video. The source video
-codec must fit MP4; incompatibility produces an error instead of re-encoding.
-Packet copying uses [PyAV's remuxing API](https://pyav.basswood.io/docs/stable/cookbook/basics.html).
-
-No subtitle track is embedded by assembly. VLC can automatically discover nearby
-SRT files with matching names, which can make the translated video show subtitles
-by default. This is player behavior, separate from the AAC audio track; see
-[VLC subtitle autodetection](https://videolan.videolan.me/vlc-3.0/libvlc-module_8c.html).
-
-The `run` command requires `--target-language`. Its source defaults to German;
-`--source-language auto` requests Whisper detection. `--device cuda` applies only
-to transcription; `--translation-device cuda` and `--synthesis-device cuda` select
-GPU execution for those stages separately. The unified `--auto-install` flag
-and `--models-config` are shared across stages. Use `--output` for the translated
-output, `--transcription-output` for the intermediate output, and separate
-`--transcription-model-path` / `--translation-model-path` for model overrides.
-Backend options are also separate:
-`--transcription-backend-option beam_size=5` and
-`--translation-backend-option num_beams=5`. Synthesis has `--synth-model`, `--voice`,
-`--speed`, `--synthesis-model-path`, `--speech-output`, `--synthesis-timing`,
-`--max-segments`, `--max-drift`, `--resume`/`--no-resume` and repeatable
-`--synthesis-backend-option`. `--output` continues to mean translated JSON/SRT output.
-
-## Generate narration locally
-
-Start with five segments from an existing English translation:
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator synthesize --input media/generated/documentary.en.json --synth-model kokoro --voice am_liam --max-segments 5 --auto-install true
-```
-
-Replace the input with your actual JSON path. Remove `--max-segments 5` for the full
-track. Kokoro and Liam are the English defaults, so `--synth-model` and `--voice`
-can be omitted. `--voice Liam`/`liam` is an alias for `am_liam`.
-
-Default outputs for that example are:
-
-- `media/generated/documentary.en.kokoro.am_liam.preview.m4a`
-- The matching `.json` timing report.
-- A matching `.clips/` directory containing generated passage FLAC files.
-
-Full tracks omit `.preview`. `--output path/to/narration` or `narration.m4a` selects
-a custom M4A path and matching JSON report. Existing outputs require `--overwrite`.
-The final audio is mono AAC in M4A, containing narration and silence only.
-FLAC clips preserve the model's 24 kHz PCM16 audio losslessly.
-The selected source audio stream bitrate is stored as `source.audio_bit_rate_bps`
-in transcription JSON and preserved through translation. Synthesis uses that value
-as its AAC target bitrate, falling back to **125 kb/s** when absent or invalid
-(including older transcripts). It does not use the video/container bitrate.
-Override this with `--audio-bitrate` on `synthesize` or `run`: `125`, `125k`,
-`125K` and `125000` all request 125 kb/s. Bare positive integers up to and including
-1000 are multiplied by 1000; larger bare integers are bits/s. A `k` or `K` suffix
-always multiplies by 1000. Zero, negative and malformed values are rejected.
-The override takes precedence over the source JSON bitrate and the fallback.
-The synthesis report records the target bitrate and whether it came from the
-CLI override, source metadata or the default. Actual AAC average bitrate may differ.
-Encoding uses PyAV; no separate FFmpeg executable or temporary WAV track is needed. A full aligned
-track is padded to the original duration if shorter; it may extend past the video
-if the narration cannot fit naturally. No words are cut to force it to fit.
-
-Synthesis defaults to NVIDIA CUDA and uses [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx).
-Use `--device cpu` for CPU execution through ONNX Runtime. There is no silent CPU fallback.
-The same Kokoro voice model runs through ONNX with espeak-ng phonemization; exact
-pronunciation/prosody may differ from the original PyTorch/Misaki demo. Optional
-dependencies are installed using the existing prompt or --auto-install true.
-Manual install: `python -m pip install -e ".[synthesis]"`. The pinned runtime
-supports Python 3.10-3.13; this project requires Python >=3.11.
-The packaged espeak-ng loader supplies the phonemizer libraries/data; if native
-loading fails, consult its error, or configure PHONEMIZER_ESPEAK_LIBRARY for a
-manual espeak-ng installation. Kokoro uses ONNX Runtime rather than PyTorch,
-including when running on GPU.
-
-### GPU translation and synthesis
-
-Synthesis defaults to CUDA; translation defaults to CPU. Both accept `--device cuda`
-or `--device cpu`. In `run`, synthesis also defaults to CUDA; use
-`--synthesis-device cpu` to change it. For example:
-
-```powershell
-.\.venv\Scripts\python.exe -m video_audio_translator synthesize --input media/generated/documentary.en.json --device cuda --auto-install true
-.\.venv\Scripts\python.exe -m video_audio_translator translate --input media/generated/documentary.de.json --target-language en --device cuda --auto-install true
-```
-
-The CLI checks each runtime and asks before installing missing dependencies in an
-interactive terminal. `--auto-install true` authorizes installation without that
-question. Translation installs CUDA-enabled PyTorch 2.8.0 from the official CUDA
-12.8 wheel index if needed. Synthesis installs ONNX Runtime GPU 1.21–1.26 with
-its CUDA/cuDNN dependencies, replacing conflicting CPU/GPU ONNX installations.
-This range keeps synthesis on CUDA 12 with the transcription runtime. Installing
-these packages can involve large downloads; NVIDIA drivers must already work.
-GPU ONNX Runtime also supports explicit CPU execution.
-
-Setup restarts the command after installation. The pipeline checks all selected
-runtimes before writing stage outputs. GPU inference has not been verified on
-this machine from the agent environment.
-
-Synthesis keeps completed clips under `<output-stem>.clips/`. Stable hashes include
-the text, model file metadata, voice, language, generation settings, runtime versions
-and device. Default `--resume` validates and reuses matching FLAC files (or legacy WAV clips, copied to FLAC) after a
-crash; incomplete clips are regenerated, and the final track is assembled again.
-CPU and GPU clips use separate cache entries. If final outputs already exist, use
-`--overwrite` to replace them while reusing matching clips.
-
-Model files live in `models/kokoro-82m/`. The synthesis section of
-`default_models.json` declares each model's backend, directory, downloadable files,
-explicit file URLs, languages and voice defaults. `--auto-install` authorizes both
-model downloads and package installation. Configured HTTPS file URLs can
-point to non-Hugging-Face hosts; Kokoro uses its ONNX runtime project's model release.
-
-Model selection is separate from voice selection. The current `kokoro` adapter
-supports English (US/UK), Spanish, French, Italian, Brazilian Portuguese and Hindi.
-Voice/language compatibility is checked before downloading or generating audio.
-It rejects Russian. A future Russian-capable engine will require a registered
-adapter plus another model entry; a config name alone cannot implement an engine.
-Use `run ... --skip synthesize --skip mux` for languages without a synthesis backend yet.
-
-Useful options:
-
-- `--speed 1.0`: speaking rate, accepted range 0.5 to 2.0; no automatic speed changes.
-- `--timing aligned`: place passages near their source starts, adding silence and
-  shifting later passages when speech would overlap. Default drift warnings start
-  at three seconds (`--max-drift`). Larger drift is reported rather than truncated.
-- `--timing sequential`: continuous listening without original source pauses.
-- `--max-segments 5`: preview only the first five input segments, grouped naturally.
-- `--resume` / `--no-resume`: reuse matching clips or regenerate them.
-- `--list-backend-options`: show trim, pause and continuity settings.
-- `--backend-option sentence_pause=0.3`: an example of backend-specific control.
-
-The timing report links each passage to source segment IDs, source windows, actual
-audio times, drift and cache paths. Clip caches include model file identity, text,
-voice, language, speed/options and runtime versions in their keys. Valid cached
-clips can be reused without loading the synthesis engine. A failure preserves
-completed clips, so retrying can resume generation. Final M4A and report publication
-is atomic per file, not a transaction covering both files.
-
-Implementation checks used simulated audio; actual Kokoro inference could not be
-verified in the agent environment because its package index did not provide the
-runtime. CLI setup will attempt installation/download in your local terminal.
-
-## Translation language pairs
-
-Standalone `translate` reads the source language from the JSON. An explicitly
-provided `--source-language` must agree with it. `--target-language` selects the
-output language (English by default), is stored in JSON, and appears in output
-filenames. Identical source/target languages are rejected before inference.
-
-The translation config uses templates plus a small exception mapping:
+Examples below use `python` from the activated environment. Without activation,
+replace it with `.\.venv\Scripts\python.exe` on Windows or `.venv/bin/python`
+on Linux/macOS. Quote paths containing spaces. Relative paths use the current
+working directory. Place inputs in `media/` or provide any other local path.
+
+Missing models and operation-specific dependencies are offered for installation
+in interactive terminals. Add **`--auto-install`** to authorize both dependency
+installation and model downloads without questions. Downloads can be large.
+After setup, inference runs locally. No separate FFmpeg executable is needed.
+
+**Hardware:** transcription and synthesis default to NVIDIA CUDA; translation
+defaults to CPU. Without a compatible NVIDIA GPU, including on macOS, select CPU
+explicitly. There is no silent switch to CPU. Automatic setup does not install
+NVIDIA drivers.
+
+## Command reference
+
+Individual commands have argument tables and examples. The run section references
+those tables and explains pipeline-specific differences.
+Tables show the shipped defaults. Every command accepts `--config PATH` to select
+an application configuration; otherwise it uses
+[`src/video_audio_translator/config.json`](src/video_audio_translator/config.json).
+Its `defaults` section uses exact CLI names without `--`, grouped by command:
+`"source-language"`, `"language-confidence-threshold"`, and so on. Explicit CLI
+arguments override config defaults. Missing or invalid values fall back to the
+hard-coded defaults shown here. “Required” means no usable configured default is
+present; “None” means no override or feature is selected.
+
+For example, edit these entries in the supplied config to choose your usual
+language and confidence settings (keep the rest of the file):
 
 ```json
-{
-  "repository_template": "Helsinki-NLP/opus-mt-{source}-{target}",
-  "directory_template": "models/opus-mt-{source}-{target}",
-  "language_pairs": {
-    "en-rm": {
-      "repository": "Helsinki-NLP/opus-mt-en-ROMANCE",
-      "target_prefix": ">>rm<< "
-    }
-  }
+"defaults": {
+  "transcribe": {
+    "source-language": "auto",
+    "language-confidence-threshold": 0.85
+  },
+  "translate": {"target-language": "en"}
 }
 ```
 
-These fields live inside `translate` in `default_models.json`, alongside the
-revision and common file list. For German → English no mapping is necessary:
-the templates select `Helsinki-NLP/opus-mt-de-en` and `models/opus-mt-de-en`.
-For English → Romansh (`rm`), the mapping selects the multilingual family and
-inserts its target-language token. Other overrides can specify `directory`,
-`revision`, `files`, and `target_prefix`. The prefix is included when counting
-tokens, but excluded from saved source text. See the
-[multilingual model card](https://huggingface.co/Helsinki-NLP/opus-mt-en-ROMANCE)
-for its supported language tokens.
+`run` inherits defaults from the individual commands, including the target language
+from `translate`. Its own defaults block contains only pipeline-specific arguments,
+such as `skip` and stage-specific output overrides. You can configure previously
+required values, including target language
+and input paths. A missing, null, or invalid target-language default still requires
+`--target-language`. Use JSON booleans for switches and arrays for repeatable flags.
+The configuration selector itself must be supplied as `--config PATH` when using
+another file; it is not recursively read from `defaults`.
 
-Not every language pair exists, and codes/files differ across OPUS models. Before
-downloading translation weights, the downloader checks repository/revision metadata
-and the requested filenames. An unavailable/incompatible pair fails with config
-guidance; no pivot language or unrelated model is selected automatically. An installed
-complete local model does not require this online check. Automatic selection does
-not establish model quality for a given pair. Non-Marian models still need another
-backend. For a custom local model, ensure its language pair matches the request.
+For every command that writes output, `--overwrite` accepts these states:
+
+- Omitted (config default `null`): if output exists, ask `Replace these files? [y,N]`
+  in an interactive terminal. `N`, Enter, or end of input cancels the whole operation
+  or pipeline. Noninteractive runs fail with guidance without reading stdin.
+- `--overwrite` or `--overwrite true`: replace existing outputs without asking.
+- `--overwrite false`: abort when an output already exists, without asking.
+
+`run` checks known output paths before inference; paths that depend on automatic
+language detection are checked when resolved. Confirmation applies to the listed
+operation outputs. Earlier completed stages are kept if a later prompt is declined.
+Original media/model input protection still applies even when replacement is allowed.
+
+Model repositories, revisions, directories, and download file lists are also
+configurable. For example, transcription files are listed under
+`backends.transcribe.faster-whisper.model.files`; translation files are under
+`backends.translate.marian.model.files`. Synthesis model files are under
+`synthesize.models.<model>.files`. Downloading and local model validation use
+these lists; Markdown documentation files are optional for inference.
+Each file is an object with `name` (the local relative filename) and `url`:
+
+```json
+"files": [
+  {
+    "name": "model.bin",
+    "url": "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main/model.bin?download=true"
+  }
+]
+```
+
+Downloads use these URLs directly. Translation URL entries can contain
+`{repository}`, `{revision}`, `{source}`, and `{target}` placeholders, resolved
+after selecting the language pair. For literal URLs, changing repository/revision
+metadata does not change the download location; edit the URLs themselves.
+
+- [transcribe](#transcribe): media to timed JSON and subtitles.
+- [validate-config](#validate-config): validate synthesis voice catalogs and model settings.
+- [review-transcript](#review-transcript): inspect suspicious recognition and removed passages.
+- [sync-srt-to-json](#sync-srt-to-json): import manual subtitle corrections into JSON.
+- [diarize](#diarize): add speaker numbers to an existing transcript.
+- [translate](#translate): transcript JSON to another language.
+- [synthesize](#synthesize): timed JSON to narration audio.
+- [mux](#mux): assemble original video with replacement audio.
+- [run](#run): the whole pipeline.
+- [list-audio-tracks](#list-audio-tracks): discover audio track numbers.
+- [check-gpu](#check-gpu): check transcription CUDA readiness.
+
+Global options are `--version` to print the version and `-h` / `--help` to list
+commands. Every subcommand also accepts `-h` / `--help`. After activation, the
+installed `video-audio-translator` command can replace
+`python -m video_audio_translator` in all examples.
+
+### transcribe
+
+
+Read audio/video and save source-language JSON plus matching SRT subtitles.
+Single-word subtitle cues are joined to the preceding cue when the gap is at most
+0.2 seconds and the speaker/language match. The preceding cue's end time is
+extended to include the word. Merges stay within 8 seconds and 126 characters;
+longer pauses and speaker/language changes keep separate cues. This affects subtitle
+display only; JSON segment text and timing are unchanged.
+Hyphenated words are also kept together across cue or transcription-segment
+boundaries. For example, a trailing `Pinch-` moves into the next cue as
+`Pinch-Effekt`, preserving the hyphen without inserting a space. This requires
+the same speaker/language and a gap no longer than 0.5 seconds. If the earlier
+cue contains only the fragment, it is absorbed into the following cue, which
+starts at the earlier cue's start time. Otherwise existing cue times are kept.
+Forms such as `Ein- und Ausgang` remain separate.
+You can review the SRT subtitles in a video player to check recognition accuracy
+before translating.
+If the selected audio track contains background music, it is passed to the
+transcription model together with the speech, without separation.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Local video/audio. Required unless listing backend options. | None |
+| `--output PATH` | Output base filename, `.json`, or `.srt` path; always writes both formats. | `<input-folder>/<input-stem>_generated/<input-stem>.<language>.json` |
+| `--backend NAME` | Registered transcription adapter; available names come from the config. | Configured backend: `faster-whisper` |
+| `--list-backends` | List registered transcription adapters without input, installation, or model loading. | Disabled |
+| `--model-path DIR` | Local transcription model directory in the format required by the backend (currently CTranslate2). | `models/faster-whisper-large-v3` |
+| `--config PATH` | Application defaults, registered backends, and model configuration. | Packaged `config.json` |
+| `--source-language CODE`, `--language CODE` | Spoken language, such as `de`, or `auto` for detection. `--language` is a compatibility alias. Default filenames use the detected language code. | `auto` |
+| `--multilingual-source` | Enable multilingual audio decoding and text-based language tags per transcript segment, with the overall source language as fallback. | Disabled |
+| `--language-confidence-threshold FRACTION` | With multilingual input, switch a segment to another language only when its confidence is strictly above this value. Range `0`–`1`. | `0.85` |
+| `--device DEVICE` | `cuda` or `cpu`. | `cuda` |
+| `--compute-type TYPE` | Precision: `auto`, `int8`, `int8_float16`, `int8_float32`, `int8_bfloat16`, `int16`, `float16`, `float32`, or `bfloat16`; hardware support varies. | `auto`: INT8 on CPU, INT8/FP16 on CUDA |
+| `--audio-stream N` | Zero-based audio track number, separate from container stream indexes. Discover tracks with `list-audio-tracks`. | `0` |
+| `--vad` / `--no-vad` | Enable/disable speech detection to skip likely nonspeech regions. | Enabled |
+| `--initial-prompt TEXT` | Source-language names, vocabulary, or terminology hints. | None |
+| `--diarize` | Detect speakers and add integer speaker IDs starting at 0. | Disabled |
+| `--diarization-model-path DIR` | Local speaker detection model directory (currently GGUF format); used only with `--diarize`. | `models/nemotron-3-diarization` |
+| `--diarization-runtime-path PATH` | Existing `nemo-speech` executable; otherwise offer installation of the configured runtime. | Managed runtime under `models/runtimes` |
+| `--diarization-device DEVICE` | Speaker detection device: `cuda` or `cpu`, independent of transcription. | `cuda` |
+| `--resume` / `--no-resume` | Resume a matching partial transcript, or start recognition again. | Enabled |
+| `--backend-option KEY=VALUE` | Repeatable recognition/model-loading setting. See [backend options](#backend-options). | Backend defaults |
+| `--list-backend-options` | List backend settings, types, and defaults, then exit without loading weights. No input required. | Disabled |
+| `--overwrite [true\|false]` | Replace existing final JSON/SRT outputs. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
+| `--give-transcription-details` | Include word timings, word probabilities, and recognition metrics in JSON. Segment timing, text, language and speaker information remain available without this flag. | Disabled |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--auto-install [true\|false]` | Bare flag or `true` permits missing dependencies and model/runtime downloads; `false` declines without asking. | Ask interactively; otherwise fail with guidance |
+| `--pause-on-error MODE` | `auto` pauses after interactive errors; `never` disables pauses. Noninteractive commands never pause. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — transcribe using the default GPU:**
+
+```sh
+python -m video_audio_translator transcribe --input media/documentary.mp4 --auto-install
+```
+
+For German audio, writes `media/documentary_generated/documentary.de.json` and `.srt`.
+The transcription model detects the language automatically by default and uses
+its code in the filename. Use `--source-language de`, for example, to specify German
+explicitly. Add `--device cpu` for CPU execution. Explicit `--output` names are
+preserved, regardless of the detected language.
+For interviews, add `--diarize`. An explicit `--device cpu` also selects CPU for
+speaker detection unless `--diarization-device` overrides it.
+
+**Mixed-language input:** add `--multilingual-source`. The overall source language
+remains the fallback: specify it with `--source-language de`, for example, or let
+the transcription model detect it initially with `auto`. A local text detector
+then evaluates each transcript segment independently of the audio decoding window.
+It switches to another language only when confidence is **greater than 0.85**.
+An English proposal at `0.55` or exactly `0.85` therefore keeps German as fallback;
+an English proposal at `0.92` uses English. Override the threshold with
+`--language-confidence-threshold 0.9` to require more than 90%.
+
+```sh
+python -m video_audio_translator transcribe --input media/interview.mp4 --source-language de --multilingual-source --language-confidence-threshold 0.85 --auto-install
+```
+
+Each segment records its selected `language` plus `language_detection` details:
+the proposed language, confidence, fallback decision, and review flag. You can
+edit the segment's `language` before translation. Confidence scores are model
+scores, not calibrated guarantees of correctness. Short phrases, borrowed words,
+and switches inside a single segment can still be misclassified; one language
+is selected per segment, and automatic within-segment language splitting is not
+performed. Text detection cannot recover speech that was transcribed incorrectly.
+The detector runs on CPU using models bundled with its optional package, installed
+through the usual prompts or `--auto-install`; no separate model download is needed.
+
+### validate-config
+
+Check the configured synthesis models without downloading files or loading inference
+dependencies. For each model, the language `voice_ids` must be contained in the
+model's `voice_ids`, and `default_voice_ids` must be contained in that language's
+`voice_ids`. The command also checks synthesis model file manifests and URLs.
+
+```sh
+python -m video_audio_translator validate-config
+```
+
+Use `--config PATH` to validate another configuration file. `run` performs this
+check before its other stages by default; pass `--skip validate-config` to bypass it.
+
+### review-transcript
+
+Print suspicious source transcript segments as numbered SRT-style entries with
+timestamps, text, review reasons, and segment IDs. The command reads existing JSON
+without modifying it or running a transcription model. It includes automatic
+removals recorded by transcription and labels any newly identified removal
+candidates as **suggested removal**; reviewing never applies those suggestions.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Source transcript JSON to inspect. | Required |
+| `--output PATH` | Write the SRT-style review report to this file. | Console |
+| `--config PATH` | Application configuration JSON, including review thresholds. | Packaged `config.json` |
+| `--overwrite [true\|false]` | Allow replacing an existing report, or explicitly refuse replacement. | Ask interactively on conflicts; otherwise fail with guidance |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — inspect a transcript:**
+
+```sh
+python -m video_audio_translator review-transcript --input media/documentary_generated/documentary.de.json
+```
+
+Add `--output media/documentary_generated/documentary.de.review.srt` to save the same report.
+Reports include explanatory text as subtitle text. If no issues are found, console
+mode says so; file mode creates an empty report.
+
+New transcriptions run these checks before saving JSON/SRT. They discard segments
+whose entire duration is zero. Repeated passages are removed only when at least
+8 consecutive words match earlier text, at least 80% have zero duration, and at
+least 50% have word probabilities below 0.2. Every removed word must have a valid
+probability; missing details prevent automatic repetition removal. The algorithm
+also checks zero-duration runs within a longer match, so valid surrounding text
+can remain. Removed text, original timestamps, evidence and reference segment IDs
+are retained in the JSON's `transcript_review.removed_passages` audit list.
+
+Other suspicious segments retain their text and receive `review` annotations.
+Checks compare the same speaker/language and look back **20 seconds**, measured
+from the current segment's start to an earlier segment's end. The maximum allowed
+window is **30 seconds**. Similarity alone flags text; it never authorizes deletion.
+The rules are heuristics: repeated speech may be intentional, and flags need review.
+Stored review annotations remain available even when full transcription details
+are omitted. Existing JSON without those details can still be checked for text
+repetition, but cannot supply missing word-timing/probability evidence.
+
+Configure these settings in the top-level `transcript-review` block in `config.json`:
+
+| Setting | Description | Default |
+| --- | --- | --- |
+| `lookback-seconds` | Maximum gap to an earlier segment; greater than 0 and at most 30. | `20.0` |
+| `minimum-matching-words` | Minimum consecutive matching words for removal or strong exact-match flags. | `8` |
+| `zero-duration-word-fraction` | Fraction of zero-duration words that triggers a flag. | `0.5` |
+| `minimum-zero-duration-words` | Minimum number of zero-duration words before flagging. | `3` |
+| `repetition-word-coverage` | Fraction of current normalized words covered by a consecutive earlier match before flagging. | `0.6` |
+| `repetition-similarity` | Word-sequence similarity threshold for flagging altered repetitions. | `0.85` |
+| `removal-zero-duration-word-fraction` | Required zero-duration word fraction for removal. | `0.8` |
+| `low-word-probability` | Probabilities strictly below this count as low. | `0.2` |
+| `removal-low-probability-word-fraction` | Required low-probability word fraction for removal. | `0.5` |
+| `auto-remove-repetitions` | Apply qualifying repetition removals to new transcriptions; false keeps them for review. Zero-duration segments are still discarded. | `true` |
+
+Missing or invalid settings use the shipped hard-coded defaults. Review command
+argument defaults remain under `defaults.review-transcript` as with other commands.
+
+### sync-srt-to-json
+
+Edit the generated SRT in a text editor or subtitle editor, then import the changes
+into the JSON used by translation and synthesis. Cue numbers may change; matching
+uses text (ignoring line wrapping and styling) plus millisecond timestamps.
+Unchanged cues anchor the surrounding edits, including inserted/deleted cues.
+Each replacement cue becomes one segment with its SRT start, end, and text.
+Untouched complete JSON segments retain their metadata. If only part of a segment
+changes, its remaining cues become separate segments without word-level details.
+
+New/replaced segments inherit language and speaker from the preceding retained
+segment. At the beginning, they use the first affected original segment, or the
+document language and speaker `0` when the original is empty. Review these assignments
+around language/speaker changes. Recognition scores and word timings cannot remain
+valid after edits and are discarded for affected segments. This does not rerun
+transcription, language detection, diarization, translation, or synthesis.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Edited UTF-8 SRT file. Keep cues in chronological order. | Required |
+| `--transcript PATH` | Original transcript JSON to update. | Same path as SRT with `.json` suffix |
+| `--output PATH` | JSON destination; `.json` is appended when missing. | Update the transcript JSON in place |
+| `--overwrite [true\|false]` | Allow replacing an existing JSON, including the original when selected explicitly. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
+| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — import corrections:**
+
+```sh
+python -m video_audio_translator sync-srt-to-json --input media/documentary_generated/documentary.de.srt
+```
+
+Updates `media/documentary_generated/documentary.de.json` and normalizes the given SRT
+in place: cue numbers run consecutively from 1, timestamps use comma-separated
+three-digit milliseconds, and blocks have blank separators. Subtitle text, line
+breaks, and styling are preserved. This SRT normalization requires no overwrite
+confirmation; `--overwrite` controls the JSON output only. Existing JSON requires
+interactive confirmation unless `--overwrite` is given; `--overwrite false` refuses
+replacement. Noninteractive runs require explicit authorization. Use `--output`
+to save to a different JSON path. Translate the updated JSON next,
+or select it using `run --skip transcribe --transcription-output PATH`.
+An empty SRT removes all segments from the corrected output.
+Missing, repeated, or nonconsecutive cue numbers are accepted and renumbered.
+Empty cues and leftover index lines after deleting or
+merging subtitles are skipped with a notice. Missing blank separators and missing
+cue indices are accepted when timing lines identify the boundaries. Invalid
+timestamps or unrecognizable blocks still stop processing; errors show the file,
+line numbers, and exact block that needs correction. The input SRT stays unchanged.
+
+Transcription omits word timings/probabilities and recognition scores from final
+JSON by default. Small `subtitle_cues` records preserve subtitle splitting for
+later synchronization. Add `--give-transcription-details` to `transcribe` or `run`
+to retain full details. Word timings are still used internally for subtitles and
+speaker assignment during transcription. Standalone `diarize` can assign speakers
+without them, but splitting an existing segment at speaker changes needs retained
+word timings. Translation and synthesis do not require recognition scores.
+
+### diarize
+
+Add speaker numbers to a completed source transcript using its original media.
+This avoids repeating completed recognition. Alternatively, enable `--diarize`
+on `transcribe` or `run` from the start.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Completed source transcription JSON. | Required |
+| `--output PATH` | Output base, JSON, or SRT path; writes both formats. | `<input-folder>/<input-stem>.diarized.json` |
+| `--media PATH` | Override original media location, e.g. after moving it. | `source.path` from JSON |
+| `--audio-stream N` | Override original zero-based audio track. | `source.audio_stream` from JSON, otherwise `0` |
+| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--diarization-model-path DIR` | Local speaker detection model directory (currently GGUF format). | `models/nemotron-3-diarization` |
+| `--diarization-runtime-path PATH` | Existing `nemo-speech` executable. | Managed runtime under `models/runtimes` |
+| `--diarization-device DEVICE` | Speaker detection device: `cuda` or `cpu`. | `cuda` |
+| `--device DEVICE` | Select `cpu` or `cuda` for this command; an explicit `--diarization-device` takes precedence. | Use the speaker detection default |
+| `--overwrite [true\|false]` | Replace final JSON/SRT outputs; original input remains protected. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--auto-install [true\|false]` | Authorize missing dependencies, model and native runtime downloads. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — detect speakers in an existing German interview:**
+
+```sh
+python -m video_audio_translator diarize --input media/interview_generated/interview.de.json --auto-install
+```
+
+Writes `interview.de.diarized.json` and `.srt` beside the input. Translate the new
+JSON to preserve its speaker IDs. IDs start at 0 and identify voices within this
+recording, not named people. The model supports up to eight speakers. Ambiguous
+assignments and overlapping speech are flagged; review interview output.
+This integration has not yet been verified with real inference on the development
+machine. Interrupted speaker detection reruns; it has no independent checkpoint.
+
+### translate
+
+Read a completed transcript **JSON**, not an SRT or video. Translation model
+selection uses the source and target languages. Unavailable pairs produce an
+error with guidance.
+Select the output language with `--target-language`, or configure a default for
+`translate`. Only the source language can be detected automatically.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Completed transcript JSON. Required unless listing backend options. | None |
+| `--output PATH` | Output base, `.json`, or `.srt` path; writes both formats. | Beside input, replacing a trailing source-language suffix with the target language |
+| `--backend NAME` | Registered translation adapter; available names come from the config. | Configured backend: `marian` |
+| `--list-backends` | List registered translation adapters without input, installation, or model loading. | Disabled |
+| `--model-path DIR` | Local translation model for one source/target pair. For multiple pairs use per-pair directories in `--config`. | `models/opus-mt-<source>-<target>`, subject to config overrides |
+| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--source-language CODE` | Optional assertion of the source language; must match the JSON. | Read from input JSON |
+| `--target-language CODE` | Requested output language. Required unless configured in defaults or listing backend options/backends. No automatic target detection. | None |
+| `--device DEVICE` | `cpu` or `cuda`. Required GPU dependencies are checked during setup. | `cpu` |
+| `--batch-size N` | Number of grouped text units per batch; lower it if memory is limited. | `4` |
+| `--resume` / `--no-resume` | Reuse completed batches from a matching checkpoint, or start again. | Enabled |
+| `--backend-option KEY=VALUE` | Repeatable translation setting, such as `num_beams=5`. | Backend defaults |
+| `--list-backend-options` | List settings, types, and defaults without loading weights. No input required. | Disabled |
+| `--overwrite [true\|false]` | Replace existing final JSON/SRT outputs. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--auto-install [true\|false]` | Authorize missing dependencies and model downloads. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — translate the German transcript into English on CPU:**
+
+```sh
+python -m video_audio_translator translate --input media/documentary_generated/documentary.de.json --target-language en --auto-install
+```
+
+Writes `media/documentary_generated/documentary.en.json` and `.srt`. The detected source
+language is read from the JSON. Review names, technical terms, and meaning;
+the default translation model is a compact baseline.
+
+For a language-tagged transcript, translation automatically groups work by the
+selected segment language. It loads each required source/target model once per
+run, processes all its segments, and releases it before loading the next.
+Before translation, hyphenated words split across adjacent segments are joined:
+`Pinch-` followed by `Effekt` becomes `Pinch-Effekt`, without an extra space.
+This also works with existing transcripts. It requires the same speaker/language
+and a gap no longer than 0.5 seconds. Forms such as `Ein- und Ausgang` keep their
+space. The combined word stays together when splitting input for the model's token
+limit; original transcript text and source segment IDs remain available.
+
+Grouping never crosses language or speaker boundaries, and the final output is
+restored to its original order. Segments already in the requested language are
+copied unchanged without loading a translation model. Each translated segment
+records its source language; the original transcript and detection details remain
+in `original_transcription`. The output language must still be selected by the
+user, either as a CLI argument or a config default.
+
+Model downloads follow the normal prompts/`--auto-install` behavior for every
+required pair. Unsupported pairs fail with guidance rather than using another
+language. If the overall source language equals the target, multilingual output
+uses `<stem>.translated.<target>.json` to protect the input.
+
+### synthesize
+
+Read timed JSON and generate AAC narration in M4A, a JSON timing report, and
+reusable FLAC clips in a separate `.clips/` directory.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Completed transcript or translation JSON. Required unless listing backend options. | None |
+| `--output PATH` | M4A, JSON report, or base path. Legacy `.wav` suffixes are normalized to `.m4a`. | `<input-folder>/<input-stem>.<model>.<voice>.m4a`; previews add `.preview` |
+| `--synth-model NAME` | Configured synthesis model, independent of the voice. | `kokoro` |
+| `--list-backends` | List registered synthesis adapters without input, installation, or model loading. | Disabled |
+| `--voice VOICES` | One voice ID/alias or comma-separated pool, e.g. `liam,michael`. Speaker N uses pool index N modulo pool length. | Language-specific ranked `default_voice_ids` array; English: `am_liam,am_michael` |
+| `--speaker-voice NUMBER=VOICE` | Override one speaker's voice. Repeat for multiple speakers. | No overrides |
+| `--model-path DIR` | Local files for the selected synthesis model. | `models/kokoro-82m` |
+| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--device DEVICE` | `cuda` or `cpu`. Required GPU dependencies are checked during setup. | `cuda` |
+| `--speed NUMBER` | Speaking rate multiplier, `0.5`–`2.0`. `1.2` is faster; `0.8` is slower. Use numbers, not percentage strings. | `1.0` (100%) |
+| `--auto-speedup [true\|false]` | Regenerate overrunning passages at a higher speed before assembling aligned audio. Bare flag means `true`. Requires aligned timing. | `false` |
+| `--retry-speedup [true\|false]` | Allow up to three speed adjustments per passage instead of one. Requires `--auto-speedup`; bare flag means `true`. | `false` |
+| `--audio-bitrate RATE` | AAC bitrate. `125`, `125k`, `125K`, and `125000` mean 125 kb/s. Bare integers <=1000 mean kb/s; larger ones mean bits/s. | Source audio bitrate from JSON; otherwise 125 kb/s |
+| `--timing MODE` | `aligned` inserts source pauses and shifts overlapping passages later; `sequential` ignores source positions. Speech is never cut to fit. | `aligned` |
+| `--max-segments N` | Preview only the first N input segments. | All segments |
+| `--max-drift SECONDS` | Warn when narration drifts beyond this distance from source timing. | `3.0` |
+| `--overlap-threshold FRACTION` | Warn after aligned synthesis if the share of generated speech overrunning the next passage's source start exceeds this value. Range `0`–`1`; `0.05` means 5%. | `0.05` |
+| `--resume` / `--no-resume` | Reuse valid matching clips, or regenerate them. Final audio is assembled again. | Enabled |
+| `--backend-option KEY=VALUE` | Repeatable synthesis setting, such as `sentence_pause=0.3`. | Backend defaults |
+| `--list-backend-options` | List settings, types, and defaults without loading weights. No input required. | Disabled |
+| `--overwrite [true\|false]` | Replace final audio/report; matching clips can still be reused. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--auto-install [true\|false]` | Authorize missing dependencies and model downloads. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — synthesize English narration with Liam:**
+
+```sh
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.en.json --voice liam --speed 1.0 --auto-install
+```
+
+Writes `documentary.en.kokoro.am_liam.m4a` and its report beside the input.
+Add `--max-segments 5` for a preview. For detected speakers use
+`--voice liam,michael`, optionally with `--speaker-voice 2=am_adam`.
+These are TTS voices, not imitations of the original speakers. Overlapping speakers
+are spoken sequentially.
+
+Without `--voice`, the language's `default_voice_ids` array in `config.json` supplies
+the ordered pool. For example, `["am_liam", "am_michael"]` assigns speakers 0, 1,
+2 and 3 to Liam, Michael, Liam and Michael. Each language's `voice_ids`
+lists all its available voices and supplies the pool when `default_voice_ids` is
+missing or empty. Add preferred voices to `default_voice_ids` to set their order.
+Explicit `--voice` replaces the list, and `--speaker-voice`
+overrides individual assignments. Default filenames include the pool joined by `+`.
+
+The current TTS engine integration supports `en`, `en-us`, `en-gb`, `es`, `fr`, `it`,
+`pt-br`, and `hi`. Voices must match the language.
+
+With the default TTS model, you can omit voice prefixes for every supported
+language: `adam` resolves to `am_adam` in English, `siwis` to `ff_siwis` in French,
+and `alex` to `em_alex` in Spanish or `pm_alex` in Brazilian Portuguese.
+This works for both `--voice` pools and `--speaker-voice` overrides. Full IDs
+remain supported; other synthesis models use their own configured voice names.
+The configured names follow the [model's voice catalog](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md).
+
+After aligned synthesis, an overlap summary warns if more than 5% of generated
+speech would run past following passages' intended starts. Change this threshold
+with `--overlap-threshold 0.1`, for example, to warn above 10%. The warning reports
+the total overlap seconds and affected passage boundaries, and suggests
+`--speed A`, calculated as **current speed × (1 + overlap fraction)**. For example,
+speed `1.0` with 10% overlap suggests `--speed 1.1`.
+
+This is an estimate, not a guarantee that every passage will fit. The saved track
+already shifts passages later to prevent simultaneous speech. The calculation
+uses each passage's generated duration at its source start, without counting
+accumulated drift again. It excludes inserted silence, includes cached clips,
+and measures grouped synthesis passages rather than individual input segments.
+The JSON report includes these diagnostics even in sequential mode, where no
+source-timing warning is issued. Previews cover only their generated passages.
+If the estimate exceeds the supported speed maximum of `2.0`, the warning reports
+that limit instead of suggesting an unsupported command.
+
+To automatically shorten overrunning passages, enable `--auto-speedup` (or
+`--auto-speedup true`) on `synthesize` or `run`:
+
+```sh
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.en.json --auto-speedup --auto-install
+```
+
+Each passage first uses your requested `--speed`. If it would overrun the next
+passage when placed at its own intended source start, it is regenerated **once** at
+**requested speed × (1 + own overlap seconds / original clip duration seconds)**,
+capped at `2.0`. Delay inherited from previous passages is excluded: a passage
+that fits its own window is not accelerated merely because it starts late.
+If the adjustment does not shorten the audio, the shorter version is retained.
+Small remaining overlaps do not trigger another adjustment by default.
+
+For repeated attempts, add `--retry-speedup` (or `--retry-speedup true`) alongside
+`--auto-speedup`. This allows up to three adjustments per passage, using its
+current selected speed and remaining own overlap for subsequent attempts.
+
+Only affected passages speed up. The last passage has no following start to fit.
+The option requires aligned timing and is independent of `--overlap-threshold`:
+that threshold controls warnings, not which passages are retried. Any remaining
+overlap is reported, and later speech shifts rather than being truncated.
+Adjusted clips are cached by their actual speed, so retries can reuse them after
+interruption. The JSON report records selected speeds, adjustment details, own
+overlap, and delay/overlap inherited from earlier passages separately.
+Use `--auto-speedup false` or omit the flag to keep the supplied speed throughout.
+Existing final outputs prompt before replacement in an interactive terminal. Use
+`--overwrite true` to allow replacement or `--overwrite false` to abort on conflicts.
+
+### mux
+
+“Mux” is short for **multiplexing**: combining audio and video streams in one
+media container. This command copies original
+video streams and replaces only the selected original audio track with the supplied
+AAC narration. Other original audio tracks are copied unchanged, in their original
+order, with their metadata and default-track flags preserved.
+It does not re-encode the picture or embed subtitles.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Original video. | Required |
+| `--audio PATH` | Replacement AAC audio in M4A, normally produced by `synthesize`. | Required |
+| `--output PATH` | Final MP4 path. | `<audio-folder>/<original-video-stem>.<language>.mp4` |
+| `--language CODE` | Narration language, used for the audio track tag and default filename. | `en` |
+| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--audio-stream N` | Original zero-based audio track to replace and use for timing alignment. Overrides the recorded selection. | `source.audio_stream` from the narration's adjacent JSON report; otherwise `0` |
+| `--overwrite [true\|false]` | Replace existing output; original video/audio inputs remain protected. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--auto-install [true\|false]` | Authorize missing media dependencies. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — assemble English video from existing narration:**
+
+```sh
+python -m video_audio_translator mux --input media/documentary.mp4 --audio media/documentary_generated/documentary.en.kokoro.am_liam.m4a --language en --auto-install
+```
+
+Writes `media/documentary_generated/documentary.en.mp4`. The video codec must be compatible
+with MP4, as must retained audio codecs. Existing subtitle/data tracks are omitted. Unequal audio/video durations
+are preserved: speech is not trimmed and the picture is not extended. If narration
+outlasts the picture, playback after the last frame depends on the player.
+
+The track chosen during transcription is stored as `source.audio_stream` in JSON
+and carried through translation into the synthesis report beside the M4A.
+`mux` reads that report automatically. If no selection is recorded, it uses track
+0. Use `--audio-stream N` to override it, including when media files have moved
+and their paths no longer match the report.
+
+For example, if track 0 contains music and track 1 contains narration, transcribe
+track 1 and mux will replace track 1 while retaining track 0. These remain
+**separate audio tracks**: most video players play one at a time. Hearing music
+and narration together requires mixing them into one track; mux does not mix.
+
+### run
+
+Run [transcribe](#transcribe), optional [diarize](#diarize),
+[translate](#translate), [synthesize](#synthesize), and [mux](#mux) together.
+See those sections for the stage settings and defaults. Outputs are saved between
+steps so you can review or reuse them.
+
+The following differences apply when combining the stages:
+
+- **Input and languages:** `--input PATH` is the original media and is required.
+  `--source-language CODE` (alias `--language`) selects its spoken language,
+  defaulting to `auto` for language detection. As with standalone translation,
+  `--target-language CODE` is required unless `defaults.translate.target-language` supplies
+  a valid value. It also supplies the final audio language tag.
+- **Mixed-language input:** `--multilingual-source` enables transcription language
+  tagging; `--language-confidence-threshold` defaults to `0.85`, with the same
+  strict comparison and fallback rules as [transcribe](#transcribe). Translation
+  follows the saved segment tags automatically. With `--skip transcribe`, an
+  enabled `--multilingual-source` requires an already language-tagged transcript.
+- **Output paths:** `--transcription-output PATH` selects the source JSON/SRT;
+  `--output PATH` selects translated JSON/SRT; `--speech-output PATH` selects the
+  narration M4A/base; `--video-output PATH` selects the final MP4. Defaults follow
+  the individual commands. The MP4 defaults to
+  `<narration-folder>/<original-video-stem>.<target>.mp4`. An explicit video output
+  requires video input, enabled mux, and no synthesis preview.
+- **Model paths:** use `--transcription-model-path DIR`,
+  `--translation-model-path DIR`, and `--synthesis-model-path DIR` instead of
+  `--model-path`. `--config PATH` applies across stages. Diarization retains
+  its `--diarization-model-path` and `--diarization-runtime-path` names.
+- **Backends:** use `--transcription-backend NAME` and `--translation-backend NAME`
+  instead of standalone `--backend`. Omitted values use the configured backend.
+  The selected `--synth-model` declares its registered synthesis backend.
+- **Devices:** `--device cpu|cuda` selects a device for all inference stages.
+  Explicit `--transcription-device`, `--translation-device`, `--synthesis-device`,
+  and `--diarization-device` override it for their respective stages, regardless
+  of argument order. Without a global selection, stage defaults remain:
+  transcription, synthesis and speaker detection `cuda`; translation `cpu`.
+- **Synthesis timing:** use `--synthesis-timing aligned|sequential` instead of
+  `--timing`; the default is `aligned`. Other synthesis controls, including
+  `--voice`, `--speaker-voice`, `--synth-model`, `--speed`, `--audio-bitrate`,
+  `--max-segments`, `--max-drift`, `--overlap-threshold`, `--auto-speedup`, and `--retry-speedup`,
+  retain their names and defaults.
+  A `--max-segments` preview automatically skips video assembly.
+- **Backend settings:** use repeatable `--transcription-backend-option KEY=VALUE`,
+  `--translation-backend-option KEY=VALUE`, and
+  `--synthesis-backend-option KEY=VALUE` instead of `--backend-option`. Backends
+  use the registry entries selected above. To list available settings,
+  use the individual command's `--list-backend-options`.
+- **Skipping stages (`run` only):** repeat `--skip STAGE` with `transcribe`, `translate`,
+  `synthesize`, or `mux`; no stages are skipped by default. Unknown names are
+  errors. Enabled later stages need completed artifacts from skipped stages;
+  use the output-path options above to select them. Diarization is enabled with
+  `--diarize` and runs within transcription, not as an independently skippable stage.
+- **Shared controls:** `--resume` / `--no-resume` applies to transcription and
+  translation checkpoints and synthesis clips (enabled by default).
+  `--overwrite`, `--verbose`, `--auto-install`, and `--pause-on-error` apply across
+  enabled stages, with the same defaults as the individual commands.
+  `--audio-stream` selects the source track for both transcription and mux timing.
+  Transcription's `--compute-type`, `--vad` / `--no-vad`, and `--initial-prompt`,
+  plus translation's `--batch-size`, retain their names and defaults.
+
+**Example — German video to English video with automatic setup:**
+
+```sh
+python -m video_audio_translator run --input "media/PlasmaVersum - Der Film.mp4" --target-language en --auto-install
+```
+
+On a machine without NVIDIA CUDA:
+
+```sh
+python -m video_audio_translator run --input media/documentary.mp4 --target-language en --device cpu --auto-install
+```
+
+This selects CPU for all enabled inference stages, including optional speaker detection.
+
+To reuse a completed automatically detected transcript and stop after narration:
+
+```sh
+python -m video_audio_translator run --input media/documentary.mp4 --target-language en --skip transcribe --skip mux --auto-install
+```
+
+Skipping a step skips only that step. Use its output argument to select an
+existing artifact at a custom path. With `--diarize --skip transcribe`, the
+existing transcript must already contain speaker detection results.
+Audio-only inputs automatically skip video assembly.
+With automatic language detection and `--skip transcribe`, the pipeline finds
+an existing source transcript matching the media and audio track. If several
+match, select one with `--transcription-output`.
+
+### list-audio-tracks
+
+Find the audio track to transcribe. Numbers start at **0 among audio tracks**,
+not among all container streams. Output includes available language, title,
+codec, channels, and bitrate information.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Video/audio file to inspect. | Required |
+| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--auto-install [true\|false]` | Authorize missing media dependencies. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — inspect a video's audio tracks:**
+
+```sh
+python -m video_audio_translator list-audio-tracks --input media/documentary.mp4 --auto-install
+```
+
+Then use `--audio-stream 1` on `transcribe` or `run` to select the second track.
+
+### check-gpu
+
+Check CUDA device availability, supported transcription precision, and cuBLAS/cuDNN
+loading without loading model weights. This checks the transcription runtime;
+translation and synthesis check their own runtimes when requested. It does not
+guarantee sufficient GPU memory for inference.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--device-index N` | Zero-based NVIDIA CUDA device index to check. | `0` |
+| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--verbose` | Show debug logs and error tracebacks. | Disabled |
+| `--auto-install [true\|false]` | Authorize missing recognition/GPU dependencies; never installs drivers. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
+| `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
+| `-h`, `--help` | Print command help and exit. | — |
+
+**Example — check the first GPU with automatic setup:**
+
+```sh
+python -m video_audio_translator check-gpu --device-index 0 --auto-install
+```
+
+## Output files and subtitle review
+
+For German audio in `media/documentary.mp4`, a default run targeting English creates:
+
+```text
+media/documentary_generated/
+  documentary.de.json                         Source transcript
+  documentary.de.srt                          Source subtitles
+  documentary.en.json                         Translation
+  documentary.en.srt                          Translated subtitles
+  documentary.en.kokoro.am_liam.m4a            Narration
+  documentary.en.kokoro.am_liam.json           Timing/encoding report
+  documentary.en.kokoro.am_liam.clips/         Reusable FLAC clips
+  documentary.en.mp4                          Video with replacement audio
+```
+
+Transcription creates `<input-stem>_generated/` beside the input media. Translation and synthesis write beside
+their input. Explicit output paths override these defaults; parent directories
+are created as needed. JSON/SRT paths accept either suffix (case insensitive) or
+a base name: `--output interview.de` creates `interview.de.json` and `.srt`.
+
+You can open the original video in a video player that supports SRT and load the
+source `.srt` through its subtitle menu. Some video players automatically load
+nearby matching subtitles, including for a dubbed MP4; subtitles are not stored
+in the narration audio.
+Timing is approximate; this pipeline does not provide lip sync or exact word
+alignment across languages. Recognition and translation can contain errors.
+
+## Interrupting and restarting
+
+Press Ctrl+C to stop. Rerunning the same command resumes available work by default:
+
+| Step | Saved work | Restart behavior |
+| --- | --- | --- |
+| Transcription | `<output-stem>.partial.jsonl`; automatic naming uses `<media-stem>.auto.partial.jsonl` | Keeps completed prefix and reprocesses about 30 seconds of overlap for context. Replaces the old tail to avoid duplicated text. |
+| Translation | `<output-stem>.partial.jsonl` | Reuses completed batches; repeats the unfinished batch. |
+| Multilingual translation | `<output-stem>.partial.<source-language>.jsonl` per translated language | Reuses completed batches for each model; restores original ordering after all languages complete. |
+| Synthesis | `<output-stem>.clips/` | Reuses matching complete clips; rebuilds the final M4A. |
+| Diarization / video assembly | No independent checkpoint | Repeat that operation. Completed earlier artifacts remain available. |
+
+Transcription/translation write checkpoints about every **60 seconds of processing
+time**, when results arrive. Completion and graceful interruption flush pending
+eligible results. Forced termination may lose work since the last write. Partial
+journals are internal recovery files; downstream steps require completed JSON.
+Journals are removed after successful final JSON/SRT publication.
+
+Inputs, models, and relevant settings must match the checkpoint. A mismatch is an
+error; choose a new output or `--no-resume` to start again. `--no-resume` does not
+permit replacing final files: replacement requires interactive confirmation or
+`--overwrite true` separately.
+
+In `run`, keep transcription enabled to resume a partial transcript. If
+transcription completed and translation failed, add `--skip transcribe` to reuse
+its existing JSON. Skip both completed text stages to resume synthesis. A skipped
+stage requires its completed output, not a partial file.
+
+## Backend options
+
+Backends are registered under `backends.transcribe`, `backends.translate`, and
+`backends.synthesize` in `config.json`. To see the available adapters:
+
+```sh
+python -m video_audio_translator transcribe --list-backends
+python -m video_audio_translator translate --list-backends
+python -m video_audio_translator synthesize --list-backends
+```
+
+Engine-specific parameter declarations and mappings also live in the config;
+see the [developer guide](README_dev.md#backend-registration-and-parameter-mappings)
+for adding an adapter or mapping the stable `speed` control to another engine's
+parameter name. A different engine still needs an installed adapter implementing
+the pipeline's transcription, translation, or synthesis contract.
+
+For engine-specific settings, repeat `--backend-option KEY=VALUE`. Use JSON for
+numbers, lowercase booleans, arrays, objects, and `null`; plain strings are accepted.
+Quote values as required by your shell. Unknown/duplicate keys and invalid types
+are rejected. To see all supported keys and defaults for your installed backend:
+
+```sh
+python -m video_audio_translator transcribe --list-backend-options
+python -m video_audio_translator translate --list-backend-options
+python -m video_audio_translator synthesize --list-backend-options
+```
+
+Example:
+
+```sh
+python -m video_audio_translator transcribe --input media/documentary.mp4 --backend-option beam_size=5 --backend-option 'temperature=[0.0,0.2,0.4]' --auto-install
+```
+
+In `run`, use `--transcription-backend-option`, `--translation-backend-option`,
+or `--synthesis-backend-option` instead. Shared CLI/timeline controls cannot be
+overridden through backend options.
+
+## Common problems
+
+| Problem | What to do |
+| --- | --- |
+| Missing packages/models | Rerun with `--auto-install`, or follow the exact installation command printed by the CLI. `--auto-install false` prohibits setup and prompts. |
+| CUDA unavailable | Check the NVIDIA driver, run `check-gpu` for transcription, or explicitly select CPU for the affected stage. macOS uses CPU. |
+| GPU memory exhausted | Close other GPU applications, lower translation `--batch-size`, or select CPU. The transcription model's default CUDA precision already uses INT8/FP16. |
+| Output already exists | Confirm replacement interactively, choose another output path, or add `--overwrite true`. Explicit `--overwrite false` aborts on conflicts. |
+| Unsupported language/model | Translation needs a compatible model for the language pair; the TTS engine needs a supported model and voice. See [model configuration](README_dev.md#model-configuration). |
+| Script exits instead of asking | Authorize setup with `--auto-install`; noninteractive commands never wait for keyboard input. |
+| Narration outlasts video | Review the timing report, try a higher `--speed`, or revise the translation. Speech is preserved rather than truncated. |
+
+GPU failures print the exact CPU option for the affected operation:
+
+| Operation | Standalone command | Within `run` |
+| --- | --- | --- |
+| Transcription | `--device cpu` | `--device cpu` |
+| Translation | `--device cpu` | `--translation-device cpu` |
+| Synthesis | `--device cpu` | `--synthesis-device cpu` |
+| Speaker detection | `--diarization-device cpu` | `--diarization-device cpu` |
+
+Rerun with the suggested option to choose CPU explicitly; GPU failures do not
+silently switch devices. `check-gpu` only diagnoses CUDA; to transcribe on CPU,
+use `transcribe --device cpu`.
+
+For manual GPU setup, model revisions, JSON schema, and implementation details,
+see [README_dev.md](README_dev.md).

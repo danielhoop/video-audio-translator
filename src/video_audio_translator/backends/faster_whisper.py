@@ -3,6 +3,8 @@ from pathlib import Path
 from typing import Callable
 
 from ..options import BackendOption, discover_options, matches_type
+from ..backend_registry import configured_options, native_call
+from ..models import model_filenames
 
 
 class FasterWhisperBackend:
@@ -28,11 +30,11 @@ class FasterWhisperBackend:
         for key in ("device_index", "cpu_threads", "num_workers"):
             self.options[key] = load_options[key]
         self.options["vad_parameters"] = BackendOption("transcribe", dict, None)
+        self.options.update(configured_options(self.configuration, self.options))
         self.vad_options = discover_options(VadOptions, "vad", set())
 
     def validate(self, model_path: Path, language: str, options: dict) -> None:
-        required = ("model.bin", "config.json", "tokenizer.json",
-                    "preprocessor_config.json", "vocabulary.json")
+        required = [name for name in model_filenames(self.configuration["model"]) if not name.lower().endswith(".md")]
         missing = [name for name in required if not (model_path / name).is_file()]
         if missing:
             raise ValueError(f"Model directory is missing: {', '.join(missing)}.")
@@ -85,12 +87,13 @@ class FasterWhisperBackend:
         context_text: str = "", detected_language: str | None = None,
         on_info: Callable[[dict], None] | None = None,
         on_segment: Callable[[dict], None] | None = None,
+        multilingual_source: bool = False,
     ) -> tuple[list[dict], dict]:
         load_options = {key: value for key, value in options.items()
                         if self.options[key].target == "model"}
         transcription_options = {key: value for key, value in options.items()
                                  if self.options[key].target == "transcribe"}
-        transcription_options.setdefault("word_timestamps", True)
+        word_timestamps = transcription_options.pop("word_timestamps", True)
         model = self.model_class(
             str(model_path), device=self.device, compute_type=self.compute_type,
             local_files_only=True, **load_options,
@@ -102,12 +105,12 @@ class FasterWhisperBackend:
         start_seconds = sample_offset / 16000
         if not 0 <= sample_offset < len(audio):
             raise ValueError("Transcription restart position is outside the decoded audio.")
-        segments, info = model.transcribe(
-            audio[sample_offset:], language=detected_language if language == "auto" else language,
-            task="transcribe", vad_filter=vad,
-            initial_prompt=context_tokens if context_tokens is not None else initial_prompt,
-            without_timestamps=False, **transcription_options,
-        )
+        parameters = native_call(self.configuration, "transcribe", {
+            "language": detected_language if language == "auto" else language, "task": "transcribe",
+            "vad": vad, "initial_prompt": context_tokens if context_tokens is not None else initial_prompt,
+            "word_timestamps": word_timestamps, "without_timestamps": False,
+            "multilingual_source": multilingual_source}, transcription_options)
+        segments, info = model.transcribe(audio[sample_offset:], **parameters)
         metadata = {
             "language": info.language,
             "language_probability": info.language_probability,
@@ -128,7 +131,7 @@ class FasterWhisperBackend:
                 result.append({
                     "id": f"segment-{len(result) + 1:06d}",
                     "start": segment.start + start_seconds, "end": segment.end + start_seconds,
-                    "text": segment.text.strip(), "speaker_id": "narrator",
+                    "text": segment.text.strip(), "speaker_id": 0,
                     "words": [
                         {"start": word.start + start_seconds, "end": word.end + start_seconds,
                          "text": word.word, "probability": word.probability}

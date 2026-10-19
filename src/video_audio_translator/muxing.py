@@ -1,6 +1,7 @@
 """Copy video and AAC packets into a translated MP4 without re-encoding."""
 
 import heapq
+import json
 import sys
 import time
 from fractions import Fraction
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from .models import normalize_language
 from .synthesis import publish, temporary_path
+from .output import check_outputs
 
 
 def video_output_path(video: Path, audio_folder: Path, language: str,
@@ -22,16 +24,10 @@ def video_output_path(video: Path, audio_folder: Path, language: str,
     return audio_folder / f"{video.stem}.{normalize_language(language)}.mp4"
 
 
-def check_video_output(output: Path, inputs: list[Path], overwrite: bool) -> None:
+def check_video_output(output: Path, inputs: list[Path], overwrite: bool | None) -> bool | None:
     if output in inputs:
         raise ValueError(f"Video output must not replace an input: {output}")
-    if output.exists() and (not overwrite or not output.is_file()):
-        raise ValueError(f"Output already exists: {output}. Use --overwrite to replace files.")
-    ancestor = output.parent
-    while not ancestor.exists():
-        ancestor = ancestor.parent
-    if not ancestor.is_dir():
-        raise ValueError(f"Output parent is not a directory: {ancestor}")
+    return check_outputs((output,), inputs[0], None, overwrite)
 
 
 def stream_start(stream) -> Fraction:
@@ -47,7 +43,36 @@ def copy_stream(output, source):
     else:
         target = output.add_stream(template=source)
     target.metadata.update(source.metadata)
+    target.disposition = source.disposition
     return target
+
+
+def replacement_track(args, video_path: Path, audio_path: Path) -> int:
+    """Recover the selected source track from the narration's JSON report."""
+    explicit = getattr(args, "audio_stream", None)
+    if explicit is not None:
+        track = explicit
+    else:
+        report_path = audio_path.with_suffix(".json")
+        track = 0
+        if report_path.is_file():
+            report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(report, dict) or report.get("task") != "synthesize":
+                raise ValueError(f"Expected a synthesis report at {report_path}. "
+                                 "Specify --audio-stream to choose the replacement track explicitly.")
+            recorded_audio = report.get("audio_path")
+            source = report.get("source") or {}
+            if not isinstance(source, dict):
+                raise ValueError(f"Invalid source metadata in {report_path}.")
+            recorded_video = source.get("path")
+            if ((recorded_audio and Path(recorded_audio).expanduser().resolve() != audio_path)
+                    or (recorded_video and Path(recorded_video).expanduser().resolve() != video_path)):
+                raise ValueError(f"Synthesis report paths do not match the supplied media: {report_path}. "
+                                 "Specify --audio-stream explicitly if the files have moved.")
+            track = source.get("audio_stream", 0)
+    if type(track) is not int or track < 0:
+        raise ValueError("The replacement audio track must be a nonnegative integer (--audio-stream).")
+    return track
 
 
 def packets(container, streams, mapping, offset=Fraction(0)):
@@ -83,9 +108,8 @@ def run_mux(args) -> int:
             raise ValueError(f"Input file not found: {path}")
     if video_path == audio_path:
         raise ValueError("The original video and replacement audio must be different files.")
-    if args.audio_stream < 0:
-        raise ValueError("--audio-stream must be nonnegative.")
-    check_video_output(output_path, [video_path, audio_path], args.overwrite)
+    audio_stream = replacement_track(args, video_path, audio_path)
+    args.overwrite = check_video_output(output_path, [video_path, audio_path], args.overwrite)
     temporary = temporary_path(output_path)
     try:
         with av.open(str(video_path)) as video, av.open(str(audio_path)) as audio:
@@ -95,13 +119,15 @@ def run_mux(args) -> int:
             if len(audio.streams.audio) != 1 or audio.streams.audio[0].codec_context.name != "aac":
                 raise ValueError("Replacement audio must contain exactly one AAC track, such as synthesis M4A output.")
             narration = audio.streams.audio[0]
+            selected = None
             if video.streams.audio:
-                if args.audio_stream >= len(video.streams.audio):
+                if audio_stream >= len(video.streams.audio):
                     raise ValueError(f"Original video has {len(video.streams.audio)} audio tracks; "
                                      "use list-audio-tracks to choose --audio-stream.")
-                origin = stream_start(video.streams.audio[args.audio_stream])
+                selected = video.streams.audio[audio_stream]
+                origin = stream_start(selected)
             else:
-                if args.audio_stream != 0:
+                if audio_stream != 0:
                     raise ValueError("Original video has no audio tracks; omit --audio-stream.")
                 origin = min(stream_start(stream) for stream in videos)
             video_ends = [stream_start(stream) + stream.duration * stream.time_base
@@ -113,17 +139,30 @@ def run_mux(args) -> int:
                           "All audio is preserved; the video is not extended.", file=sys.stderr, flush=True)
             with av.open(str(temporary), mode="w", format="mp4", options={"movflags": "+faststart"}) as output:
                 output.metadata.update(video.metadata)
-                video_mapping = {stream.index: copy_stream(output, stream) for stream in videos}
-                replacement = copy_stream(output, narration)
+                original_mapping = {}
+                retained = []
+                replacement = None
+                # Keep original stream order, replacing the selected audio in place.
+                for stream in video.streams:
+                    if selected is not None and stream.index == selected.index:
+                        replacement = copy_stream(output, narration)
+                        replacement.disposition = selected.disposition
+                    elif stream.type in ("video", "audio"):
+                        original_mapping[stream.index] = copy_stream(output, stream)
+                        retained.append(stream)
+                if replacement is None:
+                    replacement = copy_stream(output, narration)
                 # MP4 language tags use ISO 639-2/T three-letter codes.
                 codes = {"en": "eng", "de": "deu", "ru": "rus", "es": "spa",
                          "fr": "fra", "it": "ita", "pt": "por", "hi": "hin"}
                 tag = codes.get(language.split("-")[0], language if len(language) == 3 else "und")
                 replacement.metadata.update({"language": tag, "title": f"Translated narration ({language})"})
-                output.start_encoding()  # Fail clearly if the video codec cannot be copied into MP4.
-                print(f"Copying video and replacing audio: {output_path}", file=sys.stderr, flush=True)
+                output.start_encoding()  # All copied codecs must be compatible with MP4.
+                print(f"Copying video and replacing audio track {audio_stream}; "
+                      f"preserving {max(0, len(video.streams.audio) - 1)} other audio track(s): "
+                      f"{output_path}", file=sys.stderr, flush=True)
                 merged = heapq.merge(
-                    packets(video, videos, video_mapping),
+                    packets(video, retained, original_mapping),
                     packets(audio, [narration], {narration.index: replacement},
                             origin - stream_start(narration)),
                     key=lambda item: item[0],
@@ -143,9 +182,10 @@ def run_mux(args) -> int:
                     raise ValueError("No media packets were available to copy.")
         publish(temporary, output_path, args.overwrite)
     except av.error.FFmpegError as error:
-        raise ValueError(f"Could not copy video/AAC into MP4: {error}. "
+        raise ValueError(f"Could not copy video/audio into MP4: {error}. "
                          "The original and synthesized audio are preserved. "
-                         "The video codec must be compatible with MP4; no video re-encoding is performed.") from error
+                         "The video and retained audio codecs must be compatible with MP4; "
+                         "no re-encoding is performed.") from error
     finally:
         temporary.unlink(missing_ok=True)
     args.result_video = output_path

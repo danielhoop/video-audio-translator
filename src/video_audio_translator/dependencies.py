@@ -15,14 +15,9 @@ class DependencyError(RuntimeError):
 
 
 CPU_PACKAGES = {
-    "faster-whisper": ("faster_whisper", "faster-whisper==1.2.1"),
     "ctranslate2": ("ctranslate2", "ctranslate2>=4,<5"),
     "av": ("av", "av>=11"),
     "numpy": ("numpy", "numpy"),
-    "onnxruntime": ("onnxruntime", "onnxruntime>=1.14,<2"),
-    "tokenizers": ("tokenizers", "tokenizers>=0.13,<1"),
-    "huggingface-hub": ("huggingface_hub", "huggingface-hub>=0.21"),
-    "tqdm": ("tqdm", "tqdm>=4.23"),
     "PyYAML": ("yaml", "PyYAML>=5.3"),
 }
 GPU_PACKAGES = [
@@ -30,27 +25,21 @@ GPU_PACKAGES = [
     "nvidia-cudnn-cu12>=9,<10",
     "nvidia-cuda-runtime-cu12>=12,<13",
 ]
-TRANSLATION_PACKAGES = {
-    "torch": ("torch", "torch>=2.6,<3"),
-    "transformers": ("transformers", "transformers>=4.50,<5"),
-    "sentencepiece": ("sentencepiece", "sentencepiece>=0.2,<1"),
-    "sacremoses": ("sacremoses", "sacremoses>=0.1,<1"),
-}
 
 
-def operation_packages(command: str, synth_backend: str = "kokoro-onnx") -> dict:
+def operation_packages(command: str, backend: str | None = None, config_path: Path | None = None) -> dict:
+    if command == "diarize":
+        return {key: CPU_PACKAGES[key] for key in ("av", "numpy")}
     if command in ("mux", "list-audio-tracks"):
         return {"av": ("av", "av>=11")}
     if command == "run":
-        return {**CPU_PACKAGES, **TRANSLATION_PACKAGES, **operation_packages("synthesize", synth_backend)}
-    if command == "synthesize":
-        from .backends.kokoro import SYNTHESIS_BACKENDS
+        return {**operation_packages("transcribe", config_path=config_path),
+                **operation_packages("translate", config_path=config_path),
+                **operation_packages("synthesize", config_path=config_path)}
+    if command in ("transcribe", "translate", "synthesize"):
+        from .backend_registry import backend_definition, backend_dependencies
 
-        return SYNTHESIS_BACKENDS[synth_backend].dependencies
-    if command == "translate":
-        return TRANSLATION_PACKAGES
-    if command == "transcribe":
-        return CPU_PACKAGES
+        return backend_dependencies(backend_definition(command, backend, config_path))
     return {key: CPU_PACKAGES[key] for key in ("ctranslate2", "numpy", "PyYAML")}
 
 
@@ -111,6 +100,10 @@ def install_packages(requirements: list[str], auto_install: bool | None, *,
 
 
 def missing_packages(packages: dict) -> list[str]:
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        return ["packaging>=23", *(requirement for module, requirement in packages.values())]
     missing = []
     for distribution, (module, requirement) in packages.items():
         try:
@@ -122,25 +115,17 @@ def missing_packages(packages: dict) -> list[str]:
                     installed = version("onnxruntime-gpu")
                 except PackageNotFoundError:
                     pass
-        if installed is None or importlib.util.find_spec(module) is None or (
-            distribution == "faster-whisper" and installed != "1.2.1"
-        ) or (
-            distribution == "kokoro-onnx" and installed != "0.6.1"
-        ) or (
-            distribution == "transformers" and not (
-                installed.split(".")[0] == "4" and int(installed.split(".")[1]) >= 50
-            )
-        ) or (
-            distribution == "torch" and not (
-                installed.split(".")[0] == "2" and int(installed.split(".")[1]) >= 6
-            )
-        ):
+        if (installed is None or importlib.util.find_spec(module) is None
+                or installed not in Requirement(requirement).specifier):
             missing.append(requirement)
     return missing
 
 
 def ensure_dependencies(args) -> None:
-    packages = operation_packages(args.command, getattr(args, "resolved_model", {}).get("backend", "kokoro-onnx"))
+    selected = getattr(args, "resolved_model", {}).get("backend") or getattr(args, "backend", None)
+    packages = operation_packages(args.command, selected, getattr(args, "config_path", None))
+    if args.command == "transcribe" and getattr(args, "multilingual_source", False) and not args.list_backend_options:
+        packages = {**packages, "lingua-language-detector": ("lingua", "lingua-language-detector==2.1.1")}
     missing = missing_packages(packages)
     if missing:
         install_packages(missing, args.auto_install)
@@ -149,20 +134,43 @@ def ensure_dependencies(args) -> None:
             raise DependencyError("Packages remain unavailable after installation: " + ", ".join(remaining))
     if args.command in ("mux", "list-audio-tracks"):
         return
-    if args.command in ("translate", "synthesize"):
-        if args.device == "cuda" and not args.list_backend_options:
+    if args.command == "diarize":
+        from .diarization import prepare_diarization
+
+        prepare_diarization(args)
+        return
+    if args.command == "transcribe" and getattr(args, "diarize", False) and not args.list_backend_options:
+        from .diarization import prepare_diarization
+
+        prepare_diarization(args)
+    if args.command in ("transcribe", "translate", "synthesize"):
+        from .backend_registry import backend_definition
+
+        runtime = backend_definition(args.command, selected, args.config_path).get("runtime", "adapter")
+        if runtime in ("pytorch", "onnxruntime") and args.device == "cuda" and not args.list_backend_options:
             from .runtime_setup import ensure_operation_cuda
 
-            ensure_operation_cuda(args)
-        return
+            from .gpu_errors import gpu_call
+
+            gpu_call(args, ensure_operation_cuda, args, runtime=runtime)
+        if runtime != "ctranslate2":
+            if runtime == "none" and args.device == "cuda" and not args.list_backend_options:
+                raise DependencyError("The selected backend does not support GPU execution; use --device cpu.")
+            return
     needs_gpu = args.command == "check-gpu" or (
         args.device == "cuda" and not args.list_backend_options
     )
     if not needs_gpu:
         return
-    from .gpu import GpuLibraryError, prepare_gpu
+    from .gpu_errors import gpu_call
 
     indices = args.device_index if args.command == "check-gpu" else 0
+    gpu_call(args, _ensure_ctranslate_cuda, args, indices)
+
+
+def _ensure_ctranslate_cuda(args, indices) -> None:
+    from .gpu import GpuLibraryError, prepare_gpu
+
     try:
         prepare_gpu(indices)
     except GpuLibraryError as error:
@@ -172,7 +180,10 @@ def ensure_dependencies(args) -> None:
                 "Check the NVIDIA driver and CUDA library search paths. "
                 "Automatic installation will not be repeated."
             ) from error
-        print(str(error), file=sys.stderr, flush=True)
+        from .gpu_errors import failure_message, print_cpu_fallback
+
+        print(failure_message(args, error), file=sys.stderr, flush=True)
+        print_cpu_fallback(args, error)
         install_packages(GPU_PACKAGES, args.auto_install)
         # A fresh interpreter is needed for native loader search paths on Linux,
         # and avoids stale imported modules after installing native packages.

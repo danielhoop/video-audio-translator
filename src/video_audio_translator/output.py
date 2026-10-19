@@ -1,12 +1,16 @@
 """Serialize the canonical transcript and VLC-compatible subtitles."""
 
 import json
+import copy
 import math
 import os
 import re
 import tempfile
 import textwrap
+import sys
 from pathlib import Path
+
+from .text_boundaries import compound_continuation
 
 
 def json_safe(value):
@@ -25,6 +29,10 @@ def json_safe(value):
     return value
 
 
+def default_transcription_output(input_path: Path, language: str) -> Path:
+    return input_path.parent / f"{input_path.stem}_generated" / f"{input_path.stem}.{language}.json"
+
+
 def output_paths(output: Path) -> tuple[Path, Path]:
     base_name = re.sub(r"\.(json|srt)$", "", output.name, flags=re.IGNORECASE)
     return (
@@ -33,18 +41,47 @@ def output_paths(output: Path) -> tuple[Path, Path]:
     )
 
 
-def check_outputs(paths: tuple[Path, Path], input_path: Path, model_path: Path,
-                  overwrite: bool) -> None:
+class OperationCancelled(Exception):
+    """The user declined replacing an existing output."""
+
+
+def confirm_overwrite(paths, overwrite: bool | None) -> bool | None:
+    existing = [path for path in paths if path.exists()]
+    if any(not path.is_file() for path in existing):
+        raise ValueError("Output path is not a regular file: " +
+                         ", ".join(str(path) for path in existing if not path.is_file()))
+    if not existing or overwrite is True:
+        return overwrite
+    listing = "\n".join(f"  {path}" for path in existing)
+    if overwrite is False:
+        raise ValueError(f"Output already exists (--overwrite false):\n{listing}")
+    from .dependencies import interactive
+
+    if not interactive():
+        raise ValueError(f"Output already exists:\n{listing}\n"
+                         "Use --overwrite true to replace existing files, or choose another output path.")
+    print(f"\nThe following output files already exist:\n{listing}\n", file=sys.stderr, flush=True)
+    print("Replace these files? [y,N] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = input().strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in ("y", "yes"):
+        raise OperationCancelled("Cancelled. Existing output files were kept.")
+    return True
+
+
+def check_outputs(paths: tuple[Path, ...], input_path: Path, model_path: Path | None,
+                  overwrite: bool | None) -> bool | None:
     for path in paths:
-        if path == input_path or path.is_relative_to(model_path):
+        if path == input_path or (model_path is not None and path.is_relative_to(model_path)):
             raise ValueError(f"Output must not replace the input or a model file: {path}")
-        if path.exists() and (not overwrite or not path.is_file()):
-            raise ValueError(f"Output already exists: {path}. Use --overwrite to replace files.")
         ancestor = path.parent
         while not ancestor.exists():
             ancestor = ancestor.parent
         if not ancestor.is_dir():
             raise ValueError(f"Output parent is not a directory: {ancestor}")
+    return confirm_overwrite(paths, overwrite)
 
 
 def timestamp(seconds: float) -> str:
@@ -60,7 +97,14 @@ def subtitle_cues(segments: list[dict]):
         start, end = segment["start"], segment["end"]
         if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end < start:
             raise ValueError(f"Invalid segment timestamps: {segment['id']}")
-        words = segment["words"]
+        if "subtitle_cues" in segment:
+            for cue in segment["subtitle_cues"]:
+                if (not math.isfinite(cue["start"]) or not math.isfinite(cue["end"])
+                        or cue["start"] < 0 or cue["end"] < cue["start"]):
+                    raise ValueError(f"Invalid subtitle timestamps: {segment['id']}")
+                yield cue["start"], cue["end"], cue["text"]
+            continue
+        words = segment.get("words", [])
         for word in words:
             if (not math.isfinite(word["start"]) or not math.isfinite(word["end"])
                     or word["start"] < 0 or word["end"] < word["start"]):
@@ -81,9 +125,50 @@ def subtitle_cues(segments: list[dict]):
             yield group[0]["start"], max(group[-1]["end"], group[0]["start"] + 0.001), "".join(w["text"] for w in group).strip()
 
 
+def subtitle_layout(segments: list[dict], *, merge_single_words: bool = True,
+                    merge_compounds: bool = True) -> list[dict]:
+    """Track cue ownership so subtitle-only merges can be synchronized later."""
+    cues = []
+    for owner, segment in enumerate(segments):
+        for start, end, text in subtitle_cues([segment]):
+            cue = dict(start=start, end=end, text=text, owners=[owner])
+            previous = cues[-1] if cues else None
+            preceding = segments[previous["owners"][-1]] if previous else None
+            if (merge_compounds and previous and compound_continuation(previous["text"], text)
+                    and -0.05 <= start - previous["end"] <= 0.5
+                    and segment.get("speaker_id", 0) == preceding.get("speaker_id", 0)
+                    and segment.get("language") == preceding.get("language")):
+                # Move the trailing fragment forward rather than combining two
+                # potentially long cues. Keep the rest of their timing intact.
+                parts = previous["text"].rstrip().rsplit(None, 1)
+                cue["text"] = parts[-1] + text.lstrip()
+                cue["owners"] = list(dict.fromkeys(previous["owners"] + [owner]))
+                if len(parts) == 2:
+                    previous["text"] = parts[0]
+                else:
+                    cue["start"] = previous["start"]
+                    cues.pop()
+            previous = cues[-1] if cues else None
+            preceding = segments[previous["owners"][-1]] if previous else None
+            start, end, text = cue["start"], cue["end"], cue["text"]
+            if (merge_single_words and previous and len(text.split()) == 1
+                    and -0.001 <= start - previous["end"] <= 0.2
+                    and segment.get("speaker_id", 0) == preceding.get("speaker_id", 0)
+                    and segment.get("language") == preceding.get("language")
+                    and max(end, previous["end"]) - previous["start"] <= 8
+                    and len(previous["text"]) + 1 + len(text.strip()) <= 126):
+                previous["end"] = max(previous["end"], end)
+                previous["text"] = previous["text"].rstrip() + " " + text.strip()
+                previous["owners"] = list(dict.fromkeys(previous["owners"] + cue["owners"]))
+            else:
+                cues.append(cue)
+    return cues
+
+
 def render_srt(segments: list[dict]) -> str:
     blocks = []
-    for index, (start, end, text) in enumerate(subtitle_cues(segments), 1):
+    for index, cue in enumerate(subtitle_layout(segments), 1):
+        start, end, text = cue["start"], cue["end"], cue["text"]
         # Recognition output is literal text, not SRT/HTML markup.
         text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         lines = textwrap.wrap(text, width=42, break_long_words=False, break_on_hyphens=False)
@@ -91,9 +176,42 @@ def render_srt(segments: list[dict]) -> str:
     return "\n\n".join(blocks) + ("\n\n" if blocks else "")
 
 
-def write_outputs(document: dict, paths: tuple[Path, Path], overwrite: bool) -> None:
+def without_transcription_details(document: dict) -> dict:
+    result = copy.deepcopy(document)
+    for segment in result["segments"]:
+        cues = list(subtitle_cues([segment]))
+        if len(cues) != 1 or cues[0] != (segment["start"], segment["end"], segment["text"]):
+            segment["subtitle_cues"] = [dict(start=start, end=end, text=text) for start, end, text in cues]
+        segment.pop("words", None)
+        segment.pop("metrics", None)
+    return result
+
+
+def write_json_output(document: dict, path: Path, overwrite: bool) -> None:
+    """Publish JSON atomically without touching its edited subtitle companion."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(json_safe(document), handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.write("\n")
+        if overwrite:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_outputs(document: dict, paths: tuple[Path, Path], overwrite: bool,
+                  transcription_details: bool = True) -> None:
     # Validate timing before replacing nonfinite metadata values with null.
     subtitles = render_srt(document["segments"])
+    if not transcription_details:
+        document = without_transcription_details(document)
     contents = (
         json.dumps(json_safe(document), ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         subtitles,

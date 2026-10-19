@@ -1,15 +1,16 @@
-﻿"""Coordinate selected operations, reusing existing inputs for skipped stages."""
+"""Coordinate selected operations, reusing existing inputs for skipped stages."""
 
 import sys
+import math
 from pathlib import Path
 
 from .dependencies import ensure_dependencies
 from .models import model_config, normalize_language
 from .options import parse_options
-from .output import output_paths
+from .output import check_outputs, default_transcription_output, output_paths
 
 
-STAGES = ("transcribe", "translate", "synthesize", "mux")
+STAGES = ("validate-config", "transcribe", "translate", "synthesize", "mux")
 
 
 def require_artifact(path: Path, skipped: str, consumer: str, option: str) -> None:
@@ -21,19 +22,51 @@ def require_artifact(path: Path, skipped: str, consumer: str, option: str) -> No
 
 def run_pipeline(args, parser) -> int:
     from .cli import run
-    from .backends.marian import MarianBackend
+    from .backend_registry import backend_class
     from .media import inspect_media
     from .muxing import check_video_output, video_output_path
     from .synthesis import resolve_synthesis, synthesis_options, synthesis_paths, validate_synthesis_parameters
     from .translation import default_output, load_transcript
+    from .cli_defaults import command_parsers
+
+    children = command_parsers(parser)
+    run_actions = {action.option_strings[0].lstrip("-"): action
+                   for action in children["run"]._actions if action.option_strings}
+    supplied_flags = {value.split("=", 1)[0] for value in getattr(args, "invocation", []) if value.startswith("--")}
+
+    def run_override(key):
+        action = run_actions.get(key)
+        return action is not None and (bool(supplied_flags.intersection(action.option_strings))
+                                       or getattr(action, "config_override", False))
+
+    def stage_default(command, key):
+        return next(action.default for action in children[command]._actions
+                    if action.option_strings and action.option_strings[0] == "--" + key)
+
+    # Explicit stage choices win over the global device. In its absence, keep
+    # the validated per-stage defaults (including defaults from configuration).
+    for key in ("transcription-device", "translation-device", "synthesis-device", "diarization-device"):
+        if args.device is not None and "--" + key not in supplied_flags:
+            setattr(args, key.replace("-", "_"), args.device)
 
     skipped = set(args.skip)
     enabled = set(STAGES) - skipped
+    if "validate-config" in enabled:
+        from .config_validation import run_config_validation
+
+        run_config_validation(args.config_path)
+        enabled.remove("validate-config")
     if not enabled:
+        if "validate-config" not in skipped:
+            return 0
         print("All pipeline stages are skipped; nothing to do.")
         return 0
     target = normalize_language(args.target_language)
+    if not math.isfinite(args.language_confidence_threshold) or not 0 <= args.language_confidence_threshold <= 1:
+        raise ValueError("--language-confidence-threshold must be a finite fraction between 0 and 1.")
     source = args.source_language.lower()
+    explicit_audio_stream = any(value == "--audio-stream" or value.startswith("--audio-stream=")
+                                for value in getattr(args, "invocation", []))
     if source != "auto":
         source = normalize_language(source)
     input_path = args.input.expanduser().resolve()
@@ -43,7 +76,8 @@ def run_pipeline(args, parser) -> int:
     media = None
     if enabled & {"transcribe", "mux"}:
         media_check = parser.parse_args(["list-audio-tracks", "--input", str(input_path)])
-        media_check.auto_install = args.auto_install
+        media_check.auto_install = (args.auto_install if run_override("auto-install") else
+                                    stage_default("transcribe" if "transcribe" in enabled else "mux", "auto-install"))
         ensure_dependencies(media_check)
         media = inspect_media(input_path)
         if "transcribe" in enabled and not 0 <= args.audio_stream < len(media["audio_tracks"]):
@@ -55,7 +89,7 @@ def run_pipeline(args, parser) -> int:
         elif "mux" in enabled and args.max_segments is not None:
             enabled.remove("mux")
             print("Preview synthesis: skipping mux. Omit --max-segments for the full video.", file=sys.stderr)
-    if args.video_output is not None and "mux" not in enabled:
+    if args.video_output is not None and "mux" not in enabled and run_override("video-output"):
         raise ValueError("--video-output requires an enabled mux stage, a video input and no --max-segments.")
     if not enabled:
         print("No applicable pipeline stages remain.")
@@ -65,27 +99,81 @@ def run_pipeline(args, parser) -> int:
     translation = parser.parse_args(["translate"])
     synthesis = parser.parse_args(["synthesize"])
     stages = {"transcribe": transcription, "translate": translation, "synthesize": synthesis}
-    common = ("models_config", "auto_install", "pause_on_error", "overwrite", "verbose", "invocation")
+    common = ("config_path", "auto_install", "pause_on_error", "overwrite", "verbose", "invocation")
     for stage in stages.values():
         for key in common:
-            setattr(stage, key, getattr(args, key))
+            if key in ("config_path", "invocation") or run_override(key.replace("_", "-")):
+                setattr(stage, key, getattr(args, key))
+        stage.list_backends = stage.list_backend_options = False
 
     transcript_path = output_paths((args.transcription_output or
-                                   input_path.parent / "generated" / f"{input_path.stem}.{source}.json"
+                                   default_transcription_output(input_path, source)
                                    ).expanduser().resolve())[0]
+    needs_source_transcript = ("translate" in enabled or args.diarize
+                               or (args.output is None and ("synthesize" in enabled
+                                   or ("mux" in enabled and args.speech_output is None))))
+    if (source == "auto" and args.transcription_output is None
+            and "transcribe" not in enabled and needs_source_transcript):
+        # Find completed source transcripts without guessing which language won.
+        candidates = []
+        for candidate in transcript_path.parent.glob("*.json"):
+            prefix = input_path.stem + "."
+            if not candidate.name.startswith(prefix):
+                continue
+            tag = candidate.name[len(prefix):-len(".json")]
+            if tag != "auto" and not (tag.isalpha() and 2 <= len(tag) <= 3):
+                continue
+            try:
+                document = load_transcript(candidate)
+                if "original_transcription" in document:
+                    continue
+                metadata = document.get("source") or {}
+                original = metadata.get("path")
+                if (original and Path(original).expanduser().resolve() == input_path
+                        and (not explicit_audio_stream or metadata.get("audio_stream", 0) == args.audio_stream)
+                        and (tag == "auto" or tag == document["language"])):
+                    candidates.append(candidate)
+            except (OSError, ValueError, TypeError):
+                continue
+        if len(candidates) > 1:
+            raise ValueError("Multiple source transcripts match this media. Select one with "
+                             "--transcription-output:\n" + "\n".join(str(path) for path in sorted(candidates)))
+        if candidates:
+            transcript_path = candidates[0]
+    if args.diarize and "transcribe" not in enabled:
+        require_artifact(transcript_path, "transcribe", "speaker-aware pipeline", "--transcription-output")
+        if not load_transcript(transcript_path).get("diarization"):
+            raise ValueError("--diarize with --skip transcribe requires an already diarized transcript. "
+                             "Run the diarize command on the completed JSON first, then select its result "
+                             "with --transcription-output; or keep transcribe enabled.")
+    if args.multilingual_source and "transcribe" not in enabled:
+        require_artifact(transcript_path, "transcribe", "multilingual pipeline", "--transcription-output")
+        existing = load_transcript(transcript_path)
+        if not existing.get("language_detection") and not any("language" in segment for segment in existing["segments"]):
+            raise ValueError("--multilingual-source with --skip transcribe requires an already language-tagged "
+                             "transcript. Select one with --transcription-output or keep transcribe enabled.")
     transcription.input = input_path
-    transcription.output = transcript_path
+    transcription.backend = args.transcription_backend
+    translation.backend = args.translation_backend
+    # Preserve an omitted output so transcribe can use the detected language.
+    transcription.output = args.transcription_output
     transcription.language = source
-    transcription.device = args.device
+    transcription.multilingual_source = args.multilingual_source
+    transcription.language_confidence_threshold = args.language_confidence_threshold
+    transcription.device = args.transcription_device
     transcription.compute_type = args.compute_type
     transcription.audio_stream = args.audio_stream
     transcription.vad = args.vad
     transcription.initial_prompt = args.initial_prompt
-    transcription.resume = args.resume
+    transcription.give_transcription_details = args.give_transcription_details
+    if run_override("resume"):
+        transcription.resume = args.resume
+    for key in ("diarize", "diarization_model_path", "diarization_runtime_path", "diarization_device"):
+        setattr(transcription, key, getattr(args, key))
     transcription.backend_option = args.transcription_backend_option
     if "transcribe" in enabled:
-        transcription.model_path = args.transcription_model_path or Path(
-            model_config("transcribe", args.models_config)["directory"])
+        transcription.resolved_model = model_config("transcribe", args.config_path, backend=transcription.backend)
+        transcription.model_path = args.transcription_model_path or Path(transcription.resolved_model["directory"])
 
     needs_translation_name = (bool(enabled & {"translate", "synthesize"}) or
                               ("mux" in enabled and args.speech_output is None))
@@ -93,7 +181,7 @@ def run_pipeline(args, parser) -> int:
     def translated_path(*, after_transcription=False):
         if args.output is not None:
             return output_paths(args.output.expanduser().resolve())[0]
-        language = source if source != "auto" else "unknown"
+        language = source
         # Do not use stale metadata from a transcript about to be regenerated.
         if (needs_translation_name and transcript_path.is_file()
                 and ("transcribe" not in enabled or after_transcription)):
@@ -103,34 +191,42 @@ def run_pipeline(args, parser) -> int:
     translation.input = transcript_path
     translation.output = translated_path()
     translation.model_path = args.translation_model_path
-    translation.source_language = None
     translation.target_language = target
     translation.batch_size = args.batch_size
     translation.backend_option = args.translation_backend_option
-    translation.resume = args.resume
+    if run_override("resume"):
+        translation.resume = args.resume
     translation.device = args.translation_device
     if "translate" in enabled:
         if args.batch_size <= 0:
             raise ValueError("--batch-size must be greater than zero.")
-        parse_options(args.translation_backend_option, MarianBackend.options)
+        parse_options(args.translation_backend_option,
+                      backend_class("translate", translation.backend, args.config_path).options)
         if "transcribe" not in enabled:
             require_artifact(transcript_path, "transcribe", "translate", "--transcription-output")
-            language = load_transcript(transcript_path)["language"]
-            model_config("translate", args.models_config, language, target)
-        elif source != "auto":
-            model_config("translate", args.models_config, source, target)
+            existing = load_transcript(transcript_path)
+            language = existing["language"]
+            if not existing.get("language_detection") and not any("language" in segment for segment in existing["segments"]):
+                model_config("translate", args.config_path, language, target, backend=translation.backend)
+        elif source != "auto" and not args.multilingual_source:
+            model_config("translate", args.config_path, source, target, backend=translation.backend)
 
     synthesis.input = translation.output
     synthesis.output = args.speech_output
     synthesis.model_path = args.synthesis_model_path
     synthesis.synth_model = args.synth_model
     synthesis.voice = args.voice
+    synthesis.speaker_voice = args.speaker_voice
     synthesis.speed = args.speed
+    synthesis.auto_speedup = args.auto_speedup
+    synthesis.retry_speedup = args.retry_speedup
     synthesis.audio_bitrate = args.audio_bitrate
     synthesis.timing = args.synthesis_timing
     synthesis.max_segments = args.max_segments
     synthesis.max_drift = args.max_drift
-    synthesis.resume = args.resume
+    synthesis.overlap_threshold = args.overlap_threshold
+    if run_override("resume"):
+        synthesis.resume = args.resume
     synthesis.backend_option = args.synthesis_backend_option
     synthesis.device = args.synthesis_device
 
@@ -155,8 +251,7 @@ def run_pipeline(args, parser) -> int:
 
     # Custom filenames plus pending language detection cannot always be resolved
     # before transcription. Defer checks for that case until its artifact exists.
-    pending_name = ("transcribe" in enabled and source == "auto" and
-                    args.transcription_output is not None and args.output is None)
+    pending_name = ("transcribe" in enabled and source == "auto" and args.output is None)
 
     def require_translation():
         require_artifact(translation.output, "translate", "synthesize", "--output")
@@ -172,14 +267,37 @@ def run_pipeline(args, parser) -> int:
             raise ValueError("Invalid --audio-stream for mux. Use list-audio-tracks to choose a track.")
         mux = parser.parse_args(["mux", "--input", str(input_path), "--audio", str(speech_path())])
         for key in common:
-            setattr(mux, key, getattr(args, key))
+            if key in ("config_path", "invocation") or run_override(key.replace("_", "-")):
+                setattr(mux, key, getattr(args, key))
         mux.output = video_output_path(input_path, speech_path().parent, target, args.video_output)
         mux.language = target
-        mux.audio_stream = args.audio_stream
+        # With no override, mux recovers the track from the synthesis JSON,
+        # including when reusing narration produced by an earlier invocation.
+        mux.audio_stream = args.audio_stream if explicit_audio_stream else mux.audio_stream
         stages["mux"] = mux
-        check_video_output(mux.output, [input_path, speech_path()], args.overwrite)
         if "synthesize" not in enabled and not (pending_name and args.speech_output is None):
             require_artifact(speech_path(), "synthesize", "mux", "--speech-output")
+
+    # Confirm known output collisions before any pipeline inference. Automatic
+    # language detection with custom transcript names can defer some checks;
+    # the corresponding standalone stage checks the resolved paths before writing.
+    if "transcribe" in enabled and (source != "auto" or args.transcription_output is not None):
+        transcription.overwrite = check_outputs(output_paths(transcript_path), input_path,
+                                                transcription.model_path.expanduser().resolve(),
+                                                transcription.overwrite)
+    names_known = not pending_name or args.transcription_output is None
+    if "translate" in enabled and names_known:
+        translation.overwrite = check_outputs(output_paths(translation.output), transcript_path,
+                                              translation.model_path.expanduser().resolve()
+                                              if translation.model_path else None, translation.overwrite)
+    if "synthesize" in enabled and (names_known or args.speech_output is not None):
+        narration_paths = synthesis_paths(translation.output, args.speech_output,
+                                         synthesis_config["name"], voice, args.max_segments is not None)
+        synthesis.overwrite = check_outputs(narration_paths, translation.output,
+                                           (args.synthesis_model_path or Path(synthesis_config["directory"])).expanduser().resolve(),
+                                           synthesis.overwrite)
+    if "mux" in enabled:
+        mux.overwrite = check_video_output(mux.output, [input_path, speech_path()], mux.overwrite)
 
     # Prepare only enabled runtimes before writing any artifacts, so a setup
     # restart cannot make completed inference repeat or collide with its outputs.
@@ -213,6 +331,9 @@ def run_pipeline(args, parser) -> int:
         status = run(stage, parser)
         if status:
             return status
+        if name == "transcribe":
+            transcript_path = transcription.result_json
+            translation.input = transcript_path
         if hasattr(stage, "result_json"):
             args.result_json = stage.result_json
         if name == "synthesize":

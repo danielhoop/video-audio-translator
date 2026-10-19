@@ -23,7 +23,7 @@ def prepare_torch_cuda() -> dict:
     import torch
 
     if torch.version.cuda is None:
-        raise RuntimeInstallNeeded("The installed PyTorch build supports CPU only. Translation needs CUDA-enabled PyTorch.")
+        raise RuntimeInstallNeeded("The installed PyTorch build supports CPU only. The selected operation needs CUDA-enabled PyTorch.")
     if not torch.cuda.is_available():
         raise GpuSetupError("CUDA-enabled PyTorch is installed but cannot access an NVIDIA GPU. "
                             "Check the NVIDIA driver, or use --device cpu.")
@@ -61,9 +61,9 @@ def prepare_onnx_cuda() -> dict:
     return {"runtime": "onnxruntime-gpu", "version": installed, "provider": "CUDAExecutionProvider"}
 
 
-def probe_runtime(command: str) -> dict:
+def probe_runtime(runtime: str) -> dict:
     """Probe in a child so Windows DLLs are not locked during package replacement."""
-    function = "prepare_torch_cuda" if command == "translate" else "prepare_onnx_cuda"
+    function = "prepare_torch_cuda" if runtime == "pytorch" else "prepare_onnx_cuda"
     script = (
         "import json\nfrom video_audio_translator import runtime_setup as r\n"
         "try:\n"
@@ -87,28 +87,31 @@ def probe_runtime(command: str) -> dict:
     raise GpuSetupError(result["message"])
 
 
-def ensure_operation_cuda(args) -> None:
+def ensure_operation_cuda(args, *, runtime: str) -> None:
     if sys.platform not in ("win32", "linux"):
         raise GpuSetupError("CUDA execution is supported on Windows/Linux with NVIDIA GPUs. Use --device cpu here.")
-    translation = args.command == "translate"
+    translation = runtime == "pytorch"
     marker = "VIDEO_AUDIO_TRANSLATOR_TORCH_SETUP" if translation else "VIDEO_AUDIO_TRANSLATOR_ONNX_SETUP"
     try:
         print(f"Checking CUDA runtime for {args.command}...", file=sys.stderr, flush=True)
-        args.gpu_info = probe_runtime(args.command)
+        args.gpu_info = probe_runtime(runtime)
         print(f"CUDA ready for {args.command}: {args.gpu_info}", file=sys.stderr, flush=True)
         return
     except RuntimeInstallNeeded as error:
         if os.environ.get(marker) == "1":
             raise DependencyError(f"GPU setup remains unavailable after installation: {error}. "
                                   "Check the driver/runtime setup, or use --device cpu. Installation will not repeat.") from error
-        print(f"\n{error}\n", file=sys.stderr, flush=True)
+        from .gpu_errors import failure_message, print_cpu_fallback
+
+        print(f"\n{failure_message(args, error)}\n", file=sys.stderr, flush=True)
+        print_cpu_fallback(args, error)
     if translation:
-        print("Translation will use the CUDA 12.8 PyTorch build from the official PyTorch index.\n",
+        print("The PyTorch backend will use the CUDA 12.8 build from the official PyTorch index.\n",
               file=sys.stderr, flush=True)
         install_packages([TORCH_CUDA_REQUIREMENT], args.auto_install,
                          pip_options=["--upgrade", "--force-reinstall", "--index-url", TORCH_CUDA_INDEX])
     else:
-        print("Synthesis will use ONNX Runtime's CUDA 12 build and its NVIDIA runtime dependencies.\n",
+        print("The ONNX backend will use ONNX Runtime's CUDA 12 build and its NVIDIA runtime dependencies.\n",
               file=sys.stderr, flush=True)
         install_packages([ONNX_CUDA_REQUIREMENT], args.auto_install,
                          remove_packages=["onnxruntime", "onnxruntime-gpu"])
