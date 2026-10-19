@@ -273,6 +273,41 @@
 
 # Working conventions
 
+- Documentary pronunciations use --pronunciation-map PATH on synthesize/run,
+  with the pipeline map default under defaults.synthesize inherited via RUN_DEFAULT_SOURCES.
+  run inserts prepare-speech between translate and synthesize when a map is selected;
+  update synthesis_text directly in the translated JSON and pass that same JSON
+  to synthesis with pronunciation_map=None. Do not create a separate speech JSON
+  or preparation output option. Pipeline preparation always uses overwrite=True,
+  independent of run --overwrite; preserve overwrite behavior for other stages.
+  --skip prepare-speech reuses saved fields without reading the external map.
+  Without a map omit preparation. Keep narration filenames based on
+  the translation's stem. Preparation can run with synthesis skipped for review.
+  Standalone prepare-speech exposes input/map/config/model/backend options
+  and tri-state overwrite confirmation for in-place JSON updates, with its own
+  defaults.prepare-speech. Publish JSON atomically without inference, dependencies,
+  downloads or character normalization. Preserve original text/timing/IDs/metadata
+  and SRT. Record per-segment
+  synthesis_text plus speech_preparation with selected map/profile/override contents.
+  Synthesis consumes saved synthesis_text and skips further pronunciation replacements,
+  retaining engine normalization. Only an explicit standalone synthesize map flag
+  rebuilds from original text; a configured map alone must not apply there.
+  UTF-8 schema 1.0 contains languages keyed by exact normalized synthesis language,
+  each mapping words/phrases to manually accepted pronunciations. Validate all
+  entries/files and fail for missing selected languages before inference; also
+  validate known configured paths in validate-config. Resolve paths against cwd.
+  Preparation or explicit standalone synthesis applies whole-word/phrase, longest-first, case-sensitive map
+  matches once before engine normalization. CLI pronunciation_overrides (run:
+  --synthesis-backend-option) > documentary > model profile for names including
+  case variants; legacy backend/profile matches remain case-insensitive.
+  Never recursively replace values. Piper normalization consumes already curated
+  text and synthesize_prepared avoids a second replacement pass. Retain original
+  text and synthesis_text in reports, preserving JSON/SRT, voices and timeline.
+  Include the selected dictionary/preparation metadata and supplied synthesis_text
+  in existing cache identity; retain cache version and plain no-map identities.
+  No new cache/migration or automatic universal
+  transliteration. Future model proposals require manual review before acceptance.
+
 - Russian implementation now includes `silero-ru` (Silero v5_6_ru, CC BY-NC 4.0)
   with internal automatic stress/ё/homograph handling, and `piper-ru` (Dmitri).
   `piper-uk` contains Lada/Mykyta/Tetiana; its native frontend accepts text and
@@ -289,6 +324,21 @@
   length_scale. New adapters contribute model identity via cache_configuration().
   Keep existing Kokoro clip cache identities compatible. Real speech inference
   and audio tempo processing remain unverified in the agent environment.
+
+- Piper Ukrainian text input now uses a configured text_normalization profile:
+  lowercase, punctuation/character replacements, num2words 0.5.14 numbers and
+  percentages, and Ukrainian letter-name spelling for unknown Latin tokens.
+  Pronunciation dictionaries live in the model profile or --backend-option
+  pronunciation_overrides (pipeline --synthesis-backend-option). Validate profile
+  structure without optional packages in validate-config. Check all prepared
+  passages against the local character map before loading weights; reject
+  unsupported residual symbols rather than let Piper discard them. Preserve
+  original JSON/SRT and record synthesis_text separately in timing reports.
+  num2words belongs to registered Piper dependencies and normal auto-install.
+  Reuse the current cache mechanism; no new cache version/migration was requested.
+  The full local Ukrainian transcript passed text preparation (301 passages), and
+  short CPU synthesis produced audio without missing-character warnings. Natural
+  name pronunciation, contextual number grammar and stress still need review.
 
 - Model capability checks run before media/dependency setup in run. Transcription
   models declare `languages`; translation models declare grouped `language_support`

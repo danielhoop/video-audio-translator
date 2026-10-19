@@ -1,9 +1,12 @@
 """Local Piper ONNX speech with native text or bundled espeak-ng processing."""
 
+import json
+import sys
 from pathlib import Path
 
 from ..backend_registry import native_call
 from ..synthesis_audio import configured_model_file
+from ..piper_text import prepare_text, pronunciation_overrides, validate_profile, validate_replacements
 
 
 class PiperBackend:
@@ -25,6 +28,43 @@ class PiperBackend:
         if (not isinstance(ids, dict) or set(ids) != set(model["voice_ids"])
                 or any(type(value) is not int or value < 0 for value in ids.values())):
             raise ValueError("Piper speaker_ids must map every catalog voice to a nonnegative native speaker index.")
+        if "text_normalization" in model:
+            validate_profile(model["text_normalization"])
+
+    @staticmethod
+    def validate_options(settings: dict) -> None:
+        validate_replacements(settings.get("pronunciation_overrides", {}), "pronunciation_overrides")
+
+    @classmethod
+    def pronunciation_configuration(cls) -> dict:
+        return cls.model_configuration.get("text_normalization", {}).get("pronunciation_overrides", {})
+
+    @classmethod
+    def prepare_texts(cls, directory: Path, texts: list[str], settings: dict,
+                      *, pronunciations_applied: bool = False) -> list[str]:
+        """Check all character-based passages before loading ONNX weights."""
+        native = configured_model_file(directory, cls.model_configuration)
+        config = json.loads(Path(str(native) + ".json").read_text(encoding="utf-8"))
+        if config.get("phoneme_type", "espeak") != "text":
+            if pronunciations_applied:
+                return list(texts)
+            return [pronunciation_overrides(text, settings.get("pronunciation_overrides", {})) for text in texts]
+        prepared, spelled = [], set()
+        for index, text in enumerate(texts, 1):
+            try:
+                result, tokens = prepare_text(text, cls.model_configuration.get("text_normalization"),
+                                              config["phoneme_id_map"], settings.get("pronunciation_overrides"),
+                                              pronunciations_applied=pronunciations_applied)
+            except ValueError as error:
+                raise ValueError(f"Piper passage {index}: {error}") from error
+            prepared.append(result)
+            spelled.update(tokens)
+        if spelled:
+            preview = ", ".join(sorted(spelled)[:12])
+            print(f"Piper: spelling {len(spelled)} distinct Latin tokens with Ukrainian letter names "
+                  f"({preview}). Configure pronunciation_overrides for natural name pronunciations.",
+                  file=sys.stderr, flush=True)
+        return prepared
 
     def __init__(self, directory: Path, voice: str, language: dict, speed: float, settings: dict,
                  device: str = "cpu"):
@@ -39,6 +79,7 @@ class PiperBackend:
         self.settings = {name: value for name, value in settings.items()
                          if self.options[name].target == "synthesis_config"}
         self.catalog = language["voice_ids"]
+        self.pronunciations = settings.get("pronunciation_overrides", {})
         self.speaker_ids = self.model_configuration.get("speaker_ids", {})
         self.engine = PiperVoice.load(configured_model_file(directory, self.model_configuration),
                                       use_cuda=device == "cuda")
@@ -61,6 +102,15 @@ class PiperBackend:
         return speaker
 
     def synthesize(self, text: str, *, voice: str | None = None, speed: float | None = None):
+        if self.engine.config.phoneme_type.value == "text":
+            text, _ = prepare_text(text, self.model_configuration.get("text_normalization"),
+                                   self.engine.config.phoneme_id_map, self.pronunciations)
+        else:
+            text = pronunciation_overrides(text, self.pronunciations)
+        return self.synthesize_prepared(text, voice=voice, speed=speed)
+
+    def synthesize_prepared(self, text: str, *, voice: str | None = None, speed: float | None = None):
+        """Consume already prepared text without another pronunciation pass."""
         import numpy as np
         from piper import SynthesisConfig
 

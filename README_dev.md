@@ -357,6 +357,84 @@ including flushing delayed audio. No pitch shift or external FFmpeg is used.
 They retain their native 22,050 Hz sample rate. Configured `speaker_ids` map
 catalog IDs to native speaker indices; Ukrainian has three speakers. The native
 frontend selects text input for Ukrainian and bundled espeak-ng for Russian.
+`piper_text.py` prepares the Ukrainian character-model input using its configured
+`text_normalization` profile. It applies case-insensitive pronunciation overrides,
+lowercase conversion, configured presentation/phonetic character replacements,
+Latin letter-name spelling, and num2words 0.5.14 cardinal/decimal/percentage
+expansion. Latin accents fold before spelling; Ukrainian ї/й and stress marks
+remain in the native NFD representation. Unknown remaining characters raise an
+error, preventing Piper's native phoneme-to-ID helper from silently skipping them.
+The dependency belongs to the normal registered Piper setup, including pipeline
+`--auto-install`, and its version is recorded with other runtime distributions.
+
+The optional adapter `prepare_texts(directory, texts, settings)` hook runs after
+normal dependency/model setup and before model loading, caching or audio writes.
+Piper checks every selected passage against the local native character map and
+prints one summary of Latin tokens that need pronunciation review. Generation
+consumes prepared text through `synthesize_prepared`, including speed retries,
+without repeating replacements. Reports
+add `synthesis_text`; input transcript/subtitle files remain untouched. Options
+with target `prepare_text` are never passed to native SynthesisConfig. Existing
+cache mechanisms apply without introducing a new cache version or migration.
+
+`pronunciation.py` loads documentary UTF-8 JSON with schema_version `1.0` and
+`languages: {normalized_language: {original_word_or_phrase: pronunciation}}`.
+It validates every dictionary, rejects duplicate JSON keys and unknown schema
+fields, and selects the exact resolved synthesis language. Empty dictionaries
+are allowed; absent requested languages are errors. Keys and values must be
+nonempty strings, and keys cannot have surrounding whitespace. Paths resolve
+against cwd. CLI `--pronunciation-map` belongs to defaults.synthesize and run
+inherits it via RUN_DEFAULT_SOURCES. Standalone synthesize requires an explicit
+--pronunciation-map flag to apply a map; its configured map default is retained
+for pipeline inheritance. validate-config validates configured maps under both
+defaults.synthesize and defaults.prepare-speech; pipeline preflight validates
+the selected map before media/dependency setup, even with validate-config skipped.
+
+prepare-speech (or standalone synthesis with an explicit map) applies documentary entries before adapter normalization,
+with Unicode word boundaries, longest match first at each input position and
+one nonrecursive regex pass. Documentary matches are case-sensitive. CLI/backend
+pronunciation_overrides > documentary entries > model-profile entries; precedence
+compares names case-insensitively, retaining existing case-insensitive matching
+for backend/profile entries. Piper exposes `pronunciation_configuration()` for
+its profile entries and accepts `pronunciations_applied=True` in prepare_texts
+to normalize without another replacement pass. Other adapters can use the same
+optional hooks; the map itself requires no Piper dependencies. The selected raw
+dictionary is included in the existing signature only when a map is selected,
+preserving cache_version and identities for runs without maps. Map file paths,
+mtime and other language dictionaries do not affect clip identity. All reports
+retain original text and the synthesis input. Preparation adds fields to the
+input JSON in place; original text/timings and SRT remain unchanged.
+This accepted-entry format supports future context-aware proposals only after
+human review; automatic generation and universal transliteration are out of scope.
+
+`prepare-speech` is a pure JSON stage between translation and synthesis in STAGES.
+It is enabled in run only with a resolved pronunciation map and updates the
+translated JSON in place. No separate speech JSON or preparation output flag exists.
+Shared atomic publication applies. Standalone preparation uses confirm_overwrite
+on the input JSON (tri-state confirmation, with no stdin access in scripts).
+Pipeline preparation always sets overwrite=True, independent of run --overwrite;
+other stages retain their own overwrite behavior. --skip prepare-speech reuses
+saved synthesis_text in the translated JSON without reopening the map.
+The stage resolves the configured adapter/profile and typed backend options but
+never loads weights, sets up dependencies, downloads files or normalizes characters.
+Per-segment synthesis_text contains the single-pass merged pronunciations; original
+text, timings, IDs, speaker/language fields and SRT remain unchanged.
+
+speech_preparation records schema_version, language, selected pronunciation_map
+contents, profile_pronunciations, pronunciation_overrides and synth_model. This
+metadata makes cache identity self-contained without needing the map file later.
+Synthesis prefers segment synthesis_text, joins it alongside original passage text,
+and suppresses further profile/backend pronunciation replacement for prepared
+passages. Engine normalization still runs. Mixed prepared/unprepared segments
+form separate passage groups. Prepared text and preparation metadata enter existing
+clip identities; plain transcripts without maps retain legacy identities.
+An explicit standalone synthesis map rebuilds from original text, replacing saved
+preparation. To change overrides on prepared inputs, regenerate preparation or use
+an explicit map; never recursively modify accepted pronunciation values.
+run always sets synthesis.pronunciation_map=None and keeps narration output naming
+based on the translated JSON. The stage
+can run without synthesis for review and persists if subsequent inference fails.
+
 The adapter does not add a separate accentuation model. `speed` maps reciprocally
 to native `length_scale`; native noise/normalization/volume options live in config.
 CUDA providers must initialize successfully; inference fallback is disabled.
@@ -604,8 +682,11 @@ the final copied document; its failure preserves raw recognition recovery data.
 
 Signature includes input identity/content hash, model file identities, language
 pair/prefix, effective generation settings, batch size, device, versions, and a
-hash of grouped source units. Validate an entire completed batch before queuing
-it. Resume by skipping validated completed units. Model loading and unit building
+hash of grouped source units. Device is recorded as metadata but excluded from
+compatibility comparisons, including for existing journals and multilingual
+translation, so CPU/CUDA switches preserve completed batches. Validate an entire
+completed batch before queuing it. Resume by skipping validated completed units.
+Model loading and unit building
 still occur to validate compatibility. Changing batch size/settings can require
 `--no-resume` or another output path.
 

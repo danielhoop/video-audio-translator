@@ -16,7 +16,7 @@ RUN_DEFAULT_SOURCES = {
         "auto-install", "pause-on-error", "give-transcription-details")},
     **{key: ("synthesize", key) for key in (
         "synth-model", "voice", "speaker-voice", "speed", "auto-speedup", "retry-speedup", "audio-bitrate",
-        "max-segments", "max-drift", "overlap-threshold")},
+        "max-segments", "max-drift", "overlap-threshold", "pronunciation-map")},
     "target-language": ("translate", "target-language"), "output": ("translate", "output"),
     "batch-size": ("translate", "batch-size"),
     "transcription-output": ("transcribe", "output"), "speech-output": ("synthesize", "output"),

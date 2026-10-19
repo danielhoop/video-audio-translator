@@ -19,6 +19,7 @@ from .options import describe_type, parse_options
 from .output import check_outputs
 from .gpu_errors import gpu_call
 from .translation import load_transcript
+from .pronunciation import apply_pronunciations, load_pronunciation_map
 
 
 def validate_synthesis_config(config: dict) -> None:
@@ -148,17 +149,24 @@ def group_passages(segments: list[dict]) -> list[dict]:
         text = segment["text"].strip()
         if not text:
             continue
+        supplied_text = segment.get("synthesis_text", text)
+        if not isinstance(supplied_text, str) or not supplied_text.strip():
+            raise ValueError(f"Invalid synthesis_text for segment {segment['id']!r}.")
+        is_prepared = "synthesis_text" in segment
         if current and (segment.get("speaker_id", 0) != current["speaker_id"]
+                        or is_prepared != current["_prepared"]
                         or segment["start"] - current["end"] > 1.5
                         or len((current["text"] + " " + text).split()) > 120):
             passages.append(current)
             current = None
         if current is None:
             current = {"start": segment["start"], "end": segment["end"], "text": text,
+                       "synthesis_text": supplied_text.strip(), "_prepared": is_prepared,
                        "speaker_id": segment.get("speaker_id", 0),
                        "source_segment_ids": [segment["id"]]}
         else:
             current["text"] += " " + text
+            current["synthesis_text"] += " " + supplied_text.strip()
             current["end"] = max(current["end"], segment["end"])
             current["source_segment_ids"].append(segment["id"])
         if len(current["text"].split()) >= 80 and re.search(r'[.!?]["\u201d]*$', current["text"]):
@@ -308,6 +316,9 @@ def run_synthesis(args) -> int:
     document = load_transcript(input_path)
     bit_rate, bit_rate_source = narration_bit_rate(document, args.audio_bitrate)
     config, backend_class, voice, language_settings = resolve_synthesis(args, document["language"])
+    map_path = getattr(args, "pronunciation_map", None)
+    pronunciations = (load_pronunciation_map(map_path, document["language"])
+                      if map_path is not None else None)
     print(f"Synthesis: {config['name']} — backend {config['backend']} — language {document['language']} — voice {voice}",
           file=sys.stderr, flush=True)
     voices, overrides = voice_configuration(args, config, language_settings)
@@ -336,6 +347,38 @@ def run_synthesis(args) -> int:
     from .dependencies import ensure_dependencies
 
     ensure_dependencies(args)
+    texts = [passage["synthesis_text"] for passage in passages]
+    pronunciation_configuration = getattr(backend_class, "pronunciation_configuration", None)
+    if pronunciations is not None:
+        profile = pronunciation_configuration() if pronunciation_configuration else {}
+        # An explicitly supplied map rebuilds from original text, replacing any
+        # saved preparation instead of processing pronunciation values again.
+        texts = [passage["text"] for passage in passages]
+        texts = [apply_pronunciations(text, pronunciations, profile,
+                                      settings.get("pronunciation_overrides", {})) for text in texts]
+    prepare_texts = getattr(backend_class, "prepare_texts", None)
+    if prepare_texts is not None:
+        prepared = list(texts)
+        for already_curated in (False, True):
+            indices = [index for index, passage in enumerate(passages)
+                       if (pronunciations is not None or passage["_prepared"]) == already_curated]
+            if not indices:
+                continue
+            preparation_options = ({"pronunciations_applied": True}
+                                   if already_curated and pronunciation_configuration else {})
+            results = prepare_texts(model_path, [texts[index] for index in indices], settings, **preparation_options)
+            if not isinstance(results, list) or len(results) != len(indices):
+                raise ValueError("The synthesis adapter returned invalid prepared passage text.")
+            for index, text in zip(indices, results):
+                prepared[index] = text
+        if (not isinstance(prepared, list) or len(prepared) != len(passages)
+                or any(not isinstance(text, str) or not text.strip() for text in prepared)):
+            raise ValueError("The synthesis adapter returned invalid prepared passage text.")
+        for passage, text in zip(passages, prepared):
+            passage["synthesis_text"] = text
+    else:
+        for passage, text in zip(passages, texts):
+            passage["synthesis_text"] = text
     import av
     import numpy as np
 
@@ -360,6 +403,10 @@ def run_synthesis(args) -> int:
                  "phonemizer": language_settings.get("phonemizer"), "voice": voice,
                  "speed": args.speed, "settings": settings, "cache_version": 1}
     signature["backend_configuration"] = backend_class.configuration
+    if pronunciations is not None:
+        signature["pronunciation_map"] = pronunciations
+    elif any(passage["_prepared"] for passage in passages) and "speech_preparation" in document:
+        signature["speech_preparation"] = document["speech_preparation"]
     # Adapters declare additional cache identity without exposing native settings
     # to the shared timeline code. Existing adapters retain their cache keys.
     cache_configuration = getattr(backend_class, "cache_configuration", None)
@@ -370,7 +417,10 @@ def run_synthesis(args) -> int:
 
     def passage_clip(text: str, passage_voice: str, speed: float, index: int):
         nonlocal engine
-        key = hashlib.sha256(json.dumps({**signature, "voice": passage_voice, "speed": speed, "text": text},
+        prepared_identity = ({"synthesis_text": passages[index - 1]["synthesis_text"]}
+                             if passages[index - 1]["_prepared"] and pronunciations is None else {})
+        key = hashlib.sha256(json.dumps({**signature, **prepared_identity,
+                                        "voice": passage_voice, "speed": speed, "text": text},
                                         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         clip = cache_dir / (key + ".flac")
         legacy_clip = cache_dir / (key + ".wav")
@@ -388,7 +438,9 @@ def run_synthesis(args) -> int:
             print(f"Loading {config['name']} on {args.device} with voice {passage_voice}...", file=sys.stderr, flush=True)
             engine = gpu_call(args, backend_class, model_path, passage_voice, language_settings, args.speed, settings,
                                    device=args.device)
-        audio = np.asarray(gpu_call(args, engine.synthesize, text, voice=passage_voice, speed=speed), dtype=np.float32)
+        speak = getattr(engine, "synthesize_prepared", engine.synthesize)
+        synthesis_text = passages[index - 1]["synthesis_text"]
+        audio = np.asarray(gpu_call(args, speak, synthesis_text, voice=passage_voice, speed=speed), dtype=np.float32)
         if audio.ndim != 1 or not len(audio) or not np.isfinite(audio).all():
             raise ValueError(f"Synthesis returned empty or invalid audio for passage {index}.")
         pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
@@ -461,6 +513,7 @@ def run_synthesis(args) -> int:
                     print(f"Warning: passage {index} starts {drift:.1f}s late; all speech is preserved.",
                           file=sys.stderr, flush=True)
                 records.append({"id": f"speech-{index:06d}", "text": passage["text"],
+                                **({"synthesis_text": passage["synthesis_text"]} if "synthesis_text" in passage else {}),
                                 "speaker_id": passage["speaker_id"], "voice": passage_voice,
                                 "source_segment_ids": passage["source_segment_ids"],
                                 "source_start": passage["start"], "source_end": passage["end"],

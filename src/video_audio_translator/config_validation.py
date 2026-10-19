@@ -56,6 +56,12 @@ def validate_defaults(config: dict) -> None:
             raise ValueError(f"defaults.{command}.retry-speedup requires auto-speedup.")
         if effective(command, "auto-speedup") and effective(command, timing) != "aligned":
             raise ValueError(f"defaults.{command}.auto-speedup requires aligned timing.")
+    from .pronunciation import load_pronunciation_map
+
+    for command in ("synthesize", "prepare-speech"):
+        path = effective(command, "pronunciation-map")
+        if path is not None:
+            load_pronunciation_map(Path(path))
 
 
 def validate_routing(config: dict) -> None:

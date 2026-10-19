@@ -353,3 +353,23 @@ Print to the console what you would configure there. For translation, it would n
 OK implement it. And add config validity in the existing validate-config subcommand.
 And, when starting the "run" pipeline, check for all stages, if for that target-language and source-language, the backend models provide the necessary languages. If not, show an error right away.
 
+-----------------------------------
+I realized that the translation would refuse to continue to work when I started a translation using cpu and then switched to cuda/gpu because it says that the json meta config had a mismatch. I don't find it reasonable to refuse traslation continuation in that case. Try to remove that contraint.
+
+-----------------------------------
+[Implemented pronounciation-map]
+
+-----------------------------------
+I was just asking myself if synthesize is really the right place where to apply this map.
+We could still apply it there, yes, but would the translation step be more appropriate? When, we could just handoff the json to the synth engine without further information
+
+-----------------------------------
+What's the additional value of doing this in the synthesis apart from the fact that we have now implemented it like this?
+
+-----------------------------------
+OK, I see additional value in how it's done now.
+But add an additional step in the pipeline to create the "synthesis_text" entries. Choose a subcommand name yourself
+When "run" is called with a pronounciation map, apply that new subcommand, and don't use the map for the synthesis step. Only use the map for the synthesis step, if its explicitly given in the synthesize command.
+
+-----------------------------------
+Don't create a separate json for .speech. Integrate it into the existing one. In the "run" pipeline, overwrite automatically without requiring the --overwrite flag. Only in the standalone prepare-speech command, require confirmation.

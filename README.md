@@ -140,6 +140,7 @@ metadata does not change the download location; edit the URLs themselves.
 - [diarize](#diarize): add speaker numbers to an existing transcript.
 - [translate](#translate): transcript JSON to another language.
 - [synthesize](#synthesize): timed JSON to narration audio.
+- [prepare-speech](#prepare-speech): add reviewable pronunciation text before synthesis.
 - [mux](#mux): assemble original video with replacement audio.
 - [run](#run): the whole pipeline.
 - [list-audio-tracks](#list-audio-tracks): discover audio track numbers.
@@ -478,6 +479,36 @@ required pair. Unsupported pairs fail with guidance rather than using another
 language. If the overall source language equals the target, multilingual output
 uses `<stem>.translated.<target>.json` to protect the input.
 
+### prepare-speech
+
+Update the existing JSON in place with a `synthesis_text` field on every segment,
+using a manually reviewed documentary map. Original `text`, timings, speaker IDs
+and metadata are retained. SRT files are untouched. Standalone preparation asks
+before replacing the JSON; use `--overwrite true` for scripts. Within `run`,
+this update is automatic, independent of `--overwrite`. Preparation
+needs no inference libraries, model weights, downloads or audio generation.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Timed transcript or translation JSON. | Required |
+| `--pronunciation-map PATH` | Dictionary selected by the input JSON's resolved narration language. | Required unless configured |
+| `--synth-model NAME` | Select the model pronunciation profile used for precedence. | Selected by language |
+| `--backend-option KEY=VALUE` | Backend settings; pronunciation overrides take precedence over map/profile entries. Repeatable. | No overrides |
+| `--voice IDS` / `--speaker-voice NUMBER=VOICE` | Validate voice choices for the selected model; no voices are loaded. | Model voice defaults / no speaker overrides |
+| `--config PATH` | Application configuration. Command defaults live under `defaults.prepare-speech`. | Packaged config |
+| `--overwrite [true\|false]` | Confirm replacement of the input JSON: true allows it; false refuses. | Ask interactively; fail in scripts |
+| `--verbose` | Enable detailed error logging. | False |
+| `--pause-on-error auto\|never` | Interactive error pause behavior. | `auto` |
+
+```powershell
+python -m video_audio_translator prepare-speech --input media/documentary_generated/documentary.uk.json --pronunciation-map media/documentary_generated/pronunciations.json
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.uk.json --device cpu
+```
+
+Review or edit the saved `synthesis_text` before synthesis. Regenerating preparation
+always starts from original `text`, so map values are never recursively replaced.
+Number expansion and engine character normalization still happen during synthesis.
+
 ### synthesize
 
 Read timed JSON and generate AAC narration in M4A, a JSON timing report, and
@@ -491,6 +522,7 @@ reusable FLAC clips in a separate `.clips/` directory.
 | `--list-backends` | List registered synthesis adapters without input, installation, or model loading. | Disabled |
 | `--voice VOICES` | One voice ID/alias or comma-separated pool, e.g. `liam,michael`. Speaker N uses pool index N modulo pool length. | Language-specific ranked `default_voice_ids` array; English: `am_liam,am_michael` |
 | `--speaker-voice NUMBER=VOICE` | Override one speaker's voice. Repeat for multiple speakers. | No overrides |
+| `--pronunciation-map PATH` | Explicitly apply a documentary map during this synthesis call, rebuilding from original text. Relative paths resolve against cwd. | None; configured map default is used by `run` for preparation |
 | `--model-path DIR` | Local files for the selected synthesis model. | Selected model's directory in config; `models/kokoro-82m` for the default model |
 | `--config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--device DEVICE` | `cuda` or `cpu`. Required GPU dependencies are checked during setup. | `cuda` |
@@ -578,8 +610,72 @@ For Ukrainian, translate with `--target-language uk`, then synthesize with
 `--synth-model piper-uk --voice mykyta`. That voice pack also contains `lada`
 and `tetiana`, usable as a speaker pool. Its native frontend accepts text directly;
 it does not provide the Russian model's automatic stress/homograph handling.
+This character-based voice needs speech-specific text preparation. The adapter
+lowercases Ukrainian, normalizes punctuation and spells out numbers and percentages
+using `num2words`, included in normal Piper setup through `--auto-install`.
+Foreign Latin tokens default to English letter names spoken in Ukrainian. For
+natural name pronunciation, add entries to the model's
+`text_normalization.pronunciation_overrides` in config.json, or override them per run:
+
+```powershell
+--backend-option 'pronunciation_overrides={"Hubble":"Габбл"}'
+```
+
+In `run`, use `--synthesis-backend-option` instead. The model's
+`text_normalization` section also configures character replacements and Latin
+letter names. All passages are checked against the local voice's character map
+before model loading; unsupported content fails rather than being silently dropped.
+Input JSON/SRT stays unchanged. The timing report retains original `text` and the
+prepared `synthesis_text`. This preparation does not add Ukrainian stress prediction
+or infer grammatical number forms from sentence context. Review names and dates.
 Pronunciation and stress need listening review. Speech dependencies and weights
 are installed/downloaded only for the selected model, with the usual consent.
+
+For documentary-specific names, keep a manually reviewed UTF-8 map beside the
+transcripts, for example `media/documentary_generated/pronunciations.json`:
+
+```json
+{
+  "schema_version": "1.0",
+  "languages": {
+    "uk": {"Hubble": "Габбл", "Pinch": "пінч"},
+    "ru": {"Hubble": "Хаббл", "Pinch": "пинч"}
+  }
+}
+```
+
+```powershell
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.uk.json --pronunciation-map media/documentary_generated/pronunciations.json --device cpu
+```
+
+`run` accepts the same `--pronunciation-map PATH` and inherits its default from
+`defaults.synthesize.pronunciation-map`. It inserts `prepare-speech` after translation,
+adding `synthesis_text` directly to the translated JSON without an overwrite prompt,
+then passes that same JSON to synthesis without passing the map.
+With `--skip prepare-speech`, synthesis requires saved `synthesis_text` in that JSON;
+the map file is unnecessary for that skipped stage. Without a map, preparation
+is omitted. Standalone `synthesize` applies a map only when its command explicitly
+includes `--pronunciation-map`; otherwise saved segment `synthesis_text` takes
+precedence over `text`. The resolved synthesis language must have
+an exact dictionary in the map; missing files, invalid maps and missing languages
+fail before inference. `validate-config` checks configured map paths too.
+All synthesis backends can use the map. Whole words and phrases match
+case-sensitively, preferring the longest match at each position. Replacements run
+once before engine normalization and Latin spelling; replacement values are not
+matched again. Backend-option `pronunciation_overrides` entries override documentary
+entries, which override model-profile entries for the same name (including case
+variants). Existing backend/profile entries remain case-insensitive.
+Original `text` and SRT stay unchanged; timing reports retain original `text` and prepared
+`synthesis_text`. Changing the selected language dictionary invalidates matching
+clip identities through the existing cache. Other language dictionaries do not.
+Choose pronunciations using the original language and documentary context; this
+does not automatically transliterate names or generate entries. Future model
+proposals must be reviewed manually before adding them to this accepted map.
+
+Saved `synthesis_text` is authoritative for pronunciations. Engine normalization
+still runs, but profile/backend pronunciation replacements are not applied again.
+To change pronunciation overrides, rerun preparation from the original translation,
+or explicitly supply a map to standalone synthesis to rebuild spoken text.
 
 **Example — English video to Russian narration and video:**
 
@@ -737,7 +833,7 @@ The following differences apply when combining the stages:
   transcription, synthesis and speaker detection `cuda`; translation `cpu`.
 - **Synthesis timing:** use `--synthesis-timing aligned|sequential` instead of
   `--timing`; the default is `aligned`. Other synthesis controls, including
-  `--voice`, `--speaker-voice`, `--synth-model`, `--speed`, `--audio-bitrate`,
+  `--voice`, `--speaker-voice`, `--synth-model`, `--pronunciation-map`, `--speed`, `--audio-bitrate`,
   `--max-segments`, `--max-drift`, `--overlap-threshold`, `--auto-speedup`, and `--retry-speedup`,
   retain their names and defaults.
   A `--max-segments` preview automatically skips video assembly.
@@ -746,8 +842,14 @@ The following differences apply when combining the stages:
   `--synthesis-backend-option KEY=VALUE` instead of `--backend-option`. Backends
   use the registry entries selected above. To list available settings,
   use the individual command's `--list-backend-options`.
-- **Skipping stages (`run` only):** repeat `--skip STAGE` with `transcribe`, `translate`,
-  `synthesize`, or `mux`; no stages are skipped by default. Unknown names are
+- **Speech preparation:** a pronunciation map enables `prepare-speech` between
+  translation and synthesis. It updates the translated JSON in place automatically,
+  without requiring `--overwrite`; other stages retain their overwrite protection.
+  Synthesis receives this same JSON without a map. Preparation
+  runs even when synthesis is skipped, so its output can be reviewed separately.
+- **Skipping stages (`run` only):** repeat `--skip STAGE` with `validate-config`, `transcribe`, `translate`,
+  `prepare-speech`, `synthesize`, or `mux`; preparation is omitted without a map.
+  Other stages run by default. Unknown names are
   errors. Enabled later stages need completed artifacts from skipped stages;
   use the output-path options above to select them. Diarization is enabled with
   `--diarize` and runs within transcription, not as an independently skippable stage.
@@ -879,8 +981,9 @@ journals are internal recovery files; downstream steps require completed JSON.
 Journals are removed after successful final JSON/SRT publication.
 
 Inputs, models, and relevant settings must match the checkpoint. A mismatch is an
-error; choose a new output or `--no-resume` to start again. `--no-resume` does not
-permit replacing final files: replacement requires interactive confirmation or
+error; choose a new output or `--no-resume` to start again. Translation allows
+switching between CPU and CUDA when resuming, retaining completed batches.
+`--no-resume` does not permit replacing final files: replacement requires interactive confirmation or
 `--overwrite true` separately.
 
 In `run`, keep transcription enabled to resume a partial transcript. If

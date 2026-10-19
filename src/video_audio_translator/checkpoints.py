@@ -254,7 +254,14 @@ class TranslationCheckpoint(_CheckpointJournal):
             if (not isinstance(header, dict) or header.get("type") != "header"
                     or header.get("checkpoint_version") != 1):
                 raise ValueError("Unknown checkpoint format.")
-            if header.get("signature") != self.signature:
+            # Device is execution metadata, not a translation compatibility
+            # constraint. Ignore it in both signatures so existing journals can
+            # also resume after switching between CPU and CUDA.
+            saved_signature = header.get("signature")
+            if not isinstance(saved_signature, dict) or (
+                {key: value for key, value in saved_signature.items() if key != "device"}
+                != {key: value for key, value in self.signature.items() if key != "device"}
+            ):
                 raise ValueError("The input, source units, model, language pair, runtime or translation settings have changed.")
             self._valid_bytes = handle.tell()
             for line in handle:

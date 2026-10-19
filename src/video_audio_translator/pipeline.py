@@ -9,7 +9,7 @@ from .models import model_config, normalize_language
 from .output import check_outputs, default_transcription_output, output_paths
 
 
-STAGES = ("validate-config", "transcribe", "translate", "synthesize", "mux")
+STAGES = ("validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "mux")
 
 
 def require_artifact(path: Path, skipped: str, consumer: str, option: str) -> None:
@@ -28,6 +28,7 @@ def run_pipeline(args, parser) -> int:
     from .cli_defaults import command_parsers
     from .language_support import check_transcription_language, language_list
     from .pipeline_preflight import check_translation_plan
+    from .pronunciation import load_pronunciation_map
 
     children = command_parsers(parser)
     run_actions = {action.option_strings[0].lstrip("-"): action
@@ -51,6 +52,8 @@ def run_pipeline(args, parser) -> int:
 
     skipped = set(args.skip)
     enabled = set(STAGES) - skipped
+    if args.pronunciation_map is None:
+        enabled.discard("prepare-speech")
     if "validate-config" in enabled:
         from .config_validation import run_config_validation
 
@@ -74,7 +77,9 @@ def run_pipeline(args, parser) -> int:
     transcription = parser.parse_args(["transcribe"])
     translation = parser.parse_args(["translate"])
     synthesis = parser.parse_args(["synthesize"])
-    stages = {"transcribe": transcription, "translate": translation, "synthesize": synthesis}
+    preparation = parser.parse_args(["prepare-speech"])
+    stages = {"transcribe": transcription, "translate": translation, "prepare-speech": preparation,
+              "synthesize": synthesis}
     common = ("config_path", "auto_install", "pause_on_error", "overwrite", "verbose", "invocation")
     for stage in stages.values():
         for key in common:
@@ -86,7 +91,7 @@ def run_pipeline(args, parser) -> int:
                                    default_transcription_output(input_path, source)
                                    ).expanduser().resolve())[0]
     needs_source_transcript = ("translate" in enabled or args.diarize
-                               or (args.output is None and ("synthesize" in enabled
+                               or (args.output is None and (bool(enabled & {"synthesize", "prepare-speech"})
                                    or ("mux" in enabled and args.speech_output is None))))
     if (source == "auto" and args.transcription_output is None
             and "transcribe" not in enabled and needs_source_transcript):
@@ -162,7 +167,7 @@ def run_pipeline(args, parser) -> int:
                     raise ValueError(f"Diarization model does not support source language {source!r}.")
             print(f"Diarization: {diarization_model['backend']} — source {source}", file=sys.stderr, flush=True)
 
-    needs_translation_name = (bool(enabled & {"translate", "synthesize"}) or
+    needs_translation_name = (bool(enabled & {"translate", "prepare-speech", "synthesize"}) or
                               ("mux" in enabled and args.speech_output is None))
 
     def translated_path(*, after_transcription=False):
@@ -200,6 +205,17 @@ def run_pipeline(args, parser) -> int:
     synthesis.input = translation.output
     synthesis.output = args.speech_output
     synthesis.model_path = args.synthesis_model_path
+    # A pipeline map is consumed exclusively by prepare-speech, never synthesis.
+    synthesis.pronunciation_map = None
+    preparation.input = translation.output
+    # Adding pronunciation fields to the pipeline artifact is always authorized;
+    # overwrite flags still protect the outputs of all other stages.
+    preparation.overwrite = True
+    preparation.pronunciation_map = args.pronunciation_map
+    preparation.synth_model = args.synth_model
+    preparation.voice = args.voice
+    preparation.speaker_voice = args.speaker_voice
+    preparation.backend_option = args.synthesis_backend_option
     synthesis.synth_model = args.synth_model
     synthesis.voice = args.voice
     synthesis.speaker_voice = args.speaker_voice
@@ -218,12 +234,15 @@ def run_pipeline(args, parser) -> int:
 
     synthesis_config = None
     voice = None
-    if "synthesize" in enabled or ("mux" in enabled and args.speech_output is None):
+    if enabled & {"prepare-speech", "synthesize"} or ("mux" in enabled and args.speech_output is None):
         try:
             synthesis_config, synthesis_class, voice, _ = resolve_synthesis(args, target)
         except ValueError as error:
             raise ValueError(f"{error} To stop after translation use --skip synthesize --skip mux; "
                              "to mux existing narration, select it with --speech-output.") from error
+        if "prepare-speech" in enabled:
+            load_pronunciation_map(preparation.pronunciation_map, target)
+            synthesis_options(synthesis_class, preparation.backend_option)
         if "synthesize" in enabled:
             synthesis.resolved_model = synthesis_config
             synthesis.synth_model = synthesis_config["name"]
@@ -268,13 +287,28 @@ def run_pipeline(args, parser) -> int:
     pending_name = ("transcribe" in enabled and source == "auto" and args.output is None)
 
     def require_translation():
-        require_artifact(translation.output, "translate", "synthesize", "--output")
+        consumer = "prepare-speech" if "prepare-speech" in enabled else "synthesize"
+        require_artifact(translation.output, "translate", consumer, "--output")
         document = load_transcript(translation.output)
         if normalize_language(document["language"]) != target:
             raise ValueError(f"Existing translation language does not match --target-language {target}.")
 
-    if "synthesize" in enabled and "translate" not in enabled and not pending_name:
+    uses_prepared = args.pronunciation_map is not None
+
+    def require_prepared():
+        require_artifact(translation.output, "prepare-speech", "synthesize", "--output")
+        prepared = load_transcript(translation.output)
+        if normalize_language(prepared["language"]) != target:
+            raise ValueError("Prepared speech language does not match --target-language.")
+        if any(not isinstance(segment.get("synthesis_text"), str) or not segment["synthesis_text"].strip()
+               for segment in prepared["segments"] if segment["text"].strip()):
+            raise ValueError("Prepared speech JSON must contain nonempty synthesis_text for every nonempty segment.")
+
+    if (enabled & {"prepare-speech", "synthesize"} and "translate" not in enabled and not pending_name
+            and not (uses_prepared and "prepare-speech" not in enabled)):
         require_translation()
+    if "synthesize" in enabled and uses_prepared and "prepare-speech" not in enabled and not pending_name:
+        require_prepared()
 
     if "mux" in enabled:
         if args.audio_stream < 0 or (media["audio_tracks"] and args.audio_stream >= len(media["audio_tracks"])):
@@ -304,6 +338,9 @@ def run_pipeline(args, parser) -> int:
         translation.overwrite = check_outputs(output_paths(translation.output), transcript_path,
                                               translation.model_path.expanduser().resolve()
                                               if translation.model_path else None, translation.overwrite)
+    if "prepare-speech" in enabled and names_known:
+        if translation.output == preparation.pronunciation_map.expanduser().resolve():
+            raise ValueError("Speech preparation must not replace the pronunciation map.")
     if "synthesize" in enabled and (names_known or args.speech_output is not None):
         narration_paths = synthesis_paths(translation.output, args.speech_output,
                                          synthesis_config["name"], voice, args.max_segments is not None)
@@ -319,7 +356,8 @@ def run_pipeline(args, parser) -> int:
         if name in enabled:
             args.active_command = name
             args.active_device = getattr(stages[name], "device", "cpu")
-            ensure_dependencies(stages[name])
+            if name != "prepare-speech":
+                ensure_dependencies(stages[name])
         elif name in skipped:
             print(f"Skipping {name}.", file=sys.stderr)
 
@@ -329,10 +367,20 @@ def run_pipeline(args, parser) -> int:
             translation.output = translated_path(after_transcription=True)
             if "transcribe" not in enabled:
                 require_artifact(transcript_path, "transcribe", name, "--transcription-output")
+        elif name == "prepare-speech":
+            translation.output = translated_path(after_transcription=True)
+            preparation.input = translation.output
+            if "translate" not in enabled:
+                require_translation()
         elif name == "synthesize":
             translation.output = translated_path(after_transcription=True)
             synthesis.input = translation.output
-            if "translate" not in enabled:
+            synthesis.output = synthesis_paths(translation.output, args.speech_output,
+                                               synthesis_config["name"], voice,
+                                               args.max_segments is not None)[0]
+            if uses_prepared:
+                require_prepared()
+            elif "translate" not in enabled:
                 require_translation()
         elif name == "mux":
             translation.output = translated_path(after_transcription=True)

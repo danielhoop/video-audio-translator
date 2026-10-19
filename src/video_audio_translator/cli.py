@@ -174,6 +174,17 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     translate.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     translate.add_argument("--verbose", action="store_true")
     add_dependency_arguments(translate)
+    preparation = commands.add_parser("prepare-speech", help="Add curated synthesis_text to the input JSON in place without inference.")
+    preparation.add_argument("--input", type=Path)
+    preparation.add_argument("--pronunciation-map", type=Path)
+    preparation.add_argument("--synth-model", help="Model profile used for pronunciation precedence; no weights loaded.")
+    preparation.add_argument("--voice")
+    preparation.add_argument("--speaker-voice", action="append", default=[], metavar="NUMBER=VOICE")
+    preparation.add_argument("--backend-option", action="append", default=[], metavar="KEY=VALUE")
+    preparation.add_argument("--config", dest="config_path", type=Path)
+    preparation.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    preparation.add_argument("--verbose", action="store_true")
+    preparation.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
     synthesize = commands.add_parser("synthesize", help="Generate local voice-only narration from a timed JSON transcript.")
     synthesize.add_argument("--list-backends", action="store_true", help="List registered synthesis backends and exit.")
     synthesize.add_argument("--input", type=Path)
@@ -183,6 +194,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     synthesize.add_argument("--speaker-voice", action="append", default=[], metavar="NUMBER=VOICE",
                             help="Override one speaker's voice; repeat for multiple speakers.")
     synthesize.add_argument("--model-path", type=Path)
+    synthesize.add_argument("--pronunciation-map", type=Path,
+                            help="Explicitly rebuild spoken text with this documentary map; otherwise use saved synthesis_text. Paths resolve against cwd.")
     synthesize.add_argument("--config", dest="config_path", type=Path)
     synthesize.add_argument("--device", type=str.lower, default="cuda", help="cuda (default) or cpu.")
     synthesize.add_argument("--speed", type=float, default=1.0)
@@ -218,12 +231,14 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--translation-backend", help="Registered translation backend; default from config.json.")
     pipeline.add_argument("--translation-model-path", type=Path)
     pipeline.add_argument("--synthesis-model-path", type=Path)
+    pipeline.add_argument("--pronunciation-map", type=Path,
+                          help="Run prepare-speech with this target-language map, then synthesize its JSON (inherits synthesize default).")
     pipeline.add_argument("--speech-output", type=Path, help="Optional narration M4A/base path.")
     pipeline.add_argument("--video-output", type=Path, help="Translated MP4 path; default: beside narration.")
     pipeline.add_argument("--skip", action="append", default=[],
-                          choices=["validate-config", "transcribe", "translate", "synthesize", "mux"], metavar="STAGE",
+                          choices=["validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "mux"], metavar="STAGE",
                           help="Skip a pipeline stage; repeat for multiple stages. "
-                               "Choices: validate-config, transcribe, translate, synthesize, mux. "
+                               "Choices: validate-config, transcribe, translate, prepare-speech, synthesize, mux. "
                                "Later stages use existing artifacts at configured/default paths.")
     pipeline.add_argument("--synth-model", help="Configured synthesis model; default selected by target language in config.json.")
     pipeline.add_argument("--voice", help="Comma-separated synthesis voices, cycled by speaker number (English default: liam).")
@@ -282,6 +297,10 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.command == "prepare-speech":
+        from .pronunciation import run_prepare_speech
+
+        return run_prepare_speech(args)
     if args.command == "validate-config":
         from .config_validation import run_config_validation
 
@@ -553,7 +572,11 @@ def main(argv: list[str] | None = None) -> int:
                 args.model_path = Path(args.resolved_model["directory"])
         if args.command in ("transcribe", "translate", "synthesize") and not args.list_backend_options and args.input is None:
             raise ValueError("--input is required unless --list-backend-options is used")
-        if args.command not in ("translate", "run", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
+        if args.command == "prepare-speech" and args.input is None:
+            raise ValueError("prepare-speech requires --input PATH.")
+        if args.command == "synthesize" and "--pronunciation-map" not in supplied:
+            args.pronunciation_map = None
+        if args.command not in ("translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         return run(args, parser)
     except OperationCancelled as error:
