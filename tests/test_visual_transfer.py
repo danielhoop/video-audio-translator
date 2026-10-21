@@ -117,6 +117,9 @@ class TransferSessionTests(unittest.TestCase):
         self.assertEqual(self.session.track("t2")["text"],"Beta")
         self.assertFalse(self.session.track("t2")["enabled"])
         self.assertEqual(self.session.track("t2")["raw_text"],"raw-c")
+        self.assertTrue(self.session.track("t1")["sample_background"])
+        self.assertTrue(self.session.track("t2")["sample_background"])
+        self.assertNotIn("sample_background", self.session.track("s1"))
         self.session.undo()
         self.assertEqual(self.session.document,self.data)
 
@@ -126,12 +129,25 @@ class TransferSessionTests(unittest.TestCase):
         self.session.transfer_frames(self.sources,[self.target],"replace_layout")
         created = [track for track in self.session.document["tracks"] if track["id"].startswith("transfer-")]
         self.assertEqual(len(created),1)
+        self.assertTrue(created[0]["sample_background"])
         self.assertEqual(created[0]["raw_text"],"")
         self.assertEqual(created[0]["transfer_source_raw_text"],"raw-b")
         self.assertEqual((created[0]["start"],created[0]["end"]),(1,2))
         self.assertEqual({frame["name"]:frame["raw_text"] for frame in frames_for_transfer(self.session.document)},original_raw)
         self.session.undo()
         self.assertEqual(self.session.document,self.data)
+
+    def test_shared_track_layout_copy_enables_sampling_and_is_undoable(self):
+        track = self.session.track("s1")
+        track["end"] = 2
+        track["observations"].append({"timestamp": 1, "sample_image": self.target["image"],
+                                      "raw_text": "raw-a", "bbox": track["bbox"]})
+        original = copy.deepcopy(self.session.document)
+        target = dict(self.target, track_ids=["s1"])
+        self.session.transfer_frames(self.sources[:1], [target], "replace_layout")
+        self.assertTrue(self.session.track("s1")["sample_background"])
+        self.session.undo()
+        self.assertEqual(self.session.document, original)
 
     def test_duplicate_text_uses_position_and_equal_distance_requires_review(self):
         destinations = frame_regions(self.session.document,self.target)

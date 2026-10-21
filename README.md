@@ -820,6 +820,7 @@ distribution alongside one already used for synthesis.
 | `--secondary-source-language CODE` | Optional second source language. Select the more plausible language per block using dictionary evidence. Must differ from primary. | None |
 | `--target-language CODE` | Translation/rendering language; source and target must differ. | Required except with `--stop-after ocr` |
 | `--video-translation-interval SECONDS` | Positive time between OCR samples. | `1` |
+| `--similar-frame-parent-position N` | Choose the 1-based member of each automatically detected similar-frame group as its parent. Groups use rectangle geometry only. | `2`, configurable under `video-translation.similar_frame_parent_position` |
 | `--ocr-backend NAME` | Registered OCR adapter. | `rapidocr` |
 | `--ocr-model-path PATH` | Local OCR model directory. | `models/pp-ocrv5-latin` |
 | `--ocr-threads N` | Positive CPU inference thread count, capped at runtime to available logical CPUs. Frames and cache writes remain sequential. | `4`, configured under `defaults.translate-video-text.ocr-threads` |
@@ -851,10 +852,27 @@ For review, stop after OCR:
 python -m video_audio_translator translate-video-text --input media/documentary.mp4 --source-language de --stop-after ocr
 ```
 
+After OCR, sampled frames are grouped automatically when their normalized text
+rectangles match. The default comparison looks ahead 60 seconds and compares at
+least 60 following samples, using configurable rectangle-position (3%) and
+rectangle-count (20%) thresholds. The second matching frame is the parent by
+default; `--similar-frame-parent-position` selects another member. Parent/child
+groups are saved in the visual JSON and carried into the translated JSON.
+
+You can rebuild the groups on an existing OCR or translated JSON with custom
+thresholds. The command updates the input by default and follows the usual
+overwrite confirmation; `--output` can write a separate JSON.
+
+```powershell
+python -m video_audio_translator group-similar-frames --input "media/documentary_generated/documentary.visual.de.json" --position-threshold 2.5 --count-threshold 15 --parent-position 2 --overwrite
+```
+
 The OCR JSON records source text, timestamps/PTS, polygons and bounding boxes in
 original-frame pixels, lines, confidence, background/foreground colors, and review
 reasons. Its adjacent `.review` directory contains annotated sampled images and
-text crops. Use [review-video-text](#review-video-text) to accept, edit or reject
+text crops. Future OCR runs use `f-000001` frame IDs/`f-000001.jpg` images and
+`t-000001` text IDs (with `t-` crop filenames). Existing names remain readable.
+Use [review-video-text](#review-video-text) to accept, edit or reject
 regions in a local GUI. New tracks store direct `review_crop` and `review_image`
 references; crop filenames include a content hash to preserve historical crops
 when filtering changes track IDs. Existing ID-based crop names remain supported.
@@ -973,8 +991,8 @@ If it still does not fit, the font stays at the configured `minimum_font_size`
 (default 10 pixels) and the box grows by the smallest fitting equal amount on all
 four sides. At frame edges, growth moves to the opposite side; the box stays within
 the frame. The render report records enlargement, font size and final box bounds.
-Text that cannot fit even in the full frame, missing glyphs, overlap with another
-active label, or unresolved OCR ambiguity can still leave the original region
+Text that cannot fit even in the full frame, missing glyphs,
+or unresolved OCR ambiguity can still leave the original region
 unchanged. Text is never silently clipped. Manual acceptance can override OCR
 review flags; inspect the preview.
 
@@ -1014,6 +1032,10 @@ Select an item to see its crop, context, original reading, confidence and propos
 text. Translated files show two editable areas side by side: **Source text** on the
 left and **Translation** on the right, each labeled with its language. **Accept / save edits** saves both
 areas together; one undo restores both. OCR-only files show the source editor.
+**Save & apply to similar**, below **Accept / save edits**, saves the current edits
+and opens **Review similar texts** with that saved item as the reference. It starts
+with original source OCR comparison, so a correction can be reviewed against items
+with the same original reading.
 The opening dictionary check runs in the background before displaying review rows.
 **Source dict.** and **Translation dict.** show separate percentages; the latter
 column appears when translations exist. `—` means unassessed/skipped, whereas `0%`
@@ -1033,8 +1055,9 @@ the initial checks. During translation, it explains backend setup, model loading
 and translation progress. Ordinary saving keeps its text status without an indicator.
 A failed save keeps your edits in memory and the backup, and exposes **Retry save**
 and **Save copy…** (a new filename). External file changes are preserved. An edited
-source keeps the previous translation visible with an outdated notice; it is excluded
-from rendering until translated again or explicitly accepted with unchanged source text.
+source keeps the previous translation visible with an outdated notice. If you keep
+that translation, previews and video export continue to render it; the notice
+remains available until retranslation or target acceptance.
 In an already translated visual JSON, saving a source-only correction automatically
 queues a fresh translation with its recorded backend/settings. Bulk source acceptance
 also queues translation. Editing the translation saves your wording, including when
@@ -1043,6 +1066,15 @@ text passes through directly. Automatic and manual translation run in the same b
 save queue as dictionary assessment and file writing; navigation remains available.
 If translation fails, the corrected source is saved, the old translation remains
 outdated, and the GUI displays the error. **Translate again** retries it.
+
+The **Hide similar/children** filter is on by default in both the text table and
+the complete-frame browser. This leaves one parent sample per group visible while
+keeping ungrouped frames available. Review a parent's text, translation, inclusion
+or layout and the same changes are saved to its matched child regions in one
+undoable operation. In the complete-frame browser, right-click a child and choose
+**Set as parent within family** or **Release from parent** without a confirmation. Right-click a
+parent and choose **Release all children**; this asks before removing the group.
+Turning off **Hide similar/children** shows every sample.
 
 The **⚙** button opens thresholds for the current JSON: low OCR score, low source
 coverage, low translation coverage, and the digit percentage for skipping dictionary
@@ -1121,13 +1153,17 @@ does not change OCR confidence, review flags or the processing configuration.
 
 Use Shift-click for a range, Ctrl-click to toggle entries (Command-click on macOS),
 or Ctrl+A (Command+A on macOS) while the table has focus to select all visible
-entries. Right-click opens **Accept all selected** / **Reject all selected**.
+entries. In both text and frame lists, **Shift+Up/Down** extends or contracts a
+range from its starting row and scrolls the focused row into view. Plain arrow
+navigation starts a new range. Right-click opens **Accept all selected** / **Reject all selected**.
 Both act immediately without confirmation and save the stored text
 and decision for every selected row as one operation. Unsaved editor changes
 are not included in bulk actions; discard them or save them individually first.
 Accepted/rejected filters show completed decisions; **Undo last save** reverses
 the last decision or whole batch in this session.
-Unsaved editor changes require confirmation before navigation/discard.
+When an action encounters unsaved editor changes, the prompt asks **Save edits
+before continuing?** Choose **Yes** to save, **No** to discard and continue, or
+**Cancel** to keep editing. Save failures keep the edits and stop the action.
 
 Right-click a text row and choose **Text -> similar text(s)** to review similar
 individual text tracks across the whole JSON, including tracks hidden by the main
@@ -1136,18 +1172,27 @@ with **And** or **Or**. Defaults are text only, 3% Levenshtein distance, 20% len
 tolerance, and 3% position difference. Position compares the mean normalized
 corner difference for each individual rectangle. Each item is one rectangle, so
 rectangle-count tolerance does not apply. When the reference has a translation,
-you can choose to compare source text or translation. Threshold preferences are
+you can choose to compare original OCR using **Source text**, or translation.
+Source text always uses the original OCR even after source corrections, so identical
+OCR strings still match at 0% distance. Leading/trailing whitespace is ignored in
+comparisons and trimmed from newly recognized OCR text before caching/export.
+The last option, **Final text**,
+compares corrected source text, falling back to OCR text when no correction is available,
+including in translated files. Opening this screen saves current editor changes first.
+Threshold preferences are
 remembered for the current session.
 
 The left list shows available items; the right list holds staged choices to
 receive the reference's decision. A rejected or excluded reference selects
 **Reject**; otherwise the action is **Accept**. The header and context-menu action
 display that action; the right list is labeled **Copy targets**. All results initially appear on the left. **Include already accepted**
-is off by default: accepted items are hidden from both lists and their decisions
-are unaffected. When enabled, previously accepted results also start on the left,
+is on by default, and your checkbox choice is remembered when reopening the dialog
+during the current app session. When enabled, previously accepted results also start on the left,
 with their saved status shown. Turning it off removes their staged choices too.
-Select multiple rows with Shift/Ctrl or Ctrl+A, then double-click or press Enter
-to move them between lists. The left context menu offers **Accept** or **Reject** according to the reference;
+Click a row once to move it between lists. Each list has a **Select all** button
+below it; press Enter to move all selected rows. **Move all →** and **← Move all**
+beside those buttons move the entire corresponding list in one click.
+The left context menu offers **Accept** or **Reject** according to the reference;
 the right offers **Remove**. Remove only cancels a staged choice; it never
 changes a saved decision. Full source/translation text appears below the lists.
 
@@ -1203,26 +1248,81 @@ starts the transfer dialog.
 The main table also offers **Show all in this frame**, directly above the rejection
 action. It fills Search with that sample's name, sets Status to All and resets
 confidence filtering to show every associated text.
-After confirmation, all associated tracks are disabled together, including confident
+Rejection immediately disables all associated tracks together, including confident
 and already accepted detections. A shared track is changed once. Rejection applies
 to its entire saved duration, including adjacent frames. **Undo last save** restores
-the whole batch. The existing single-crop editing workflow remains available in
+the whole batch. In **Review frames**, **Undo last save** is immediately to the left
+of **Close**. The existing single-crop editing workflow remains available in
 the main window; rerun translation/rendering with OCR skipped to apply saved decisions.
 
+In **Review frames**, **Contains accepted text** shows frames containing at least
+one **Included** text, regardless of Done or explicit review status. **Hide children**
+and the other filters still apply.
+
+In both review lists, filtering keeps the current selection when possible. If it
+is hidden, selection moves to the nearest visible row above it in the current
+list order and scrolls into view. When no earlier row is visible, the first
+remaining row is selected.
+Saving and either checking or unchecking **Hide children** also scroll the
+selected row into view.
+
+**Release from parent** detaches all selected child frames, including selections
+across multiple families, as one undoable change. Selected parents retain their children.
+
+To choose a frame's children manually in **Review frames**, right-click
+the intended parent and choose **Select children for parent**. That frame stays
+highlighted in yellow with a **[FAMILY PARENT]** marker while you select child
+frames. Click **Declare children** at the bottom left to save, or **Cancel family
+selection** beside it to abandon the selection. Selecting an existing parent also
+moves all its children to the chosen parent. Existing children of the chosen
+parent are retained. Declaring children immediately copies the parent's text,
+translation, inclusion/review decisions, Done flag and rectangle positions
+to matching text tracks in every child, using the separate child-track matching
+settings in the main window's gear dialog. Existing child tracks retain their own
+stored style as a baseline. Child propagation and **Transfer everything 1:1**
+sample background and contrasting foreground colors separately from each destination
+picture in both preview and video export, including newly created regions and shared tracks.
+Unmatched tracks keep their attributes.
+The family declaration and propagated edits can be undone together with **Undo last save**
+in the main review window. The family-selection buttons appear only in this mode.
+
+Both **Video text review** and **Review frames** offer **Show final text**
+(initially off). **Show final text** and **Hide children** share their current values
+between both screens and are saved in the opened JSON. Reopening the JSON restores
+its saved choices; older files without saved choices use the current in-memory
+settings (initial defaults: final text off, children hidden).
+Explicit navigation to a child can reveal that frame without changing the saved
+Hide children setting. In the frame list, **[child]** marks children; the **Family**
+column identifies their parent.
+
+**Show final text** overlays the current saved translations on the displayed
+context frame using the video renderer's font, layout and inclusion rules.
+Excluded text, missing translations, and text blocked by review or
+layout checks keep their original pixels. For the current feature test, overlap
+blocking is disabled in both previews and video export: overlays may cover other
+text blocks. Rendering runs in the background;
+switching the checkbox does not save or discard editor changes. Double-click
+the preview to enlarge it. The preview uses sampled images, so existing OCR
+outlines may remain visible.
+
 To copy a frame to destinations you choose, right-click the source in **Review
-complete frames** and choose **Frame -> selected frame(s)**, or click the matching
-button to the right of the ⓘ icon at the bottom. A bold black instruction
+frames** and choose **Copy -> selected**. A bold black instruction
 on a green background marks copy mode and names the source. Select destination
-frames, then click **Copy to selected frames** beside **Frame -> similar frame(s)**.
+frames, choose the copy mode in the dropdown to the right of **Cancel copy**,
+then click **Copy to selected frames** at the bottom left. The dropdown offers
+the same matching/layout modes as **Copy -> similar**. Both actions share the
+last chosen mode saved for that JSON; changing the selected-copy dropdown saves
+the preference immediately. In the similar-frame search dialog, Apply/review saves
+the choice and Cancel preserves the previous preference.
 The source frame has a yellow background and a **[COPY SOURCE]** marker, which
 remains visible when you select other frames. Frames whose text elements are all
 accepted have a light green background outside this source highlight.
-This copies the source text, translations, review decisions and rectangle layout
-to all selected destinations as one undoable batch; the source itself is skipped
+This copies source text, translations and review decisions according to the chosen
+matching/layout mode as one undoable batch; the source itself is skipped
 if selected. **Cancel copy** leaves frames unchanged.
 
-To reuse corrections on repeated diagrams, select a source frame and click
-**Frame -> similar frame(s)** (hover for **Transfer frame OCR to similar frames**).
+To reuse corrections on repeated diagrams, right-click a source frame and choose
+**Copy -> similar**.
 The dialog defaults to **rectangles**, comparing all detected text rectangles,
 including excluded regions. Coordinates are normalized by image width/height.
 Frames qualify for comparison when their rectangle count differs by at most
@@ -1279,6 +1379,13 @@ by 4 columns**. Change Rows and Columns at the top and click **Apply grid**.
 Every checkbox starts unchecked. Click an image or its checkbox to select it;
 double-click an image to open a separate resizable preview. Selections survive
 page navigation. **Previous** and **Next** change pages without saving.
+Above the bottom action buttons, the transfer-mode dropdown changes how rectangles
+are copied. The **gear** beside it opens all frame similarity and rectangle matching
+settings. Closing that settings dialog applies the current valid rules and remembers
+the thresholds in the JSON. If the resulting frame list changes, selections for
+frames no longer listed are removed and the grid returns to its first page.
+If the list stays the same, the current page and selections remain. Changing only
+the transfer-mode dropdown also keeps the current page and selections.
 **Accept all shown**, to the left of **Next**, checks every pending frame on the
 current grid page without saving. Selections on other pages are retained.
 **Accept selected and close** applies all checked frames across pages and closes

@@ -35,7 +35,8 @@ def translation_recipe(document, source):
             "batch_size":saved.get("batch_size",4)}
 
 
-def translate_again(document, source_text, source_language, config_path=None, auto_install=False, *, progress=None):
+def translate_again(document, source_text, source_language, config_path=None, auto_install=False, *, progress=None,
+                   backend_cache=None):
     from .backend_registry import backend_class, configured_options
     from .dependencies import ensure_dependencies
     from .gpu_errors import gpu_call
@@ -67,11 +68,17 @@ def translate_again(document, source_text, source_language, config_path=None, au
                             resolved_model=model,model_path=model_path,device=recipe["device"],
                             auto_install=auto_install is True,list_backend_options=False,invocation=[])
     ensure_dependencies(setup)
-    backend = None
-    try:
+    cache_key = (str(model_path), recipe["backend"], recipe["source"], recipe["target"],
+                 recipe["device"], recipe["target_prefix"],
+                 json.dumps(recipe["options"], sort_keys=True, ensure_ascii=False))
+    backend = backend_cache.get(cache_key) if backend_cache is not None else None
+    if backend is None:
         if progress:
             progress("Loading the recorded translation model…")
         backend = gpu_call(setup,adapter,model_path,options,target_prefix=recipe["target_prefix"],device=recipe["device"])
+        if backend_cache is not None:
+            backend_cache[cache_key] = backend
+    try:
         pieces = [piece["source_text"] for piece in source_pieces({"id":"review","text":source_text.strip(),"start":0,"end":1},backend)]
         size = recipe["batch_size"]
         if type(size) is not int or size < 1:
@@ -89,7 +96,9 @@ def translate_again(document, source_text, source_language, config_path=None, au
         provenance = {key:copy.deepcopy(value) for key,value in recipe.items() if key != "configuration"}
         return " ".join(translations),provenance
     finally:
-        if backend is not None:
+        # Cached review backends stay loaded until the review save queue closes.
+        # Standalone callers keep the prior one-shot lifetime.
+        if backend_cache is None:
             torch = getattr(backend,"torch",None)
             del backend
             if recipe["device"] == "cuda" and torch is not None:

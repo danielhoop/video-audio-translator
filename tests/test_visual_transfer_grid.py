@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from test_visual_transfer import fixture
 from video_audio_translator.visual_review import ReviewWindow
-from video_audio_translator.visual_transfer import frames_for_transfer, frame_regions
+from video_audio_translator.visual_transfer import frames_for_transfer, frame_regions, MODES
 from video_audio_translator.visual_transfer_ui import GridCandidateReview
 
 
@@ -56,6 +56,89 @@ class GridReviewTests(unittest.TestCase):
         viewer.columns.set("3")
         viewer.resize_grid()
         self.assertEqual(len(viewer.variables),6)
+
+    def test_mode_dropdown_preserves_page_selection_and_grid(self):
+        candidates = [dict(self.target,name=f"frame-{i}") for i in range(18)]
+        viewer = self.open(candidates)
+        viewer.navigate(1)
+        viewer.toggle(candidates[16])
+        with patch.object(viewer,"show",wraps=viewer.show) as show:
+            viewer.mode_value.set(MODES["matched_disable"])
+            viewer.mode_box.event_generate("<<ComboboxSelected>>")
+            self.assertEqual(viewer.mode,"matched_disable")
+            self.assertEqual(viewer.position,1)
+            self.assertEqual(viewer.selected,{"frame-16"})
+            show.assert_not_called()
+
+    def test_changed_filter_prunes_hidden_selections_and_restarts_first_page(self):
+        candidates = [dict(self.target,name=f"frame-{i}") for i in range(18)]
+        viewer = self.open(candidates)
+        viewer.toggle(candidates[0])
+        viewer.navigate(1)
+        viewer.toggle(candidates[16])
+        viewer.apply_settings(candidates[1:],viewer.settings,viewer.matching,viewer.mode)
+        self.assertEqual(viewer.position,0)
+        self.assertEqual(viewer.selected,{"frame-16"})
+        self.assertEqual(set(viewer.variables),{f"frame-{i}" for i in range(1,17)})
+        viewer.apply_settings([],viewer.settings,viewer.matching,viewer.mode)
+        self.assertFalse(viewer.selected)
+        self.assertEqual(viewer.position,0)
+        self.assertIn("Page 1/1",viewer.caption.cget("text"))
+
+    def test_unchanged_results_and_rectangle_matching_preserve_grid(self):
+        candidates = [dict(self.target,name=f"frame-{i}") for i in range(18)]
+        viewer = self.open(candidates)
+        viewer.navigate(1)
+        viewer.toggle(candidates[16])
+        with patch.object(viewer,"show",wraps=viewer.show) as show:
+            viewer.apply_settings(copy.deepcopy(candidates),dict(viewer.settings,position_percent=50),
+                                  dict(viewer.matching,position=True),"replace_layout")
+            self.assertEqual(viewer.position,1)
+            self.assertEqual(viewer.selected,{"frame-16"})
+            self.assertTrue(viewer.matching["position"])
+            self.assertEqual(viewer.mode,"replace_layout")
+            show.assert_not_called()
+
+    def wait_settings_closed(self,dialog):
+        deadline = time.monotonic()+5
+        while dialog.window.winfo_exists() and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.005)
+        self.assertFalse(dialog.window.winfo_exists())
+
+    def test_gear_settings_close_recalculates_latest_filter_and_persists_matching(self):
+        viewer = self.open()
+        viewer.toggle(self.target)
+        # Browser focus must not change the grid's frozen reference.
+        self.browser.tree.focus(self.target["name"])
+        viewer.settings_button.invoke()
+        dialog = viewer.settings_dialog
+        self.assertEqual(dialog.source["name"],self.source["name"])
+        dialog.position_threshold.set("0")
+        dialog.match_position.set(True)
+        dialog.match_position_threshold.set("2.5")
+        dialog.mode.set(MODES["matched_disable"])
+        # Closing before the asynchronous result arrives applies the latest values.
+        dialog.window.tk.call(dialog.window.protocol("WM_DELETE_WINDOW"))
+        self.wait_settings_closed(dialog)
+        self.assertEqual(viewer.candidates,[])
+        self.assertFalse(viewer.selected)
+        self.assertEqual(viewer.settings["position_percent"],0)
+        self.assertEqual(viewer.matching["position_percent"],2.5)
+        self.assertEqual(viewer.mode,"matched_disable")
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["processing"]["visual_review"]["frame_region_matching"]["position_percent"],2.5)
+
+    def test_closing_gear_without_filter_changes_preserves_selection(self):
+        viewer = self.open()
+        viewer.toggle(self.target)
+        with patch.object(viewer,"show",wraps=viewer.show) as show:
+            viewer.open_settings()
+            dialog = viewer.settings_dialog
+            dialog.close_settings()
+            self.wait_settings_closed(dialog)
+            self.assertEqual(viewer.selected,{self.target["name"]})
+            show.assert_not_called()
 
     def test_accept_only_checked_and_close_leaves_other_candidates_pending(self):
         target = dict(self.target,distance_percent=2)

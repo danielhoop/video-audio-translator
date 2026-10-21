@@ -90,3 +90,13 @@ class ReviewSaveQueue:
 
     def shutdown(self, wait=True):
         self.executor.shutdown(wait=wait)
+        if not wait and self.pending:
+            return
+        for backend in self.translations.backends.values():
+            torch = getattr(backend, "torch", None)
+            if torch is not None and getattr(backend, "device", None) == "cuda":
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+        self.translations.backends.clear()

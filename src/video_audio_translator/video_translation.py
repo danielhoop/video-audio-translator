@@ -135,6 +135,7 @@ def validate_lines(lines, width, height):
     for line in lines:
         if not isinstance(line, dict) or not isinstance(line.get("text"), str) or not line["text"].strip():
             raise ValueError("Invalid OCR line text.")
+        line["text"] = line["text"].strip()
         confidence = line.get("confidence")
         if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
             raise ValueError("Invalid OCR confidence.")
@@ -362,7 +363,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                 retry_budget = settings["max_ocr_retries_per_sample"] if not unchanged else 0
                 annotated = image.copy() if not unchanged else None
                 draw = ImageDraw.Draw(annotated) if annotated is not None else None
-                sample_image = str(review_dir/f"sample-{stats['samples']:06d}.jpg") if not unchanged else None
+                sample_image = str(review_dir/f"f-{stats['samples']:06d}.jpg") if not unchanged else None
                 groups = group_lines(lines)
                 for group in groups:
                     raw = group["raw_text"]
@@ -466,7 +467,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                             reasons.append("low-contrast")
                         if group["vertical"] or any(rotation(l["polygon"]) > settings["max_rotation_degrees"] for l in group["lines"]):
                             reasons.append("rotated-text")
-                        track = {"id": f"text-{len(tracks)+1:06d}", "start": onset, "end": t,
+                        track = {"id": f"t-{len(tracks)+1:06d}", "start": onset, "end": t,
                                  "bbox": box, "polygon": polygon, "raw_text": raw, "text": text,
                                  "rotation": group["rotation"],
                                  "language": language, "language_evidence": language_evidence,
@@ -513,14 +514,14 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                 active = [a for a in active if a["id"] in matched]
                 # Snapshot every sampled frame before glossary, automatic joins,
                 # translation or later manual review can change the text.
-                frame_records.append({"id": f"sample-{stats['samples']:06d}",
+                frame_records.append({"id": f"f-{stats['samples']:06d}",
                                       "timestamp": t, "pts": frame.pts,
                                       "time_base": str(frame.time_base), "image": sample_image,
                                       **summarize_frame_text(group["raw_text"] for group in groups)})
                 # One review image per actual OCR event, no full frame dump.
                 if not unchanged:
                     annotated.thumbnail((1280, 1280))
-                    measured("save_context", annotated.save, review_dir / f"sample-{stats['samples']:06d}.jpg")
+                    measured("save_context", annotated.save, review_dir / f"f-{stats['samples']:06d}.jpg")
                 progress.update(t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples")
             if origin is None:
                 raise ValueError("Video contains no decoded frames.")
@@ -608,6 +609,8 @@ def validate_visual(document, media=None, source_language=None, target_language=
         for name in ("enabled", "reviewed"):
             if type(track.get(name)) is not bool:
                 raise ValueError(f"Visual track {name} must be a boolean.")
+        if "sample_background" in track and type(track["sample_background"]) is not bool:
+            raise ValueError("Visual track sample_background must be a boolean.")
         if type(track.get("rotation", 0)) is not int or track.get("rotation", 0) not in (0, 90, 270):
             raise ValueError("Visual track rotation must be 0, 90 or 270.")
         if not isinstance(track.get("review_reasons"), list) or any(not isinstance(v, str) for v in track["review_reasons"]):
@@ -616,6 +619,37 @@ def validate_visual(document, media=None, source_language=None, target_language=
             raise ValueError("translated_text must be nonempty when supplied.")
         if "review_status" in track and track["review_status"] not in ("accepted","rejected"):
             raise ValueError("Visual review_status must be accepted or rejected when present.")
+    groups = document.get("processing", {}).get("visual_review", {}).get("similar_frame_groups", [])
+    visual_review = document.get("processing", {}).get("visual_review", {})
+    for key in ("show_final_text", "hide_children"):
+        if key in visual_review and type(visual_review[key]) is not bool:
+            raise ValueError(f"{key} must be true or false.")
+    if "frame_transfer_mode" in visual_review:
+        from .visual_transfer import MODES
+        mode = visual_review["frame_transfer_mode"]
+        if not isinstance(mode, str) or mode not in MODES:
+            raise ValueError("frame_transfer_mode must be a supported frame copy mode.")
+    if "child_track_matching" in visual_review:
+        from .visual_transfer import validate_region_matching
+        validate_region_matching(visual_review["child_track_matching"])
+    if ("frame_transfer_hide_children" in visual_review and
+            type(visual_review["frame_transfer_hide_children"]) is not bool):
+        raise ValueError("frame_transfer_hide_children must be true or false.")
+    if not isinstance(groups, list):
+        raise ValueError("similar_frame_groups must be an array.")
+    used_frames = set()
+    for group in groups:
+        if not isinstance(group, dict):
+            raise ValueError("Similar-frame groups must be objects.")
+        parent, children = group.get("parent_frame"), group.get("child_frames")
+        if (not isinstance(parent, str) or not parent or not isinstance(children, list)
+                or any(not isinstance(name, str) or not name for name in children)
+                or len(children) != len(set(children)) or parent in children):
+            raise ValueError("A similar-frame group needs one parent and unique child frame names.")
+        members = {parent, *children}
+        if len(members) < 2 or used_frames & members:
+            raise ValueError("Similar-frame groups must contain at least two disjoint frames.")
+        used_frames.update(members)
     return document
 
 
@@ -808,6 +842,9 @@ def run_video_translation(args):
     rotation_angles(getattr(args, "ocr_rotation", "90,270"))
     if type(args.ocr_threads) is not int or args.ocr_threads <= 0:
         raise ValueError("--ocr-threads must be a positive integer.")
+    parent_position = getattr(args, "similar_frame_parent_position", None)
+    if parent_position is not None and parent_position < 1:
+        raise ValueError("--similar-frame-parent-position must be a positive integer.")
     if args.ocr_review_confidence is not None and (not math.isfinite(args.ocr_review_confidence) or not 0 <= args.ocr_review_confidence <= 1):
         raise ValueError("--ocr-review-confidence must be a finite fraction between 0 and 1.")
     if any(s in stages for s in ("translate", "render")) and not args.target_language:
@@ -871,7 +908,8 @@ def run_video_translation(args):
         review_dir = ocr_path.with_suffix(".review")
         if review_dir.exists() and not review_dir.is_dir():
             raise ValueError(f"Review image path is not a directory: {review_dir}")
-        outputs += tuple(review_dir.glob("text-*.png")) + tuple(review_dir.glob("sample-*.jpg"))
+        outputs += tuple(path for pattern in ("t-*.png", "f-*.jpg", "text-*.png", "sample-*.jpg")
+                         for path in review_dir.glob(pattern))
     # Skipped artifacts are protected inputs, never overwritten by another stage.
     protected.extend(p for s, p in (("ocr", ocr_path), ("translate", translated_path)) if s not in stages)
     cache_paths = [ocr_path.with_suffix(".ocr-cache.jsonl"), translated_path.with_suffix(".translation-cache.jsonl")]
@@ -897,6 +935,13 @@ def run_video_translation(args):
         document = analyze_video(args, media, ocr_path, model, model_path, settings, glossary)
         from .visual_frame_text import update_frame_text_lengths
         document = update_frame_text_lengths(document)
+        from .visual_frame_similarity import group_similar_frames
+        document = group_similar_frames(
+            document, lookahead_seconds=settings["similar_frame_lookahead_seconds"],
+            minimum_frames=settings["similar_frame_minimum_frames"],
+            parent_position=(parent_position or settings["similar_frame_parent_position"]),
+            position_percent=settings["similar_frame_position_percent"],
+            count_percent=settings["similar_frame_count_percent"])
         save_json(ocr_path, document, args.overwrite)
         print(f"Wrote OCR tracks: {ocr_path}")
     if "translate" in stages:
@@ -922,4 +967,39 @@ def run_video_translation(args):
         from .visual_render import render_video
         render_video(args, media, output, document, settings)
         print(f"Wrote translated video: {output}")
+    return 0
+
+
+def run_group_similar_frames(args):
+    """Rebuild similar-frame parent/child groups in a visual JSON artifact."""
+    from .output import confirm_overwrite, check_outputs
+    from .visual_frame_similarity import group_similar_frames
+
+    config = read_config(args.config_path)
+    defaults = settings_from_config(config)
+    source = args.input.expanduser().resolve()
+    output = (args.output or source).expanduser().resolve()
+    if not source.is_file():
+        raise ValueError(f"Visual JSON not found: {source}")
+    if output.suffix.lower() != ".json":
+        raise ValueError("--output must end in .json.")
+    document = load_json(source)
+    validate_visual(document)
+    parameters = {
+        "lookahead_seconds": defaults["similar_frame_lookahead_seconds"] if args.lookahead_seconds is None else args.lookahead_seconds,
+        "minimum_frames": defaults["similar_frame_minimum_frames"] if args.minimum_frames is None else args.minimum_frames,
+        "parent_position": defaults["similar_frame_parent_position"] if args.parent_position is None else args.parent_position,
+        "position_percent": defaults["similar_frame_position_percent"] if args.position_threshold is None else args.position_threshold,
+        "count_percent": defaults["similar_frame_count_percent"] if args.count_threshold is None else args.count_threshold,
+    }
+    updated = group_similar_frames(document, **parameters)
+    validate_visual(updated)
+    if output == source:
+        overwrite = confirm_overwrite((output,), args.overwrite)
+    else:
+        overwrite = check_outputs((output,), source, None, args.overwrite)
+    save_json(output, updated, overwrite)
+    groups = updated["processing"]["visual_review"]["similar_frame_groups"]
+    children = sum(len(group["child_frames"]) for group in groups)
+    print(f"Saved {len(groups)} similar-frame groups ({children} child frames): {output}")
     return 0

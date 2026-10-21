@@ -47,7 +47,7 @@ class RapidOCRBackend:
         result = self.engine(np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
         if result.boxes is None or result.txts is None:
             return []
-        return [{"polygon": box.tolist(), "text": text, "confidence": float(score)}
+        return [{"polygon": box.tolist(), "text": text.strip(), "confidence": float(score)}
                 for box, text, score in zip(result.boxes, result.txts, result.scores) if text.strip()]
 
     def recognize_crop(self, image):
@@ -64,5 +64,5 @@ class RapidOCRBackend:
         if result.txts is None:
             return []
         polygon = [[0, 0], [image.width, 0], [image.width, image.height], [0, image.height]]
-        return [{"polygon": polygon, "text": text, "confidence": float(score)}
+        return [{"polygon": polygon, "text": text.strip(), "confidence": float(score)}
                 for text, score in zip(result.txts, result.scores) if text.strip()]

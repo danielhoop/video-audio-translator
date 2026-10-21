@@ -6,14 +6,16 @@ import threading
 
 from .visual_review_widgets import bind_table_boundaries
 from .visual_transfer import SIMILARITY_DEFAULTS,validate_similarity_settings
-from .visual_text_similarity import accepted_track,similar_text_tracks,track_signature,reference_action
+from .visual_text_similarity import accepted_track,similar_text_tracks,track_signature,reference_action,comparison_text
 
 
 class TextSimilarityReview:
-    def __init__(self,owner,source_id):
+    def __init__(self,owner,source_ids):
         import tkinter as tk
         from tkinter import ttk
-        self.owner,self.session,self.source_id = owner,owner.session,source_id
+        self.owner,self.session = owner,owner.session
+        self.source_ids = list(dict.fromkeys(source_ids if isinstance(source_ids, (list, tuple)) else [source_ids]))
+        self.source_id = self.source_ids[0]
         self.window = tk.Toplevel(owner.root)
         self.window.title("Review similar texts")
         self.window.geometry("1300x850")
@@ -25,11 +27,13 @@ class TextSimilarityReview:
         self.overrides,self.signatures = {},{}
         self.matches,self.tracks = None,{}
         self.searching = False
-        source = self.session.track(source_id)
+        sources = [self.session.track(identifier) for identifier in self.source_ids]
+        source = sources[0]
         self.action = reference_action(source)
         self.action_verb = "Reject" if self.action == "rejected" else "Accept"
-        self.reference_signature = track_signature(source)
-        ttk.Label(self.window,text=f"Reference: {source_id} · {source['text']}\nAction for selected similar texts: {self.action_verb}",
+        self.reference_signatures = {track["id"]: track_signature(track) for track in sources}
+        ttk.Label(self.window,text=(f"References: {len(sources)} selected texts\n"
+                                    f"Action for selected similar texts: {self.action_verb}"),
                   padding=8,wraplength=1200).grid(row=0,column=0,sticky="ew")
         metrics = ttk.LabelFrame(self.window,text="Find similar individual texts",padding=10)
         metrics.grid(row=1,column=0,sticky="ew",padx=8)
@@ -41,7 +45,12 @@ class TextSimilarityReview:
         self.distance = tk.StringVar(value=f"{settings['text_percent']:g}")
         self.length = tk.StringVar(value=f"{settings['length_percent']:g}")
         self.field = tk.StringVar(value="Source text")
-        self.include_accepted = tk.BooleanVar(value=False)
+        self.include_accepted = tk.BooleanVar(value=getattr(owner,"_text_similarity_include_accepted",True))
+        saved_hide_children = self.session.document.get("processing", {}).get("visual_review", {}).get(
+            "frame_transfer_hide_children", True)
+        if type(saved_hide_children) is not bool:
+            saved_hide_children = True
+        self.hide_children = tk.BooleanVar(value=saved_hide_children)
         ttk.Checkbutton(metrics,text="Rectangle position",variable=self.rectangles).grid(row=0,column=0,sticky="w")
         self.position_entry = ttk.Entry(metrics,textvariable=self.position,width=7)
         self.position_entry.grid(row=0,column=1,padx=6)
@@ -57,12 +66,16 @@ class TextSimilarityReview:
         self.length_entry.grid(row=2,column=3,padx=6)
         ttk.Label(metrics,text="% length tolerance").grid(row=2,column=4,sticky="w")
         fields = ["Source text"]
-        if source.get("translated_text"):
+        if any(track.get("translated_text") for track in sources):
             fields.append("Translation")
+        fields.append("Final text")
         self.field_box = ttk.Combobox(metrics,textvariable=self.field,values=fields,state="readonly",width=16)
         self.field_box.grid(row=2,column=5,padx=12)
-        ttk.Label(metrics,text="Position: mean difference of four corners, normalized by image width/height. Each item is one rectangle.",
+        ttk.Label(metrics,text="Source text compares original OCR; Final text compares corrected source text with OCR fallback.\n"
+                  "Position: mean difference of four corners, normalized by image width/height. Each item is one rectangle.",
                   wraplength=1100).grid(row=3,column=0,columnspan=6,sticky="w",pady=(6,0))
+        ttk.Checkbutton(metrics,text="Hide children",variable=self.hide_children).grid(
+            row=4,column=0,sticky="w",pady=(6,0))
         lists = ttk.Panedwindow(self.window,orient="horizontal")
         lists.grid(row=2,column=0,sticky="nsew",padx=8,pady=8)
         self.tables,self.titles = [],[]
@@ -86,9 +99,14 @@ class TextSimilarityReview:
             horizontal = ttk.Scrollbar(panel,orient="horizontal",command=table.xview)
             horizontal.grid(row=2,column=0,sticky="ew")
             table.configure(xscrollcommand=horizontal.set)
+            list_buttons = ttk.Frame(panel)
+            list_buttons.grid(row=3,column=0,sticky="w",pady=(6,0))
+            ttk.Button(list_buttons,text="Select all",command=lambda side=index:self.select_all(side)).pack(side="left")
+            ttk.Button(list_buttons,text="Move all →" if index == 0 else "← Move all",
+                       command=lambda side=index:self.move_all(side)).pack(side="left",padx=(8,0))
             bind_table_boundaries(table)
             table.bind("<Return>",lambda event,side=index:self.move(side))
-            table.bind("<Double-Button-1>",lambda event,side=index:self.double_click(event,side))
+            table.bind("<ButtonRelease-1>",lambda event,side=index:self.click(event,side))
             table.bind("<<TreeviewSelect>>",lambda event,side=index:self.show_details(side))
             table.bind("<Control-a>",lambda event,side=index:self.select_all(side))
             table.bind("<Command-a>",lambda event,side=index:self.select_all(side))
@@ -107,17 +125,17 @@ class TextSimilarityReview:
         self.spinner = ttk.Progressbar(footer,mode="indeterminate",length=100)
         self.spinner.grid(row=1,column=0,sticky="w")
         ttk.Button(footer,text="Cancel",command=self.window.destroy).grid(row=0,column=1,padx=8)
-        self.apply_button = ttk.Button(footer,text="Copy to selected and save",command=self.apply)
+        self.apply_button = ttk.Button(footer,text="Copy reference text to selected and save",command=self.apply)
         self.apply_button.grid(row=0,column=2)
-        ttk.Label(footer,text="Double-click or Enter moves selected rows. Ctrl+A selects a whole list. Choices are saved only with Copy to selected and save.",
-                  wraplength=1100).grid(row=2,column=0,columnspan=3,sticky="w",pady=4)
         for variable in (self.rectangles,self.text,self.operator,self.position,self.distance,self.length,self.field,self.include_accepted):
             variable.trace_add("write",lambda *args:self.changed())
+        self.hide_children.trace_add("write",self.hide_children_changed)
         self.window.bind("<Destroy>",self.destroyed,add="+")
         self.window.bind("<Escape>",lambda event:self.window.destroy())
         self.changed()
 
     def changed(self):
+        self.owner._text_similarity_include_accepted = self.include_accepted.get()
         self.generation += 1
         self.searching = True
         if not self.include_accepted.get():
@@ -135,6 +153,14 @@ class TextSimilarityReview:
         if self.search_job is not None:
             self.window.after_cancel(self.search_job)
         self.search_job = self.window.after(250,self.find)
+
+    def hide_children_changed(self,*_):
+        self.changed()
+        try:
+            self.session.save_transfer_hide_children(self.hide_children.get())
+        except Exception as error:
+            from tkinter import messagebox
+            messagebox.showerror("Could not save Hide children setting",str(error),parent=self.window)
 
     def find(self):
         import math
@@ -162,18 +188,37 @@ class TextSimilarityReview:
             self.spinner.stop()
             self.spinner.grid_remove()
             return
-        field = "text" if self.field.get() == "Source text" else "translated_text"
+        field = {"Source text": "raw_text", "Translation": "translated_text", "Final text": "final_text"}[self.field.get()]
         tracks = copy.deepcopy(self.session.document["tracks"])
         source = self.session.document["source"]
         size = [source["width"],source["height"]]
         generation = self.generation
         include_accepted = self.include_accepted.get()
+        if self.hide_children.get():
+            from .visual_frame_similarity import frame_parent_map
+            from .visual_review import frame_references
+            child_frames, parent_frames = frame_parent_map(self.session.document)
+            grouped_frames = set(child_frames) | set(parent_frames)
+            hidden_children = set()
+            for track in tracks:
+                references = set(frame_references(track))
+                if (references.intersection(child_frames) and
+                        not any(name in parent_frames or name not in grouped_frames for name in references)):
+                    hidden_children.add(track["id"])
+            tracks = [track for track in tracks
+                      if track["id"] not in hidden_children or track["id"] in self.source_ids]
         self.spinner.grid()
         self.spinner.start(70)
         self.status.configure(text="Finding similar texts across all tracks, including items hidden by the main filters…")
         def worker():
             try:
-                matches = similar_text_tracks(self.source_id,tracks,size,settings,field,include_accepted)
+                matches_by_id = {}
+                for source_id in self.source_ids:
+                    for match in similar_text_tracks(source_id,tracks,size,settings,field,include_accepted):
+                        identifier = match["name"]
+                        if identifier not in self.source_ids and identifier not in matches_by_id:
+                            matches_by_id[identifier] = match
+                matches = list(matches_by_id.values())
                 self.results.put((generation,tracks,matches,settings,field,None))
             except Exception as error:
                 self.results.put((generation,tracks,None,settings,field,error))
@@ -216,14 +261,15 @@ class TextSimilarityReview:
             def percentage(key):
                 value = match.get(key)
                 return "—" if value is None else f"{value:.3f}"
-            label = identifier+(" (reference)" if identifier == self.source_id else "")
+            label = identifier
             self.tables[int(accepted)].insert("","end",iid=identifier,values=(f"{label} · {track['start']:.2f}s",
-                " ".join(track.get(self.active_field,"").splitlines()),"Accepted" if accepted_track(track) else "Excluded" if not track.get("enabled",True) else "Not accepted",
+                " ".join(comparison_text(track,self.active_field).splitlines()),"Accepted" if accepted_track(track) else "Excluded" if not track.get("enabled",True) else "Not accepted",
                 percentage("rectangle_distance_percent"),percentage("text_distance_percent")))
         for title,table,text in zip(self.titles,self.tables,("Available for review","Copy targets")):
             title.configure(text=f"{text} · {len(table.get_children())}")
-        self.status.configure(text=f"{len(self.matches)} matching texts · {len(self.overrides)} selected to {self.action_verb.lower()}. "
-                              "The reference's decision is applied to selected texts. Remove only cancels a staged choice.")
+        self.status.configure(text=f"{len(self.matches)} similar texts across {len(self.source_ids)} references · "
+                              f"{len(self.overrides)} selected to {self.action_verb.lower()}. "
+                              "The reference text and review decision are copied to selected texts. Remove only cancels a staged choice.")
         self.apply_button.configure(state="normal" if self.overrides and not self.searching else "disabled")
         self.field_box.configure(state="disabled" if self.overrides else "readonly")
 
@@ -249,7 +295,7 @@ class TextSimilarityReview:
             self.show_details(1-side)
         return "break"
 
-    def double_click(self,event,side):
+    def click(self,event,side):
         table = self.tables[side]
         identifier = table.identify_row(event.y)
         if identifier:
@@ -260,7 +306,14 @@ class TextSimilarityReview:
 
     def select_all(self,side):
         self.tables[side].selection_set(self.tables[side].get_children())
+        self.tables[side].focus_set()
         return "break"
+
+    def move_all(self,side):
+        if self.searching:
+            return "break"
+        self.select_all(side)
+        return self.move(side)
 
     def context_menu(self,event,side,menu):
         table = self.tables[side]
@@ -298,8 +351,9 @@ class TextSimilarityReview:
         try:
             if self.owner.session is not self.session:
                 raise ValueError("The open file changed. Reopen similar texts before applying.")
-            if track_signature(self.session.track(self.source_id)) != self.reference_signature:
-                raise ValueError("The reference text or its decision changed. Reopen similar texts before applying.")
+            for identifier, signature in self.reference_signatures.items():
+                if track_signature(self.session.track(identifier)) != signature:
+                    raise ValueError("A reference text or its decision changed. Reopen similar texts before applying.")
             for identifier,signature in self.signatures.items():
                 if track_signature(self.session.track(identifier)) != signature:
                     raise ValueError("Some selected texts changed while this dialog was open. Reopen it to review the current texts.")
@@ -310,8 +364,24 @@ class TextSimilarityReview:
             else:
                 identifiers = [key for key in self.overrides if not accepted_track(self.session.track(key))
                                or (self.active_field == "translated_text" and self.session.track(key).get("translation_outdated"))]
-            self.session.decide_many(identifiers,self.action,field=self.active_field,
-                auto_translate=self.action == "accepted" and self.owner.async_saves and self.session.document.get("stage") == "translated")
+            decision_field = "translated_text" if self.active_field == "translated_text" else "text"
+            edits = None
+            auto_translate = False
+            if self.action == "accepted":
+                reference = self.session.track(self.source_id)
+                if decision_field == "translated_text":
+                    reference_text = reference.get("translated_text", "")
+                    if not reference_text.strip():
+                        raise ValueError("The reference has no translation text to copy.")
+                    edits = {identifier: (reference_text, None) for identifier in identifiers}
+                else:
+                    reference_text = reference["text"]
+                    edits = {identifier: (reference_text, reference.get("language")) for identifier in identifiers}
+                    auto_translate = self.session.document.get("stage") == "translated"
+                    if auto_translate:
+                        self.owner.ensure_save_worker()
+            self.session.decide_many(identifiers,self.action,field=decision_field,edits=edits,
+                                     auto_translate=auto_translate)
             self.owner.refresh_list(force=True)
             self.window.destroy()
         except Exception as error:

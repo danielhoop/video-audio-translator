@@ -19,6 +19,9 @@ DEFAULTS = {
     "encoder": "libx264", "crf": 20, "preset": "medium",
     "font": None,
     "retry_ocr_scale": 2.0, "max_ocr_retries_per_sample": 3, "max_geometry_drift": 2.0,
+    "similar_frame_lookahead_seconds": 60.0, "similar_frame_minimum_frames": 60,
+    "similar_frame_parent_position": 2, "similar_frame_position_percent": 3.0,
+    "similar_frame_count_percent": 20.0,
 }
 
 
@@ -44,7 +47,8 @@ def settings_from_config(config, *, ocr_review_confidence=None):
                 raise ValueError(f"video-translation.{key} must be finite and nonnegative.")
             if type(DEFAULTS[key]) is int and type(value) is not int:
                 raise ValueError(f"video-translation.{key} must be an integer.")
-    for key in ("probe_interval", "probe_width", "force_ocr_seconds", "color_bin_size", "minimum_font_size", "retry_ocr_scale"):
+    for key in ("probe_interval", "probe_width", "force_ocr_seconds", "color_bin_size", "minimum_font_size", "retry_ocr_scale",
+                "similar_frame_lookahead_seconds", "similar_frame_minimum_frames", "similar_frame_parent_position"):
         if settings[key] <= 0:
             raise ValueError(f"video-translation.{key} must be positive.")
     for key in ("scene_threshold", "change_threshold", "region_change_threshold", "minimum_dominance", "ocr_review_confidence", "secondary_language_min_coverage"):
@@ -52,6 +56,10 @@ def settings_from_config(config, *, ocr_review_confidence=None):
             raise ValueError(f"video-translation.{key} must be in [0, 1].")
     if settings["color_bin_size"] > 256 or settings["crf"] > 51:
         raise ValueError("color_bin_size must be <=256 and crf <=51.")
+    if (settings["similar_frame_position_percent"] > 100 or settings["similar_frame_count_percent"] > 100
+            or settings["similar_frame_minimum_frames"] != int(settings["similar_frame_minimum_frames"])
+            or settings["similar_frame_parent_position"] != int(settings["similar_frame_parent_position"])):
+        raise ValueError("Similar-frame thresholds must be percentages <=100; frame and parent positions must be integers.")
     if not 1 <= settings["retry_ocr_scale"] <= 4 or settings["max_ocr_retries_per_sample"] > 16:
         raise ValueError("retry_ocr_scale must be in [1, 4]; max_ocr_retries_per_sample must be <=16.")
     return settings
@@ -135,7 +143,7 @@ def group_lines(lines):
             group["bbox"] = [min(box[0], group["bbox"][0]), group["bbox"][1],
                              max(box[2], group["bbox"][2]), box[3]]
     for group in groups:
-        group["raw_text"] = "\n".join(l["text"] for l in group["lines"])
+        group["raw_text"] = "\n".join(l["text"].strip() for l in group["lines"]).strip()
         group["confidence"] = min(l["confidence"] for l in group["lines"])
     return groups
 
@@ -190,8 +198,9 @@ def concatenate_ocr_letters(text, language, frequency, minimum_zipf=2.0):
 
 def review_text(text, language, confidence, settings, frequency, glossary):
     """Suggest limited confusable substitutions; never silently spell-correct."""
+    text = text.strip()
     if text in glossary:
-        return glossary[text], [], [{"from": text, "to": glossary[text], "reason": "glossary"}]
+        return glossary[text].strip(), [], [{"from": text, "to": glossary[text].strip(), "reason": "glossary"}]
     reasons, suggestions = [], []
     if confidence < settings["ocr_review_confidence"]:
         reasons.append("low-confidence")
@@ -239,11 +248,12 @@ def readable_colors(background, palette, minimum):
     return list(background), list(foreground), contrast(background, foreground), fallback
 
 
-def estimate_background(image, polygon, settings):
+def estimate_background(image, polygon, settings, *, pixels=None):
     """Deterministic patches outside polygon corners, then inside if inconsistent."""
     import numpy as np
 
-    pixels = np.asarray(image.convert("RGB"))
+    if pixels is None:
+        pixels = np.asarray(image.convert("RGB"))
     points = np.array(polygon, dtype=float)
     center = points.mean(axis=0)
     height = max(1, (np.linalg.norm(points[3]-points[0]) + np.linalg.norm(points[2]-points[1]))/2)

@@ -56,6 +56,102 @@ class ReviewTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_done_excludes_flagged_and_unclear_tracks_from_needs_review(self):
+        for evidence in ({"review_reasons": ["low-confidence"]},
+                         {"review_reasons": [], "unclear": True}):
+            with self.subTest(evidence=evidence):
+                track = dict(enabled=True, reviewed=False, **evidence)
+                self.assertTrue(needs_review(track))
+                track["done"] = True
+                self.assertFalse(needs_review(track))
+                track["done"] = False
+                self.assertTrue(needs_review(track))
+
+    def test_done_toggle_updates_review_filter_and_survives_reload_and_undo(self):
+        from video_audio_translator.visual_review import ReviewWindow
+        window = ReviewWindow.__new__(ReviewWindow)
+        window.session = ReviewSession(self.path)
+        window.identifier = "text-000001"
+        window.done_var = Mock()
+        window.done_var.get.return_value = True
+        window.refresh_list = Mock()
+        window.toggle_done()
+        self.assertFalse(needs_review(window.session.track(window.identifier)))
+        self.assertFalse(needs_review(ReviewSession(self.path).track(window.identifier)))
+        window.refresh_list.assert_called_once_with(preferred=window.identifier, force=True)
+        window.done_var.get.return_value = False
+        window.toggle_done()
+        self.assertTrue(needs_review(ReviewSession(self.path).track(window.identifier)))
+        window.session.undo()
+        self.assertFalse(needs_review(ReviewSession(self.path).track(window.identifier)))
+
+    def test_needs_review_decisions_only_remove_resolved_rows(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            window = ReviewWindow(root, self.path)
+            window.filter_var.set("Needs review")
+            window.refresh_list(force=True)
+            first, second = window.tree.get_children()
+            window.identifier = first
+            window.show_current()
+            with patch.object(window,"refresh_list",wraps=window.refresh_list) as full, \
+                    patch.object(window.tree,"insert",wraps=window.tree.insert) as insert:
+                window.accept()
+                self.assertEqual(window.tree.get_children(),(second,))
+                self.assertEqual(window.identifier,second)
+                self.assertEqual(window._unresolved_ids,{second})
+                # Ordinary save completion has no new evidence and must not rebuild.
+                saved = copy.deepcopy(window.session.document)
+                changed = window.session.merge_dictionary_results(saved)
+                window.refresh_after_decision(changed,preferred=second)
+                self.assertEqual(window.tree.get_children(),(second,))
+                import queue
+                from types import SimpleNamespace
+                events = queue.Queue()
+                events.put(("saved",1,saved))
+                window.session.save_queue = SimpleNamespace(events=events,
+                    fingerprint=window.session.fingerprint,pending=0,error=None,activity=("idle","Saved"))
+                try:
+                    window.poll_saves()
+                    self.assertEqual(window.tree.get_children(),(second,))
+                finally:
+                    window.session.save_queue = None
+                window.reject()
+                self.assertEqual(window.tree.get_children(),())
+                self.assertEqual(window._unresolved_ids,set())
+                full.assert_not_called()
+                insert.assert_not_called()
+            window.undo()
+            self.assertEqual(window.tree.get_children(),(second,))
+        finally:
+            root.destroy()
+
+    def test_needs_review_bulk_decisions_prune_without_rebuilding(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            window = ReviewWindow(root,self.path)
+            window.filter_var.set("Needs review")
+            window.refresh_list(force=True)
+            window.tree.selection_set(window.tree.get_children())
+            with patch.object(window,"refresh_list",wraps=window.refresh_list) as full:
+                window.bulk_decide("accepted")
+                self.assertEqual(window.tree.get_children(),())
+                full.assert_not_called()
+            # New evidence for an unresolved track still requires normal filtering.
+            window.session.track("text-000001").update(reviewed=False,review_reasons=["low-confidence"])
+            with patch.object(window,"refresh_list",wraps=window.refresh_list) as full:
+                window.refresh_after_decision(["text-000001"])
+                full.assert_called_once()
+            self.assertEqual(window.tree.get_children(),("text-000001",))
+        finally:
+            root.destroy()
+
     def test_delete_excludes_selection_preserves_draft_and_undoes_batch(self):
         import tkinter as tk
         from video_audio_translator.visual_review import ReviewWindow
@@ -718,7 +814,7 @@ class DesktopReviewTests(unittest.TestCase):
             window.translation_editor.delete("1.0", "end")
             window.translation_editor.insert("1.0", "The sun")
             self.assertTrue(window.dirty())
-            with patch("tkinter.messagebox.askyesno", return_value=False):
+            with patch("tkinter.messagebox.askyesnocancel", return_value=None):
                 self.assertFalse(window.discard_allowed())
             window.accept()
             saved = json.loads(self.path.read_text(encoding="utf-8"))["tracks"][0]

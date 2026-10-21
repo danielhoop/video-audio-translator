@@ -15,16 +15,25 @@ def reference_action(track):
 def track_signature(track):
     return (track["text"],track.get("translated_text"),tuple(track["bbox"]),
             track.get("language"),track.get("enabled",True),track.get("reviewed",False),
-            track.get("review_status"),track.get("translation_outdated",False))
+            track.get("review_status"),track.get("translation_outdated",False),track.get("raw_text"))
 
 
-def similar_text_tracks(source_id, tracks, image_size, settings, field="text", include_accepted=False):
-    if field not in ("text","translated_text"):
-        raise ValueError("Choose source text or translation for similarity.")
+def comparison_text(track, field):
+    if field == "raw_text":
+        return track.get("raw_text", track.get("text", "")).strip()
+    if field == "final_text":
+        text = track.get("text")
+        return text.strip() if isinstance(text, str) and text.strip() else track.get("raw_text", "").strip()
+    return track.get(field, "").strip()
+
+
+def similar_text_tracks(source_id, tracks, image_size, settings, field="raw_text", include_accepted=False):
+    if field not in ("text","raw_text","translated_text","final_text"):
+        raise ValueError("Choose source text, translation or final text for similarity.")
     settings = validate_similarity_settings(dict(settings,count_percent=0))
     frames = []
     for track in tracks:
-        text = track.get(field,"")
+        text = comparison_text(track, field)
         frames.append(dict(name=track["id"],timestamp=track["start"],track_ids=[track["id"]],
                            raw_text=text,raw_text_length=len(text),rectangles=[track["bbox"]],image_size=image_size))
     source = next(frame for frame in frames if frame["name"] == source_id)

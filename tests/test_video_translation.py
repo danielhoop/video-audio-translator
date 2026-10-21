@@ -204,6 +204,16 @@ class CoreTests(unittest.TestCase):
         groups = group_lines([line("Guten", 10, 10), line("Tag", 10, 35), line("2026", 200, 10)])
         self.assertEqual(sorted(g["raw_text"] for g in groups), ["2026", "Guten\nTag"])
 
+    def test_ocr_text_is_trimmed_before_storage_and_grouping(self):
+        from video_audio_translator.video_translation import validate_lines
+        lines = [{"text": " \tgalaxy  cluster\n ", "confidence": 0.99,
+                  "polygon": [[10,10],[70,10],[70,30],[10,30]]}]
+        validate_lines(lines, 100, 100)
+        self.assertEqual(lines[0]["text"], "galaxy  cluster")
+        self.assertEqual(group_lines(lines)[0]["raw_text"], "galaxy  cluster")
+        lines[0]["text"] = "  galaxy  cluster  "
+        self.assertEqual(group_lines(lines)[0]["raw_text"], "galaxy  cluster")
+
     def test_cache_ignores_only_torn_tail_and_rejects_identity_or_corruption(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder)/"cache.jsonl"
@@ -386,6 +396,25 @@ class MediaTests(unittest.TestCase):
         report = json.loads(destination.with_suffix(".render.json").read_text())
         self.assertTrue(report["tracks"][0]["rendered"])
 
+    def test_real_renderer_samples_changing_frame_background(self):
+        from video_audio_translator.visual_render import preflight_render, render_video
+        self.create_media(audio_tracks=0)
+        document = self.document()
+        track = document["tracks"][0]
+        track.update(sample_background=True, end=4)
+        track["style"]["background"] = [255, 0, 0]
+        destination = self.root / "sampled.mp4"
+        preflight_render(self.args, self.media, DEFAULTS)
+        render_video(self.args, self.media, destination, document, DEFAULTS)
+        with av.open(str(destination)) as container:
+            images = [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
+        for index, expected in ((10, 25), (90, 240)):
+            self.assertTrue(np.all(np.abs(images[index][55, 29].astype(int) - expected) < 15))
+        self.assertLess(images[90][60:98, 32:210].min(), 80)
+        self.assertEqual(track["style"]["background"], [255, 0, 0])
+        report = json.loads(destination.with_suffix(".render.json").read_text())
+        self.assertEqual(report["tracks"][0]["background_sampling"], "per-frame")
+
     def test_render_only_does_not_initialize_ocr_or_translation(self):
         self.create_media(audio_tracks=0)
         document = self.document()
@@ -399,19 +428,44 @@ class MediaTests(unittest.TestCase):
             setup.assert_not_called()
         self.assertTrue(self.args.output.is_file())
 
-    def test_outdated_translation_is_not_rendered_even_after_source_acceptance(self):
+    def test_retained_outdated_translation_is_rendered_after_source_acceptance(self):
         from video_audio_translator.visual_render import preflight_render, render_video
         self.create_media(audio_tracks=0)
         document = self.document()
         document['tracks'][0]['translation_outdated'] = True
+        document['tracks'][0]['translation_status'] = 'needs-translation'
         destination = self.root / 'outdated.mp4'
         preflight_render(self.args, self.media, DEFAULTS)
-        with patch('video_audio_translator.visual_render.make_patch') as make_patch:
+        from video_audio_translator.visual_render import make_patch
+        with patch('video_audio_translator.visual_render.make_patch', wraps=make_patch) as draw:
             render_video(self.args, self.media, destination, document, DEFAULTS)
-            make_patch.assert_not_called()
+            draw.assert_called_once()
         report = json.loads(destination.with_suffix('.render.json').read_text(encoding='utf-8'))
-        self.assertFalse(report['tracks'][0]['rendered'])
-        self.assertIn('outdated', report['tracks'][0]['reason'])
+        self.assertTrue(report['tracks'][0]['rendered'])
+        self.assertTrue(document['tracks'][0]['translation_outdated'])
+
+    def test_overlap_does_not_suppress_video_overlay_during_feature_test(self):
+        from video_audio_translator.visual_render import preflight_render, render_video
+        self.create_media(audio_tracks=0)
+        document = self.document()
+        track = document["tracks"][0]
+        track["style"]["background"] = [200, 20, 20]
+        blocker = copy.deepcopy(track)
+        blocker.update(id="later-block", start=1, end=2, enabled=False)
+        document["tracks"].append(blocker)
+        destination = self.root / "partial-overlap.mp4"
+        preflight_render(self.args, self.media, DEFAULTS)
+        render_video(self.args, self.media, destination, document, DEFAULTS)
+        with av.open(str(destination)) as container:
+            images = [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
+        for index in (12, 37, 62):
+            pixel = images[index][55, 29]
+            self.assertGreater(int(pixel[0]), 130)
+            self.assertLess(int(pixel[1]), 100)
+        report = json.loads(destination.with_suffix(".render.json").read_text())
+        rendered = report["tracks"][0]
+        self.assertTrue(rendered["rendered"])
+        self.assertNotIn("blocked_intervals", rendered)
 
     def test_analyze_static_track_merges_samples_and_stops_at_scene_cut(self):
         self.create_media(audio_tracks=0)
@@ -681,7 +735,9 @@ class MediaTests(unittest.TestCase):
             self.assertEqual([t["text"] for t in doc["tracks"]],["8","©","Sonne"])
             self.assertGreater(doc["processing"]["stats"]["discarded_short_blocks"],0)
             self.assertEqual(doc["processing"]["stats"]["crop_retries"],0)
-            self.assertEqual(len(list(path.with_suffix(".review").glob("text-*.png"))),3)
+            self.assertEqual(len(list(path.with_suffix(".review").glob("t-*.png"))),3)
+            self.assertTrue(list(path.with_suffix(".review").glob("f-*.jpg")))
+            self.assertTrue(all(track["id"].startswith("t-") for track in doc["tracks"]))
             for track in doc["tracks"]:
                 self.assertTrue(Path(track["review_crop"]).is_file())
                 self.assertTrue(Path(track["review_image"]).is_file())

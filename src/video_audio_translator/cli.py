@@ -95,6 +95,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--secondary-source-language", help="Optional second OCR source language; choose the more plausible dictionary reading per block.")
     visual.add_argument("--target-language", help="Required when translating or rendering.")
     visual.add_argument("--video-translation-interval", type=float, default=1.0, help="Seconds between OCR samples (default: 1).")
+    visual.add_argument("--similar-frame-parent-position", type=int,
+                        help="1-based member to choose as parent in each rectangle-similarity group; default from video-translation settings (2).")
     visual.add_argument("--ocr-backend", help="Registered OCR adapter; default from config.json.")
     visual.add_argument("--ocr-model-path", type=Path)
     visual.add_argument("--ocr-backend-option", action="append", default=[], metavar="KEY=VALUE")
@@ -121,6 +123,16 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     visual.add_argument("--verbose", action="store_true")
     add_dependency_arguments(visual)
+    group_frames = commands.add_parser("group-similar-frames", help="Group repeated OCR frames by rectangle geometry for parent/child review.")
+    group_frames.add_argument("--input", type=Path, required=True, help="OCR or translated visual JSON to update.")
+    group_frames.add_argument("--output", type=Path, help="Output JSON; defaults to updating --input after overwrite approval.")
+    group_frames.add_argument("--lookahead-seconds", type=float, help="Lookahead window; default from video-translation config (60).")
+    group_frames.add_argument("--minimum-frames", type=int, help="Minimum following frames to compare; default from config (60).")
+    group_frames.add_argument("--parent-position", type=int, help="1-based member of each similar group to choose as parent; default from config (2).")
+    group_frames.add_argument("--position-threshold", type=float, help="Rectangle corner threshold percent; default from config (3).")
+    group_frames.add_argument("--count-threshold", type=float, help="Rectangle count difference percent; default from config (20).")
+    group_frames.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    group_frames.add_argument("--verbose", action="store_true")
     validate_config = commands.add_parser("validate-config", help="Validate backends, models, language routing and command defaults.")
     validate_config.add_argument("--config", dest="config_path", type=Path,
                                  help="Application configuration JSON (default: packaged config.json).")
@@ -358,6 +370,10 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         from .video_translation import run_video_translation
 
         return run_video_translation(args)
+    if args.command == "group-similar-frames":
+        from .video_translation import run_group_similar_frames
+
+        return run_group_similar_frames(args)
     if args.command == "prepare-speech":
         from .pronunciation import run_prepare_speech
 
@@ -640,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("prepare-speech requires --input PATH.")
         if args.command == "synthesize" and "--pronunciation-map" not in supplied:
             args.pronunciation_map = None
-        if args.command not in ("review-video-text", "translate-video-text", "translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
+        if args.command not in ("review-video-text", "translate-video-text", "group-similar-frames", "translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         return run(args, parser)
     except OperationCancelled as error:

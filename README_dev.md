@@ -1030,8 +1030,10 @@ including explicitly accepted low-dictionary-coverage rows.
 `visual_frame_text.update_frame_text_lengths` builds a separate top-level
 `frame_text_lengths` version-1 snapshot keyed by sample filename. Each frame records
 `source_text_length` and `translation_text_length`: enabled regions only, duplicate
-labels retained, Unicode code points plus newline separators, and outdated/pending
-targets excluded. Recompute after queued translations/edits/decisions/transfers/undo
+labels retained, Unicode code points plus newline separators, and pending targets
+excluded. Retained outdated targets are included, matching preview/export behavior;
+the snapshot records `exclude_outdated_translations: false`.
+Recompute after queued translations/edits/decisions/transfers/undo
 and before OCR/translation publication. Original `frame_ocr.raw_text` and
 `raw_text_length` remain immutable and solely drive Levenshtein matching. Queue
 results merge length snapshots only when current text/enabled/request signatures
@@ -1147,6 +1149,33 @@ path; the main refresh updates both windows, including after undo. Reopening a J
 closes the old frame browser. Missing images leave rows/counts available and show
 an unavailable-image message rather than triggering extraction or inference.
 
+Optional **Show final text** previews in both review windows use
+`visual_review_render.FinalTextPreview`. A single background worker per window
+keeps only the latest pending request; generation checks discard stale results
+after navigation, checkbox changes or window closure. Export and preview share
+`track_render_reason`, `make_patch` and time-aware overlap detection. For the
+current feature test, `visual_render.BLOCK_OVERLAPPING_TEXT = False` bypasses
+overlap checks in both paths. Export retains each eligible track's full lifetime;
+overlapping rectangles do not produce skipped intervals or preview errors.
+The time-aware implementation remains available behind that flag.
+Text patches are
+cached by content, geometry, style, font and render settings, bounded to 64 entries
+and 32 MiB per window. Only the displayed context image is composited; thumbnails
+and JSON are untouched. Rendering uses current application render settings and
+saved track values, preserves sample scaling, and makes enlarged previews use the
+same composited image. Cached annotated sample outlines may remain visible.
+
+Both windows share the owner's BooleanVars for Show final text and Hide children.
+Checkbox commands save both booleans under `processing.visual_review.show_final_text`
+and `.hide_children` through `ReviewSession.save_view_settings`, then refresh the
+affected previews/tables. Session installation restores saved values with current
+memory values as defaults for older files. Preference saves use the ordered queue
+without adding decision undo entries; metadata undo preserves the current view
+preferences. Explicit frame navigation reveals its target without changing Hide
+children; a manual checkbox change clears that temporary target. Frame rows show
+`[child]` and leave the parent identifier in the Family column; parent markers
+also use lowercase.
+
 New OCR exports persist `frame_ocr` version 1 for subsequent similarity review.
 Every sampled frame (including reused and empty samples) has an id, timestamp,
 source PTS/time_base and image path (null when no new context image was saved).
@@ -1224,8 +1253,10 @@ checked before staging and immediately before replacement. Optimistic conflict
 detection preserves edits from another process. Failed background saves retain
 pending edits in memory and expose Retry save / Save copy to a new JSON filename.
 A source-text/language edit retains translated text with
-`translation_outdated: true` and `translation_status: needs-translation`. Rendering
-skips it until retranslation or explicit acceptance of the translation clears the flag. Review
+`translation_outdated: true` and `translation_status: needs-translation`. Preview
+and export render that saved target when the user keeps it; the flag remains as
+an editing notice until retranslation or target acceptance. Active queued requests
+still suppress pending target text. Review
 modifies only the chosen JSON; source changes are applied to downstream artifacts
 by rerunning translation with OCR skipped, and target-only changes by skipping
 both OCR and translation. Rerunning OCR regenerates its review decisions.
@@ -1258,10 +1289,15 @@ The foreground palette is ranked by sRGB relative-luminance contrast. If the
 palette cannot meet minimum_contrast, black/white is used; if necessary, the box
 itself becomes black with white text. Rendering rechecks saved colors, including
 manually edited JSON. Actual RGB colors/contrast and fallback are recorded in the
-render report. Style is fixed per interval to avoid flicker. The background estimate
+render report. Ordinary OCR tracks use a fixed style per interval. Child propagation
+and full-layout copies set `sample_background: true`: preview and export sample
+each actual picture before any overlays, using the track polygon (scaled for previews).
+Export caches patches by track and sampled colors, bounded to 64 entries/32 MiB.
+This also handles newly created regions and continuous tracks shared between frames.
+The background estimate
 is a heuristic, not an inpainting/masking model; uncertainty does not prevent
 drawing the opaque box. Do not treat corner agreement as proof of a uniform
-interior. Patches that overlap another active label are rejected during layout.
+interior. Overlapping patches are currently allowed during the feature test.
 
 Layout first tries wrapping at progressively smaller font sizes in the padded
 source box. If none fits, fallback keeps exactly `minimum_font_size` and enlarges
@@ -1352,6 +1388,16 @@ transaction/save path; exclusions and navigation do not edit the document. Windo
 geometry/state is held on the owning ReviewWindow for that session. Image double
 click cancels the pending single-click toggle and opens a resizable preview.
 
+The grid's footer has a transfer-mode combobox and a drawn cog icon. The combobox
+updates mode/caption without regenerating tiles. The cog opens TransferDialog in
+grid settings mode, pinned to the grid's frozen source instead of browser focus.
+Closing via Apply, Close, Escape or the window manager validates the latest controls,
+waits for the matching search generation, saves frame/region thresholds, and updates
+the existing grid. Ordered candidate names determine whether the filter result changed;
+only then prune invisible selections, reset position to zero and regenerate tiles.
+Unchanged results retain page and selections, including region-matching-only edits.
+Invalid controls keep settings open for correction; stale search generations are ignored.
+
 Default narration paths are `<transcript-stem>.voices.m4a` and matching JSON,
 with `.preview` appended for previews and `.clips/` for cached passages. Voice and
 model names remain in reports rather than generated path names. Explicit output
@@ -1385,6 +1431,24 @@ Invalid regex leaves the current table/selection/editors untouched and reports t
 error in status. Frame-to-text navigation resets pattern flags before setting the
 literal frame query. Search options remain session-local and never edit JSON.
 
+
+Similar-frame parent groups
+---------------------------
+After OCR, `visual_frame_similarity.group_similar_frames` compares each eligible
+sample to later frames in a lookahead window using `similar_rectangle_frames` only.
+It checks at least the configured number of following samples, extending beyond
+the time window when needed. Defaults are 60 seconds, 60 samples, 3% normalized
+corner difference, 20% rectangle-count tolerance and the second matching sample
+as parent. The group is stored in `processing.visual_review.similar_frame_groups`
+and copied to translated JSON. `group-similar-frames` rebuilds these groups on an
+existing JSON with command-line overrides.
+
+The review UIs hide child-only samples by default. Parent edits copy review/text/
+layout fields to geometrically paired child regions in the same undoable save;
+dictionary evidence is recalculated by the save queue. Parent promotion and group
+release are metadata saves and can be undone. The complete-frame browser confirms
+only when releasing all children.
+
 The grid's Accept all shown button only checks pending candidates on the current
 page, preserving selections elsewhere; it performs no transfer or save. Accept
 selected and close passes close_on_success to the shared batch acceptance path,
@@ -1416,15 +1480,46 @@ background preparation, rebase retries, and synchronous application. Transfer
 history records the chosen pairing settings. Raw OCR and target timing survive;
 position-only pairing can transfer exclusion to differently recognized text.
 
-In Review complete frames, right-clicking a selected row preserves the existing
+In Review frames, right-clicking a selected row preserves the existing
 multi-selection. The rejection menu label switches between this frame and
 selected frames, and the existing reject path deduplicates all selected frame
-track IDs into one confirmed, undoable batch. Right-clicking an unselected row
+track IDs into one immediate, undoable batch without a rejection confirmation.
+The main review's frame rejection follows the same rule. The frame browser's
+Undo last save button, immediately left of Close, invokes the shared session undo.
+Original batch snapshots take precedence over propagation snapshots for tracks
+included explicitly and also reached through parent-to-child propagation.
+Right-clicking an unselected row
 selects it alone. The similar-frame transfer source remains the focused row.
 
+Both review lists use `nearest_visible_item` to retain focus after filtering or
+choose the closest visible predecessor, falling forward only when no earlier row
+remains. Text refresh reuses its existing full sorted track order; frame refresh
+uses its existing frame order. Incremental Needs review pruning uses the previous
+visible order and keeps the existing no-rebuild path. A replacement focus is
+selected and scrolled into view, including when other previously selected rows
+remain visible.
+Both lists also use `bind_table_range_selection` for anchored Shift+Up/Down and
+Home/End selection. Plain clicks/arrows reset the anchor; reversing Shift-arrow
+direction contracts the range and crossing the anchor extends it on the other
+side. Widget bindings return break to prevent the native class binding from
+replacing the extended selection. Tests exercise actual Tk key events in both GUIs.
+Frame refresh reveals the retained selection by default, including after saves
+and both Hide children transitions. Saving editor values without a table refresh
+also reveals the selected rows without refiltering. Unsaved-edit guards ask
+Save edits before continuing? with Yes/No/Cancel: Yes uses the ordered save path
+without changing the action's target, No resets the editors, Cancel stops the
+action. A successful save updates the editor baseline to avoid repeated prompts;
+close waits for the queued save as usual.
+
 FrameReviewWindow's selected-frame copy mode freezes the focused source regions
-and rectangle matching settings, then applies `replace_layout` to the selected
-destinations, excluding the source. It reuses the existing transfer preparation,
+and rectangle matching settings, then applies the chosen `MODES` transfer mode to
+the selected destinations, excluding the source. Its mode dropdown appears beside
+Cancel copy only during copy mode. `processing.visual_review.frame_transfer_mode`
+stores one per-JSON default shared by selected copying, TransferDialog and the
+similar-frame review grid. Without a saved preference, both copy actions use
+`matched_keep`. Selected-copy and grid dropdown changes save the preference;
+TransferDialog saves it atomically with its search settings on Apply/review.
+The selected dropdown is disabled during asynchronous transfers. It reuses the existing transfer preparation,
 ordered save queue and batch undo. Copy controls remain available after errors
 for retry; successful application or Cancel clears the session-only mode.
 Fully accepted frames use the same light green row background as okay text rows.
@@ -1434,19 +1529,65 @@ During copy mode, the frozen source instead uses a yellow row background and a
 
 Similar-text acceptance review
 ------------------------------
+Manual family selection freezes `(session, parent_frame)` independently of focus.
+The parent uses the yellow highlight and `[FAMILY PARENT]` marker; **Declare
+children** and **Cancel family selection** appear only during that mode. Copy and
+family selection cancel one another. `ReviewSession.declare_frame_children` expands
+selected parent families, retains the destination's children, detaches reassigned
+members from old groups, and saves disjoint flattened groups through
+`update_similar_frame_groups(sync_parent=...)` as one transaction. Declaration also
+runs `propagate_parent_edits` scoped to that parent and all its children using
+`child_track_matching`; matching tracks receive text/translation, inclusion/review
+and Done fields plus geometry. Child sampled style is retained independently of
+the parent, including background, foreground and background-estimation metadata.
+Full-layout transfers into existing grouped-child tracks retain their stored styles too;
+both operations enable per-picture sampling for rendering. Full-layout copying also
+enables it on new regions and shared tracks. Unmatched tracks retain their attributes.
+Metadata and original child track snapshots share one undo entry and publication.
+Only touched tracks are detached, even with synchronous saves, so failures restore
+both grouping and track attributes. Propagation reuses a track index across children.
+Failed saves
+keep the selection mode available for retry. **Set as parent within family**
+continues to promote a child within its existing family.
+
+Explicit main-review frame navigation passes the resolved context frame to
+FrameReviewWindow.focus_frame. It clears browser search/family/similarity filters
+and reveals the requested child without changing the shared Hide children preference. The
+frame-transfer shortcut uses this same route without a second table rebuild;
+it opens TransferDialog only when the requested frame exists and has focus.
+
+In the main Needs review filter, single/bulk acceptance and rejection prune resolved
+rows (including propagated child edits) without rebuilding/sorting the table. Save
+completion merges evidence and reports changed track IDs; unchanged saves skip table
+refresh. New unresolved evidence, filter/search changes, undo and other views retain
+the full filtering path. The unresolved-ID set is initialized by full refresh and
+updated when resolved rows are removed.
+
 The main text context menu's Text -> similar text(s) opens TextSimilarityReview.
-visual_text_similarity adapts current stored source/target strings and one track
-bbox per item to the existing combined frame-metric functions; it does not reuse
-immutable raw-frame OCR. Rectangle count tolerance is zero because each item has
+visual_text_similarity adapts track strings and one track bbox per item to the
+existing combined frame-metric functions. Source text compares the track's original
+`raw_text` (falling back to `text` for legacy tracks); Translation uses `translated_text`.
+All comparison strings strip leading/trailing whitespace. OCR line validation trims
+fresh and cached recognition results before grouping and export; grouping also trims
+line boundaries, preserving internal spacing and line breaks.
+Rectangle count tolerance is zero because each item has
 one rectangle. The reference is included if eligible. Default metrics are text
 only, position/text 3%, length 20%. Searches snapshot tracks and run in daemon
 workers; generations discard stale results, and Tk alone updates widgets.
 Threshold preferences live on the owning ReviewWindow for the session.
 
-Already accepted tracks are filtered out by default. Include already accepted
+The last comparison option, Final text, resolves each track's current source `text`
+with a `raw_text` fallback for missing/blank source text; translations are never used
+for this option. The same resolver supplies search and result-table text. Apply maps
+this comparison mode to source decisions. Opening the dialog flushes current editor
+changes through the normal save queue before taking its reference snapshot.
+
+Include already accepted defaults to true and its Boolean choice is stored on the
+owning ReviewWindow immediately, so reopening the dialog restores both on/off choices
+for the app session. Include already accepted
 puts them on the left, never initially on the right. The right side is only staged
 choices, and switching the filter off prunes any accepted choices/signatures.
-Per-track saved status remains visible. Double-click, Return, context menus and
+Per-track saved status remains visible. Single-click (mouse release), Return, context menus and
 multi-selection move choices without saving. Decisions survive changes to metrics;
 right-hand choices no longer matching stay visible until removed. Source/target
 field selection is disabled while choices are staged.

@@ -1,0 +1,202 @@
+"""Final-text previews reuse export rules and discard obsolete navigation results."""
+
+import copy
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from test_visual_transfer import fixture
+from video_audio_translator.visual_review_render import FinalTextPreview
+from video_audio_translator.visual_render import make_patch, resolve_font, patch_render_intervals
+from video_audio_translator.visual_text import DEFAULTS
+from types import SimpleNamespace
+
+
+class PreviewRenderTests(unittest.TestCase):
+    def setUp(self):
+        self.preview = FinalTextPreview.__new__(FinalTextPreview)
+        from collections import OrderedDict
+        self.preview.cache = OrderedDict()
+        self.preview.cache_bytes = 0
+        self.data = fixture()
+        for track in self.data["tracks"]:
+            track["translated_text"] = "Sun"
+        self.image = Image.new("RGB", (500, 200), "white")
+
+    def render(self, tracks=None, timestamp=0):
+        return self.preview._render(self.image, tracks or self.data["tracks"],
+                                    self.image.size, DEFAULTS, "sample-000001.jpg", timestamp)
+
+    def test_pixels_match_export_patch_and_cache_invalidates_after_edit(self):
+        track = self.data["tracks"][0]
+        expected = self.image.copy()
+        font = resolve_font(SimpleNamespace(font=None), DEFAULTS)
+        patch_image, position, _ = make_patch(track, expected.size, font, DEFAULTS)
+        expected.paste(patch_image, position)
+        image, _ = self.render()
+        self.assertEqual(image.tobytes(), expected.tobytes())
+        with patch("video_audio_translator.visual_render.make_patch", wraps=make_patch) as draw:
+            self.render()
+            draw.assert_not_called()
+            track["translated_text"] = "Moon"
+            self.assertNotEqual(self.render()[0].tobytes(), image.tobytes())
+            draw.assert_called_once()
+
+    def test_per_frame_sampling_uses_original_pixels_and_keeps_saved_style(self):
+        track = dict(self.data["tracks"][0], sample_background=True)
+        original = copy.deepcopy(track)
+        for color in ((25, 25, 25), (240, 240, 240)):
+            self.image = Image.new("RGB", (500, 200), color)
+            rendered, note = self.render([track])
+            self.assertNotIn("Unrendered", note)
+            self.assertEqual(rendered.getpixel((10, 20)), color)
+            self.assertNotEqual(rendered.tobytes(), self.image.tobytes())
+        self.assertEqual(track, original)
+
+    def test_excluded_pending_and_wrong_time_keep_original_pixels(self):
+        for change in ({"enabled": False},
+                       {"_translation_request": "pending"}, {"translated_text": ""},
+                       {"translation_status": "already-target-language"},
+                       {"reviewed": False, "review_reasons": ["low-confidence"]}):
+            with self.subTest(change=change):
+                track = dict(self.data["tracks"][0], **change)
+                image, _ = self.render([track])
+                self.assertEqual(image.tobytes(), self.image.tobytes())
+        image, _ = self.render([self.data["tracks"][0]], timestamp=2)
+        self.assertEqual(image.tobytes(), self.image.tobytes())
+
+    def test_retained_outdated_translation_is_rendered_without_clearing_its_flag(self):
+        track = dict(self.data["tracks"][0], translation_outdated=True, translation_status="needs-translation")
+        expected, _ = self.render([self.data["tracks"][0]])
+        image, note = self.render([track])
+        self.assertEqual(image.tobytes(), expected.tobytes())
+        self.assertNotEqual(image.tobytes(), self.image.tobytes())
+        self.assertNotIn("Unrendered", note)
+        self.assertTrue(track["translation_outdated"])
+
+    @patch("video_audio_translator.visual_render.BLOCK_OVERLAPPING_TEXT", True)
+    def test_overlap_keeps_original_and_explains_skipped_text(self):
+        other = dict(self.data["tracks"][0], id="overlapping", enabled=False)
+        image, note = self.render([self.data["tracks"][0], other])
+        self.assertEqual(image.tobytes(), self.image.tobytes())
+        self.assertIn("cover another text block", note)
+
+    @patch("video_audio_translator.visual_render.BLOCK_OVERLAPPING_TEXT", True)
+    def test_future_blocker_does_not_hide_preview_before_it_appears(self):
+        track = dict(self.data["tracks"][0], end=3)
+        blocker = dict(track, id="later-block", start=2, enabled=False)
+        before, note = self.render([track, blocker], timestamp=0)
+        self.assertNotEqual(before.tobytes(), self.image.tobytes())
+        self.assertNotIn("Unrendered", note)
+        during, note = self.render([track, blocker], timestamp=2)
+        self.assertEqual(during.tobytes(), self.image.tobytes())
+        self.assertIn("later-block", note)
+        # Returning to an earlier frame must recheck time even with a cached patch.
+        returned, note = self.render([track, blocker], timestamp=1)
+        self.assertEqual(returned.tobytes(), before.tobytes())
+        self.assertNotIn("Unrendered", note)
+
+    @patch("video_audio_translator.visual_render.BLOCK_OVERLAPPING_TEXT", True)
+    def test_overlap_intervals_merge_and_keep_safe_parts_of_track(self):
+        track = dict(self.data["tracks"][0], end=8)
+        blockers = [dict(track, id=f"block-{i}", start=start, end=end)
+                    for i, (start, end) in enumerate(((1, 2), (1.5, 3), (4, 5), (8, 9)))]
+        allowed, blocked = patch_render_intervals(track, {"bbox": track["bbox"]}, [track, *blockers])
+        self.assertEqual(allowed, [(0, 1), (3, 4), (5, 8)])
+        self.assertEqual({block["track_id"] for block in blocked}, {"block-0", "block-1", "block-2"})
+
+    def test_overlap_blocking_is_disabled_for_preview_and_export_by_default(self):
+        track = dict(self.data["tracks"][0], end=3)
+        other = dict(track, id="overlapping", enabled=False)
+        expected, _ = self.render([track])
+        actual, note = self.render([track, other])
+        self.assertEqual(actual.tobytes(), expected.tobytes())
+        self.assertNotIn("Unrendered", note)
+        allowed, blocked = patch_render_intervals(track, {"bbox": track["bbox"]}, [track, other])
+        self.assertEqual(allowed, [(0, 3)])
+        self.assertEqual(blocked, [])
+
+
+class PreviewWindowTests(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        try:
+            self.root = tk.Tk()
+            self.root.withdraw()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+        self.addCleanup(self.root.destroy)
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
+        self.assertTrue(condition())
+
+    def test_navigation_discards_running_and_superseded_requests(self):
+        preview = FinalTextPreview(self.root, {})
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls, results = [], []
+
+        def render(image, tracks, dimensions, settings, name, timestamp):
+            calls.append(name)
+            if name == "first":
+                started.set()
+                release.wait(5)
+            return image, name
+
+        preview._render = render
+        data = fixture()
+        image = Image.new("RGB", (500, 200))
+        for name in ("first", "second", "latest"):
+            preview.request(image, data, name, 0, lambda image, note: results.append(note))
+            if name == "first":
+                self.assertTrue(started.wait(2))
+        release.set()
+        self.wait_until(lambda: bool(results))
+        self.assertEqual(calls, ["first", "latest"])
+        self.assertEqual(results, ["latest"])
+
+    def test_both_windows_toggle_preview_without_discarding_editor_changes(self):
+        from video_audio_translator.visual_review import ReviewWindow
+        with tempfile.TemporaryDirectory() as folder:
+            data = fixture()
+            data.update(stage="translated", target_language="en")
+            for track in data["tracks"]:
+                track["translated_text"] = "Sun"
+            path = Path(folder) / "visual.en.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            for index in (1, 2):
+                Image.new("RGB", (500, 200), "white").save(Path(folder) / f"sample-{index:06d}.jpg")
+            owner = ReviewWindow(self.root, path, review_directory=folder)
+            owner.filter_var.set("All")
+            owner.refresh_list(force=True)
+            owner.open_frames()
+            browser = owner._frame_browser
+            self.assertFalse(owner.show_final_text.get())
+            self.assertFalse(browser.show_final_text.get())
+            owner.editor.insert("end", " unsaved")
+            edited = owner.editor.get("1.0", "end-1c")
+            before = copy.deepcopy(owner.session.document)
+            for window, toggle in ((owner, owner.update_final_text_preview), (browser, browser.show_frame)):
+                window.show_final_text.set(True)
+                toggle()
+                self.wait_until(lambda: window.final_text_preview.future is None)
+                self.assertIn("Final text preview", (owner.context_caption if window is owner else browser.caption).cget("text"))
+                window.show_final_text.set(False)
+                toggle()
+            self.assertEqual(owner.editor.get("1.0", "end-1c"), edited)
+            self.assertEqual(owner.session.document, before)
+            browser.window.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

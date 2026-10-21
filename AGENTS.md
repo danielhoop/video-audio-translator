@@ -283,8 +283,10 @@
   Normal GUI persistence uses an ordered background queue with immutable snapshots,
   atomic publication and external-file fingerprint protection. Retain failed edits
   and backups; wait for pending saves on close/switch. Source edits retain target
-  text with translation_outdated until retranslation or target acceptance; never
-  render outdated text. See docs/dictionary_inventory.md for configured languages,
+  text with translation_outdated until retranslation or target acceptance; render
+  the retained target when the user keeps it, preserving the outdated notice.
+  Active queued translation requests still suppress pending targets.
+  See docs/dictionary_inventory.md for configured languages,
   available transcription dictionary candidates and Chinese segmentation limits.
   Accepting source text in a translated visual JSON queues fresh translation with
   its recorded backend; target edits keep the user's wording. Manual translation
@@ -298,8 +300,8 @@
   explanations during startup/translation; ordinary saves use text status only.
   Table rows needing attention are black and okay rows dark green. Recalculate
   separate frame_text_lengths for enabled source/current target regions after
-  edits, translation, frame transfers, rejection and undo; exclude outdated/pending
-  target text. Preserve original frame_ocr raw strings/lengths for similarity.
+  edits, translation, frame transfers, rejection and undo; include retained outdated
+  targets and exclude pending target text. Preserve original frame_ocr raw strings/lengths for similarity.
   Show Incl. and Short columns and a selected-item Included checkbox. Short uses
   saved OCR minimum letter/digit count, independent of confidence/inclusion; keep
   automatic_discard history when users explicitly include a short region. Toggling
@@ -789,10 +791,10 @@
 - Text -> similar text(s) in the main review context menu searches individual
   current text tracks with rectangle/text similarity, adjustable position,
   Levenshtein and length thresholds, And/Or, and optional translation comparison.
-  Two lists stage choices; double-click/Enter and Accept/Remove context actions
+  Two lists stage choices; single-click/Enter and Accept/Remove context actions
   support multiple rows. Apply uses stored text, normal acceptance/translation,
-  ordered saves and one-batch undo; Cancel saves nothing. Already accepted items
-  are hidden by default and unaffected. Include already accepted puts them on the
+  ordered saves and one-batch undo; Cancel saves nothing. Include already accepted
+  defaults on and remembers the user's on/off choice for the app session. It puts them on the
   left initially, never the right; turning it off removes their staged choices.
   Removing a choice never revokes a saved acceptance. Keep staged choices visible
   across metric changes and guard against stale text/session snapshots on Apply.
@@ -803,3 +805,22 @@
   reference during rejection propagation. Skip already rejected no-ops; preserve
   text/timing and hidden accepted items. Rejection never queues translation.
   Validate the frozen reference signature on Apply even if it was not selected.
+
+- OCR automatically groups frames within the configured lookahead when normalized
+  rectangle similarity matches, using rectangle geometry only. Compare at least
+  the configured sample count, extending past the time window when needed. The
+  1-based configured member position selects the parent (default second); all
+  other group members, including the first sampled frame, are children. Persist
+  groups in processing.visual_review.similar_frame_groups and retain them through
+  translation. group-similar-frames rebuilds groups for an existing visual JSON
+  with custom time/sample/position/count thresholds and parent position.
+  Hide similar/children is on by default in both review tables. Parent text,
+  translation, review and geometry edits propagate to matched child regions in the
+  same undoable save. Retain existing children's own sampled background/foreground
+  style as a baseline during propagation and full-layout copying into child frames.
+  Set sample_background for propagated children and all full-layout destinations;
+  preview/export resample each picture before overlays, including shared tracks.
+  Future OCR generates f-###### frame IDs/JPEGs and t-###### text IDs/PNG crops;
+  preserve support and overwrite protections for legacy sample-/text- files.
+  Complete-frame right-click can promote a child or release it
+  without confirmation; releasing all children from a parent requires confirmation.

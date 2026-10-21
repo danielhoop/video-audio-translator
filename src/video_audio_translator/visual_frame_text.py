@@ -13,8 +13,7 @@ def current_frame_lengths(tracks):
     enabled = [track for track in tracks if track.get("enabled", True)]
     source = [track["text"] for track in enabled if track.get("text")]
     target = [track["translated_text"] for track in enabled
-              if track.get("translated_text") and not track.get("translation_outdated")
-              and not track.get("_translation_request")]
+              if track.get("translated_text") and not track.get("_translation_request")]
     length = lambda texts: sum(map(len, texts)) + max(0, len(texts) - 1)
     return {"source_text_length": length(source), "translation_text_length": length(target)}
 
@@ -33,4 +32,4 @@ def update_frame_text_lengths(document):
                                                 if identifier in tracks)
               for frame in frames_for_transfer(document)}
     return dict(document, frame_text_lengths={"version": 1, "separator": "\n", "enabled_only": True,
-                                             "exclude_outdated_translations": True, "frames": frames})
+                                             "exclude_outdated_translations": False, "frames": frames})

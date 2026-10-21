@@ -8,6 +8,7 @@ class ReviewTranslations:
         self.config_path, self.auto_install = config_path, auto_install
         self.completed = {}
         self.reported = set()
+        self.backends = {}
 
     def apply(self, document, progress=None):
         from .visual_retranslation import translate_again
@@ -28,7 +29,8 @@ class ReviewTranslations:
                     if report:
                         report("Preparing the recorded translation backend…")
                     translated, provenance = translate_again(document, track["text"], language,
-                                                              self.config_path, self.auto_install, progress=report)
+                                                              self.config_path, self.auto_install, progress=report,
+                                                              backend_cache=self.backends)
                     self.completed[key] = (translated, provenance, None, datetime.now(timezone.utc).isoformat())
                 except BaseException as error:
                     self.completed[key] = (None, None, str(error), datetime.now(timezone.utc).isoformat())

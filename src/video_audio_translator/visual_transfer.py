@@ -13,13 +13,23 @@ MODES = {
     "replace_layout": "Transfer everything 1:1, including rectangle positions",
 }
 
-TEXT_FIELDS = ("text", "translated_text", "translation_status", "translation_outdated", "language", "enabled", "reviewed",
+
+def frame_transfer_mode(document):
+    """Shared per-JSON default for similar-frame and selected-frame copying."""
+    value = document.get("processing", {}).get("visual_review", {}).get("frame_transfer_mode")
+    return value if isinstance(value, str) and value in MODES else next(iter(MODES))
+
+TEXT_FIELDS = ("text", "translated_text", "translation_status", "translation_outdated", "language", "enabled", "reviewed", "done",
                "review_status", "review_reasons", "unclear", "_translation_request", "review_translation_error")
 LAYOUT_FIELDS = ("bbox", "polygon", "rotation", "line_count", "style")
 
 
-def transfer_changes(source, target, mode):
+def transfer_changes(source, target, mode, *, preserve_style=False):
+    if mode == "replace_layout" and not target.get("sample_background", False):
+        return True
     keys = TEXT_FIELDS + (LAYOUT_FIELDS if mode == "replace_layout" else ())
+    if preserve_style:
+        keys = tuple(key for key in keys if key != "style")
     return any((key in source) != (key in target) or source.get(key) != target.get(key) for key in keys)
 
 
@@ -27,8 +37,8 @@ def basename(path):
     return str(path).replace("\\", "/").rsplit("/", 1)[-1]
 
 
-def frame_regions(document, frame):
-    tracks = {track["id"]: track for track in document["tracks"]}
+def frame_regions(document, frame, *, tracks_by_id=None):
+    tracks = tracks_by_id if tracks_by_id is not None else {track["id"]: track for track in document["tracks"]}
     result = []
     for identifier in frame["track_ids"]:
         if identifier not in tracks:
@@ -247,6 +257,7 @@ def center_distance(source, destination):
 
 
 REGION_MATCHING_DEFAULTS = {"exact_text": True, "position": False, "operator": "And", "position_percent": 3.0}
+CHILD_TRACK_MATCHING_DEFAULTS = {"exact_text": False, "position": True, "operator": "And", "position_percent": 3.0}
 
 
 def validate_region_matching(settings):
@@ -270,6 +281,15 @@ def region_matching_settings(document):
         return validate_region_matching(stored)
     except ValueError:
         return dict(REGION_MATCHING_DEFAULTS)
+
+
+def child_track_matching_settings(document):
+    stored = document.get("processing", {}).get("visual_review", {}).get(
+        "child_track_matching", CHILD_TRACK_MATCHING_DEFAULTS)
+    try:
+        return validate_region_matching(stored)
+    except ValueError:
+        return dict(CHILD_TRACK_MATCHING_DEFAULTS)
 
 
 def transfer_plan(sources, destinations, mode, matching=None, image_size=None):
@@ -320,6 +340,8 @@ def transfer_plan(sources, destinations, mode, matching=None, image_size=None):
 
 def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matching=None):
     """Mutate a transaction's working copy; raw evidence and target timing survive."""
+    from .visual_frame_similarity import frame_parent_map
+    preserve_style = frame["name"] in frame_parent_map(document)[0]
     destinations = frame_regions(document, frame)
     matching = validate_region_matching(REGION_MATCHING_DEFAULTS if matching is None else matching)
     plan = transfer_plan(sources, destinations, mode, matching,
@@ -345,10 +367,13 @@ def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matchi
                 target.pop(key, None)
         if layout:
             for key in LAYOUT_FIELDS:
+                if key == "style" and preserve_style:
+                    continue
                 if key in source:
                     target[key] = copy.deepcopy(source[key])
                 else:
                     target.pop(key,None)
+            target["sample_background"] = True
         target.setdefault("review_history", []).append({"action":"frame-transfer", "time":history_time,
             "source_track_id":source["id"], "destination_frame":frame["name"], "mode":mode,
             "region_matching":dict(matching),
@@ -358,9 +383,16 @@ def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matchi
     for i,j in plan["pairs"]:
         source, destination = sources[i], destinations[j]
         if destination["id"] in source_ids:
+            if mode == "replace_layout" and not tracks[destination["id"]].get("sample_background", False):
+                target = tracks[destination["id"]]
+                changes.append((target["id"], copy.deepcopy(target)))
+                target["sample_background"] = True
+                target.setdefault("review_history", []).append({
+                    "action": "frame-transfer-background", "time": history_time,
+                    "destination_frame": frame["name"], "mode": mode})
             continue  # The same continuous track already carries these edits.
         target = tracks[destination["id"]]
-        if not transfer_changes(source,target,mode):
+        if not transfer_changes(source,target,mode,preserve_style=preserve_style):
             continue
         changes.append((target["id"], copy.deepcopy(target)))
         copy_fields(source,target, mode == "replace_layout")

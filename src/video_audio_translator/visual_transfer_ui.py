@@ -7,8 +7,24 @@ from pathlib import Path
 
 from .visual_transfer import (MODES, frames_for_transfer, frame_regions, combined_similar_frames,
                               frame_similarity_settings, validate_similarity_settings, transfer_plan, transfer_changes,
-                              region_matching_settings, validate_region_matching)
+                              region_matching_settings, validate_region_matching, frame_transfer_mode)
 from .visual_review_widgets import bind_table_boundaries
+
+
+def gear_icon(master):
+    """Draw a cog independently of platform symbol/emoji fonts."""
+    import math
+    from PIL import Image, ImageDraw, ImageTk
+    icon = Image.new("RGBA",(72,72))
+    draw = ImageDraw.Draw(icon)
+    points = []
+    for step in range(64):
+        angle = step*math.tau/64
+        radius = 32 if step % 8 in (1,2,3,4) else 25
+        points.append((36+radius*math.cos(angle),36+radius*math.sin(angle)))
+    draw.polygon(points,fill="#333333")
+    draw.ellipse((25,25,47,47),fill=(0,0,0,0))
+    return ImageTk.PhotoImage(icon.resize((24,24),Image.Resampling.LANCZOS),master=master)
 
 
 def tooltip(widget, text):
@@ -46,24 +62,31 @@ LAYOUT_NOTE = ("Match individual rectangles using the selected exact original OC
 
 
 class TransferDialog:
-    def __init__(self, browser):
+    def __init__(self, browser, grid_review=None):
         import tkinter as tk
         from tkinter import ttk
         self.browser, self.session = browser, browser.session
+        self.grid_review = grid_review
+        self.apply_on_result = False
         self.frames = frames_for_transfer(self.session.document)
-        selected = browser.tree.focus()
+        selected = grid_review.source["name"] if grid_review else browser.tree.focus()
         self.source = next(frame for frame in self.frames if frame["name"] == selected)
         self.sources = frame_regions(self.session.document,self.source)
-        self.window = tk.Toplevel(browser.window)
+        self.window = tk.Toplevel(grid_review.window if grid_review else browser.window)
         self.window.title("Apply frame OCR to similar frames?")
         self.window.geometry("940x760")
-        self.window.transient(browser.window)
+        self.window.transient(grid_review.window if grid_review else browser.window)
         self.window.columnconfigure(0,weight=1)
         self.window.rowconfigure(4,weight=1)
         ttk.Label(self.window, text="Apply frame OCR to similar frames?", padding=10).grid(row=0,column=0,sticky="w")
         line = ttk.LabelFrame(self.window,text="Find similar frames",padding=10)
         line.grid(row=1,column=0,sticky="ew")
-        self.initial_settings = frame_similarity_settings(self.session.document)
+        self.initial_settings = dict(grid_review.settings) if grid_review else frame_similarity_settings(self.session.document)
+        review_metadata = self.session.document.get("processing", {}).get("visual_review", {})
+        saved_hide_children = review_metadata.get("frame_transfer_hide_children", True)
+        if type(saved_hide_children) is not bool:
+            saved_hide_children = True
+        self.hide_children = tk.BooleanVar(value=saved_hide_children)
         self.rectangles_enabled = tk.BooleanVar(value=self.initial_settings["rectangles"])
         self.text_enabled = tk.BooleanVar(value=self.initial_settings["text"])
         self.operator = tk.StringVar(value=self.initial_settings["operator"])
@@ -85,6 +108,8 @@ class TransferDialog:
             self.metric_entries[label] = (enabled,entries)
         self.operator_box = ttk.Combobox(line,textvariable=self.operator,values=("And","Or"),state="readonly",width=6)
         self.operator_box.grid(row=1,column=0,sticky="w",pady=4)
+        ttk.Checkbutton(line,text="Hide children",variable=self.hide_children).grid(
+            row=3,column=0,sticky="w",pady=(8,0))
         info = ttk.Label(line,text="ⓘ",font=("TkDefaultFont",14),cursor="hand2",takefocus=True)
         info.grid(row=0,column=5,rowspan=3,padx=12)
         tooltip(info, "Enable either or both metrics. And requires both enabled metrics to pass; Or accepts either. "
@@ -97,7 +122,7 @@ class TransferDialog:
                      "identical lengths always pass. Uses original raw OCR.\n\n"+LAYOUT_NOTE)
         matching_controls = ttk.LabelFrame(self.window,text="Match individual rectangles for transfer",padding=10)
         matching_controls.grid(row=2,column=0,sticky="ew",padx=10,pady=6)
-        self.initial_matching = region_matching_settings(self.session.document)
+        self.initial_matching = dict(grid_review.matching) if grid_review else region_matching_settings(self.session.document)
         self.match_exact_text = tk.BooleanVar(value=self.initial_matching["exact_text"])
         self.match_position = tk.BooleanVar(value=self.initial_matching["position"])
         self.match_operator = tk.StringVar(value=self.initial_matching["operator"])
@@ -109,7 +134,8 @@ class TransferDialog:
         self.match_position_entry = ttk.Entry(matching_controls,textvariable=self.match_position_threshold,width=8)
         self.match_position_entry.grid(row=0,column=3,padx=8)
         ttk.Label(matching_controls,text="% position tolerance").grid(row=0,column=4,sticky="w")
-        self.mode = tk.StringVar(value=next(iter(MODES.values())))
+        self.mode = tk.StringVar(value=MODES[grid_review.mode] if grid_review else
+                                 MODES[frame_transfer_mode(self.session.document)])
         ttk.Combobox(matching_controls,textvariable=self.mode,values=list(MODES.values()),state="readonly",width=75).grid(row=1,column=0,columnspan=5,sticky="ew",pady=(10,0))
         ttk.Label(matching_controls,text="Transfer everything also pairs unmatched regions by proximity, adds missing regions, and disables extras.",
                   wraplength=850).grid(row=2,column=0,columnspan=5,sticky="w",pady=(6,0))
@@ -132,7 +158,12 @@ class TransferDialog:
         self.review = ttk.Button(buttons,text="Apply to similar frames (review in the next step)",command=lambda:self.proceed(True))
         self.review.pack(side="left")
         self.immediate = ttk.Button(buttons,text="Yes, without review",command=lambda:self.proceed(False))
-        ttk.Button(buttons,text="Cancel",command=self.window.destroy).pack(side="right")
+        if grid_review:
+            self.review.configure(text="Apply settings and close",command=self.close_settings)
+            ttk.Button(buttons,text="Close",command=self.close_settings).pack(side="right")
+            self.window.protocol("WM_DELETE_WINDOW",self.close_settings)
+        else:
+            ttk.Button(buttons,text="Cancel",command=self.window.destroy).pack(side="right")
         self.generation, self.job, self.poll_job = 0,None,None
         self.results = queue.Queue()
         self.matches = None
@@ -140,9 +171,12 @@ class TransferDialog:
                          self.count_threshold,self.text_threshold,self.length_threshold,self.match_exact_text,
                          self.match_position,self.match_operator,self.match_position_threshold):
             variable.trace_add("write",lambda *args:self.changed())
+        self.hide_children.trace_add("write",self.hide_children_changed)
         self.window.bind("<Destroy>",self.destroyed,add="+")
-        self.window.bind("<Escape>",lambda event:self.window.destroy())
+        self.window.bind("<Escape>",lambda event:self.close_settings() if self.grid_review else self.window.destroy())
         self.changed()
+        if grid_review:
+            self.window.grab_set()
 
     def changed(self):
         self.generation += 1
@@ -159,6 +193,14 @@ class TransferDialog:
         if self.job is not None:
             self.window.after_cancel(self.job)
         self.job = self.window.after(250,self.find)
+
+    def hide_children_changed(self,*_):
+        self.changed()
+        try:
+            self.session.save_transfer_hide_children(self.hide_children.get())
+        except Exception as error:
+            from tkinter import messagebox
+            messagebox.showerror("Could not save Hide children setting",str(error),parent=self.window)
 
     def find(self):
         import math
@@ -196,10 +238,16 @@ class TransferDialog:
             self.status.configure(text=str(error))
             return
         generation = self.generation
+        frames = self.frames
+        if self.hide_children.get():
+            from .visual_frame_similarity import frame_parent_map
+            children, _ = frame_parent_map(self.session.document)
+            frames = [frame for frame in self.frames
+                      if frame["name"] not in children or frame["name"] == self.source["name"]]
         self.status.configure(text="Finding similar frames…")
         def worker():
             try:
-                matches = combined_similar_frames(self.source,self.frames,settings)
+                matches = combined_similar_frames(self.source,frames,settings)
                 self.results.put((generation,settings,matching,matches,None))
             except Exception as error:
                 self.results.put((generation,settings,matching,None,error))
@@ -228,6 +276,8 @@ class TransferDialog:
                 self.status.configure(text=f"{len(matches)} similar frames. Source: {self.source['name']}")
                 self.review.configure(state="normal")
                 self.immediate.configure(state="normal")
+                if self.apply_on_result:
+                    self.commit_settings()
                 return
         except queue.Empty:
             self.poll_job = self.window.after(50,self.poll)
@@ -239,15 +289,37 @@ class TransferDialog:
                 if job is not None:
                     self.window.after_cancel(job)
 
+    def close_settings(self):
+        """Validate current controls and apply the latest search before closing."""
+        if self.matches is not None:
+            self.commit_settings()
+        else:
+            self.apply_on_result = True
+            self.find()
+
+    def commit_settings(self):
+        from tkinter import messagebox
+        try:
+            mode = next(key for key,value in MODES.items() if value == self.mode.get())
+            self.session.save_transfer_search(self.selected_settings,self.selected_matching,
+                                              hide_children=self.hide_children.get(), mode=mode)
+            self.grid_review.apply_settings(self.matches,self.selected_settings,self.selected_matching,mode)
+        except Exception as error:
+            self.apply_on_result = False
+            messagebox.showerror("Could not apply settings",str(error),parent=self.window)
+            return
+        self.window.destroy()
+
     def proceed(self,review):
         from tkinter import messagebox
         if self.matches is None or not self.browser.owner.discard_allowed():
             return
         mode = next(key for key,value in MODES.items() if value == self.mode.get())
         try:
-            self.session.save_transfer_search(self.selected_settings,self.selected_matching)
+            self.session.save_transfer_search(self.selected_settings,self.selected_matching,
+                                              hide_children=self.hide_children.get(), mode=mode)
             if review and self.matches:
-                self.browser.candidate_review = GridCandidateReview(self.browser,self.source,self.sources,self.matches,mode,matching=self.selected_matching)
+                self.browser.candidate_review = GridCandidateReview(self.browser,self.source,self.sources,self.matches,mode,matching=self.selected_matching,settings=self.selected_settings)
             elif self.matches:
                 count = self.session.transfer_frames(self.sources,self.matches,mode,matching=self.selected_matching)
                 self.browser.owner.refresh_list(force=True)
@@ -384,6 +456,8 @@ class CandidateReview:
     def show(self):
         from PIL import ImageDraw,ImageTk
         frame = self.candidates[self.position]
+        from .visual_frame_similarity import frame_parent_map
+        preserve_style = frame["name"] in frame_parent_map(self.browser.session.document)[0]
         destinations = frame_regions(self.browser.session.document,frame)
         self.plan = transfer_plan(self.sources,destinations,self.mode,self.matching,
                                   (self.browser.session.document["source"]["width"],self.browser.session.document["source"]["height"]))
@@ -411,7 +485,7 @@ class CandidateReview:
             source,target = self.sources[i],destinations[j]
             decision = "rejected" if not source["enabled"] else "accepted" if source["reviewed"] else "pending"
             shared = target["id"] in {item["id"] for item in self.sources}
-            action = "Already shared (unchanged)" if shared else "Already matches (unchanged)" if not transfer_changes(source,target,self.mode) else f"Update ({decision})"
+            action = "Already shared (unchanged)" if shared else "Already matches (unchanged)" if not transfer_changes(source,target,self.mode,preserve_style=preserve_style) else f"Update ({decision})"
             self.tree.insert("","end",values=(action,reading(target),reading(source)))
             boxes.append(source["bbox"] if self.mode == "replace_layout" else target["bbox"])
         for i in self.plan["add"]:
@@ -565,12 +639,14 @@ class CandidateReview:
 class GridCandidateReview(CandidateReview):
     """Paged contact sheet; selection alone never edits the document."""
 
-    def __init__(self, browser, source, sources, candidates, mode, matching=None):
+    def __init__(self, browser, source, sources, candidates, mode, matching=None, settings=None):
         import tkinter as tk
         from tkinter import ttk
         self.browser,self.source,self.sources,self.candidates,self.mode = browser,source,copy.deepcopy(sources),candidates,mode
         self.matching = (region_matching_settings(browser.session.document) if matching is None
                          else validate_region_matching(matching))
+        self.settings = (frame_similarity_settings(browser.session.document) if settings is None
+                         else validate_similarity_settings(settings))
         self.position,self.states = 0,{}
         self.accepted_transactions,self.applied_counts = {},{}
         self.accepting = False
@@ -608,8 +684,19 @@ class GridCandidateReview(CandidateReview):
         self.caption.grid(row=1,column=0,sticky="ew")
         self.sheet = ttk.Frame(self.window)
         self.sheet.grid(row=2,column=0,sticky="nsew")
+        transfer_controls = ttk.Frame(self.window,padding=(8,4))
+        transfer_controls.grid(row=3,column=0,sticky="ew")
+        self.mode_value = tk.StringVar(value=MODES[self.mode])
+        self.mode_box = ttk.Combobox(transfer_controls,textvariable=self.mode_value,
+                                     values=list(MODES.values()),state="readonly",width=75)
+        self.mode_box.pack(side="left")
+        self.mode_box.bind("<<ComboboxSelected>>",self.mode_changed)
+        self.gear_image = gear_icon(self.window)
+        self.settings_button = ttk.Button(transfer_controls,image=self.gear_image,command=self.open_settings)
+        self.settings_button.pack(side="left",padx=8)
+        tooltip(self.settings_button,"Find similar frames and match individual rectangles")
         buttons = ttk.Frame(self.window,padding=8)
-        buttons.grid(row=3,column=0,sticky="ew")
+        buttons.grid(row=4,column=0,sticky="ew")
         buttons.columnconfigure((0,2),weight=1,uniform="navigation")
         left_buttons = ttk.Frame(buttons)
         left_buttons.grid(row=0,column=0,sticky="w")
@@ -639,6 +726,43 @@ class GridCandidateReview(CandidateReview):
         self.sheet.bind("<Configure>",self.resized)
         self.poll_job = self.window.after(40,self.poll_images)
         self.show()
+
+    def mode_changed(self,event=None):
+        from tkinter import messagebox
+        previous = self.mode
+        try:
+            mode = next(key for key,value in MODES.items() if value == self.mode_value.get())
+            self.browser.session.save_transfer_mode(mode)
+        except Exception as error:
+            self.mode_value.set(MODES[previous])
+            messagebox.showerror("Could not save copy mode", str(error), parent=self.window)
+            return
+        self.mode = mode
+        self.update_caption()
+
+    def open_settings(self):
+        if self.accepting:
+            return
+        current = getattr(self,"settings_dialog",None)
+        if current is not None and current.window.winfo_exists():
+            current.window.lift()
+            return
+        self.settings_dialog = TransferDialog(self.browser,grid_review=self)
+
+    def apply_settings(self,candidates,settings,matching,mode):
+        changed = [frame["name"] for frame in candidates] != [frame["name"] for frame in self.candidates]
+        self.settings,self.matching,self.mode = dict(settings),dict(matching),mode
+        self.mode_value.set(MODES[mode])
+        self.candidates = candidates
+        if changed:
+            if self.click_job is not None:
+                self.window.after_cancel(self.click_job)
+                self.click_job = None
+            self.selected.intersection_update(frame["name"] for frame in candidates)
+            self.position = 0
+            self.show()
+        else:
+            self.update_caption()
 
     def toggle_fullscreen(self):
         self.window.attributes("-fullscreen",not self.window.attributes("-fullscreen"))
@@ -757,6 +881,8 @@ class GridCandidateReview(CandidateReview):
         self.poll_job = self.window.after(40,self.poll_images)
 
     def update_buttons(self):
+        self.mode_box.configure(state="disabled" if self.accepting else "readonly")
+        self.settings_button.configure(state="disabled" if self.accepting else "normal")
         self.accept_button.configure(state="normal" if self.selected and not self.accepting else "disabled")
         self.exclude_button.configure(state="normal" if self.selected and not self.accepting else "disabled")
         self.accept_remaining_button.configure(state="disabled" if self.accepting else "normal")
@@ -777,6 +903,16 @@ class GridCandidateReview(CandidateReview):
                 variable.set(True)
         self.update_buttons()
 
+    def update_caption(self):
+        size = self.grid_rows*self.grid_columns
+        pages = max(1,(len(self.candidates)-1)//size+1)
+        names = {frame["name"] for frame in self.candidates}
+        accepted = sum(self.states.get(name) == "Accepted" for name in names)
+        excluded = sum(self.states.get(name,"").startswith("Excluded") for name in names)
+        self.caption.configure(text=f"Source: {self.source['name']} · Page {self.position+1}/{pages} · "
+                               f"{accepted} accepted · {excluded} excluded · {len(self.candidates)-accepted-excluded} pending\n"
+                               f"{MODES[self.mode]} · Click to select; double-click to enlarge")
+
     def show(self):
         import tkinter as tk
         from tkinter import ttk
@@ -794,12 +930,8 @@ class GridCandidateReview(CandidateReview):
             self.sheet.rowconfigure(i,weight=1 if i < self.grid_rows else 0,uniform="rows")
             self.sheet.columnconfigure(i,weight=1 if i < self.grid_columns else 0,uniform="columns")
         size = self.grid_rows*self.grid_columns
-        pages = (len(self.candidates)-1)//size+1
-        accepted = sum(state == "Accepted" for state in self.states.values())
-        excluded = sum(state.startswith("Excluded") for state in self.states.values())
-        self.caption.configure(text=f"Source: {self.source['name']} · Page {self.position+1}/{pages} · "
-                               f"{accepted} accepted · {excluded} excluded · {len(self.candidates)-accepted-excluded} pending\n"
-                               f"{MODES[self.mode]} · Click to select; double-click to enlarge")
+        pages = max(1,(len(self.candidates)-1)//size+1)
+        self.update_caption()
         self.variables = {}
         requests = []
         width = max(80,self.sheet.winfo_width()//self.grid_columns-16)

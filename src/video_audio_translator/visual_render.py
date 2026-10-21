@@ -7,11 +7,16 @@ import sys
 from contextlib import ExitStack
 from fractions import Fraction
 from pathlib import Path
+from collections import OrderedDict
 
 from .muxing import copy_stream, packets, replacement_track, stream_start
 from .synthesis import publish, temporary_path
 from .visual_text import validate_picture, readable_colors
 from .visual_progress import VideoProgress
+
+
+# Feature test: allow overlapping text overlays in previews and video export.
+BLOCK_OVERLAPPING_TEXT = False
 
 
 def resolve_font(args, settings):
@@ -203,6 +208,73 @@ def make_patch(track, dimensions, font_path, settings):
                                  "contrast": ratio, "color_fallback": fallback}
 
 
+def frame_sampled_track(track, image, dimensions, settings, *, pixels=None):
+    """Use this picture's unmodified pixels for transferred-region colors."""
+    if not track.get("sample_background", False):
+        return track
+    from .visual_text import estimate_background
+    sx, sy = image.width / dimensions[0], image.height / dimensions[1]
+    polygon = [[x * sx, y * sy] for x, y in track["polygon"]]
+    style = estimate_background(image, polygon, settings, pixels=pixels)
+    return dict(track, style=style)
+
+
+def track_render_reason(track):
+    """Why a track must retain its original pixels, shared with review previews."""
+    if not track["enabled"]:
+        return "disabled"
+    if track.get("_translation_request"):
+        return "translation is pending"
+    if track.get("translation_status") == "already-target-language":
+        return "already in target language; original text preserved"
+    if not track.get("translated_text"):
+        return "no accepted translation"
+    if not track["reviewed"]:
+        blocking = set(track["review_reasons"]) - {"moving-text", "complex-background", "low-contrast", "rotated-text"}
+        if blocking:
+            return ", ".join(sorted(blocking)) + "; edit JSON and set reviewed=true to accept"
+    return None
+
+
+def patch_overlap_tracks(track, layout, tracks, timestamp=None):
+    """Find spatial blockers only during times when both labels exist."""
+    if not BLOCK_OVERLAPPING_TEXT:
+        return
+    box = layout["bbox"]
+    for other in tracks:
+        if other["id"] == track["id"] or other["end"] <= track["start"] or other["start"] >= track["end"]:
+            continue
+        if timestamp is not None and not other["start"] <= timestamp < other["end"]:
+            continue
+        a = other["bbox"]
+        if min(box[2], a[2]) > max(box[0], a[0]) and min(box[3], a[3]) > max(box[1], a[1]):
+            yield other
+
+
+def check_patch_overlap(track, layout, tracks, timestamp=None):
+    other = next(patch_overlap_tracks(track, layout, tracks, timestamp), None)
+    if other is not None:
+        raise ValueError(f"Overlay would cover another text block ({other['id']}); adjust its bbox.")
+
+
+def patch_render_intervals(track, layout, tracks):
+    """Keep safe parts of a track instead of rejecting its entire lifetime."""
+    blocked = sorted(({
+        "start": max(track["start"], other["start"]),
+        "end": min(track["end"], other["end"]),
+        "track_id": other["id"],
+    } for other in patch_overlap_tracks(track, layout, tracks)), key=lambda item: (item["start"], item["end"]))
+    allowed = []
+    cursor = track["start"]
+    for interval in blocked:
+        if cursor < interval["start"]:
+            allowed.append((cursor, interval["start"]))
+        cursor = max(cursor, interval["end"])
+    if cursor < track["end"]:
+        allowed.append((cursor, track["end"]))
+    return allowed, blocked
+
+
 def render_video(args, media, destination, document, settings):
     import av
     from .video_translation import stage_json
@@ -216,33 +288,24 @@ def render_video(args, media, destination, document, settings):
     progress = VideoProgress("Rendering visual text", duration)
     last_elapsed = 0.0
     for track in document["tracks"]:
-        reason = None
-        if not track["enabled"]:
-            reason = "disabled"
-        elif track.get("translation_outdated"):
-            reason = "translation outdated after source edit; translate again or review the translation"
-        elif track.get("translation_status") == "already-target-language":
-            reason = "already in target language; original text preserved"
-        elif not track.get("translated_text"):
-            reason = "no accepted translation"
-        elif not track["reviewed"]:
-            blocking = set(track["review_reasons"]) - {"moving-text", "complex-background", "low-contrast", "rotated-text"}
-            if blocking:
-                reason = ", ".join(sorted(blocking)) + "; edit JSON and set reviewed=true to accept"
+        reason = track_render_reason(track)
         if reason is None:
             try:
                 patch, position, layout = make_patch(track, dimensions, args.resolved_visual_font, settings)
                 # A padded block must not cover another label, translated or otherwise.
-                box = layout["bbox"]
-                for other in document["tracks"]:
-                    if other is track or other["end"] <= track["start"] or other["start"] >= track["end"]:
-                        continue
-                    a = other["bbox"]
-                    if min(box[2], a[2]) > max(box[0], a[0]) and min(box[3], a[3]) > max(box[1], a[1]):
-                        raise ValueError("Overlay would cover another text block; adjust its bbox.")
-                entries.append((track["start"], track["end"], patch, position, track["id"]))
-                report_tracks.append({"id": track["id"], "rendered": True,
-                                      "notes": track["review_reasons"], **layout})
+                intervals, blocked = patch_render_intervals(track, layout, document["tracks"])
+                if not intervals:
+                    check_patch_overlap(track, layout, document["tracks"])
+                for start, end in intervals:
+                    entries.append((start, end, patch, position, track["id"]))
+                report = {"id": track["id"], "rendered": True,
+                          "notes": track["review_reasons"], **layout}
+                if track.get("sample_background"):
+                    report["background_sampling"] = "per-frame"
+                if blocked:
+                    report.update(rendered_intervals=[{"start": start, "end": end} for start, end in intervals],
+                                  blocked_intervals=blocked)
+                report_tracks.append(report)
             except ValueError as error:
                 reason = str(error)
         if reason:
@@ -302,6 +365,9 @@ def render_video(args, media, destination, document, settings):
             def video_packets():
                 nonlocal count, last_elapsed
                 next_entry, active = 0, []
+                dynamic_tracks = {track["id"]: track for track in document["tracks"] if track.get("sample_background")}
+                dynamic_patches = OrderedDict()
+                dynamic_bytes = 0
                 for frame in video.decode(source):
                     validate_picture(frame)
                     if frame.pts is None or frame.time_base is None:
@@ -317,7 +383,25 @@ def render_video(args, media, destination, document, settings):
                         next_entry += 1
                     if active:
                         image = frame.to_image()
-                        for _, _, patch, position, _ in active:
+                        pixels = None
+                        if any(entry[4] in dynamic_tracks for entry in active):
+                            import numpy as np
+                            # Sample once from the original frame, before any overlays.
+                            pixels = np.asarray(image)
+                        for _, _, patch, position, identifier in active:
+                            if identifier in dynamic_tracks:
+                                sampled = frame_sampled_track(dynamic_tracks[identifier], image, dimensions, settings, pixels=pixels)
+                                style = sampled["style"]
+                                key = (identifier, tuple(style["background"]), tuple(style["foreground"]))
+                                if key not in dynamic_patches:
+                                    new_patch, new_position, _ = make_patch(sampled, dimensions, args.resolved_visual_font, settings)
+                                    dynamic_patches[key] = (new_patch, new_position)
+                                    dynamic_bytes += new_patch.width * new_patch.height * 3
+                                patch, position = dynamic_patches[key]
+                                dynamic_patches.move_to_end(key)
+                                while len(dynamic_patches) > 64 or dynamic_bytes > 32 * 1024 * 1024:
+                                    old_patch, _ = dynamic_patches.popitem(last=False)[1]
+                                    dynamic_bytes -= old_patch.width * old_patch.height * 3
                             image.paste(patch, position)
                         rendered = av.VideoFrame.from_image(image)
                     else:
@@ -363,4 +447,5 @@ def render_video(args, media, destination, document, settings):
         temporary.unlink(missing_ok=True)
         if report_temporary is not None:
             report_temporary.unlink(missing_ok=True)
-    print(f"Rendered {len(entries)}/{len(document['tracks'])} visual tracks. Report: {report_path}")
+    rendered_count = sum(track["rendered"] for track in report_tracks)
+    print(f"Rendered {rendered_count}/{len(document['tracks'])} visual tracks. Report: {report_path}")
