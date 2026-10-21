@@ -28,6 +28,10 @@ GPU_PACKAGES = [
 
 
 def operation_packages(command: str, backend: str | None = None, config_path: Path | None = None) -> dict:
+    if command == "review-video-text":
+        return {"Pillow": ("PIL", "Pillow>=11,<13")}
+    if command == "translate-video-text":
+        return {"av": ("av", "av>=11"), "Pillow": ("PIL", "Pillow>=11,<13")}
     if command == "diarize":
         return {key: CPU_PACKAGES[key] for key in ("av", "numpy")}
     if command in ("mux", "list-audio-tracks"):
@@ -36,7 +40,7 @@ def operation_packages(command: str, backend: str | None = None, config_path: Pa
         return {**operation_packages("transcribe", config_path=config_path),
                 **operation_packages("translate", config_path=config_path),
                 **operation_packages("synthesize", config_path=config_path)}
-    if command in ("transcribe", "translate", "synthesize"):
+    if command in ("transcribe", "translate", "synthesize", "ocr"):
         from .backend_registry import backend_definition, backend_dependencies
 
         return backend_dependencies(backend_definition(command, backend, config_path))

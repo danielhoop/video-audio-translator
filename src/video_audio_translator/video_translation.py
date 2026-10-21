@@ -1,0 +1,925 @@
+"""Resumable visual-text pipeline, independent of narration transcripts."""
+
+import copy
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+from collections import deque
+from importlib.metadata import version, PackageNotFoundError
+from pathlib import Path
+from types import SimpleNamespace
+
+from .backend_registry import backend_class, backend_definition, backend_dependencies, read_config
+from .checkpoints import _CheckpointJournal, file_identity
+from .models import ensure_model, model_config, normalize_language
+from .options import parse_options
+from .output import check_outputs
+from .synthesis import publish, temporary_path
+from .visual_progress import VideoProgress, video_duration
+from .progress import format_progress
+from .visual_profiling import profile_ocr, measured, measured_frames
+from .visual_orientation import rotation_angles, upright_vertical_lines
+from .visual_frame_text import summarize_frame_text
+from .visual_text import (settings_from_config, normalized_text, bounds, box_overlap,
+                          group_lines, review_text, estimate_background, rotation, confusable_text, validate_picture,
+                          select_source_language, text_character_count, concatenate_ocr_letters)
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def stage_json(path, document):
+    temporary = temporary_path(path)
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(document, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return temporary
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def save_json(path, document, overwrite):
+    temporary = stage_json(path, document)
+    try:
+        publish(temporary, path, overwrite)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def load_json(path):
+    def reject(value):
+        raise ValueError(f"Nonfinite JSON number: {value}")
+    return json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=reject)
+
+
+class VisualCache(_CheckpointJournal):
+    """Durable independent OCR samples / unique translations; torn tail is ignored."""
+    def __init__(self, path, signature, resume, normalize_signature=None):
+        self.path, self.signature, self.records = path, signature, {}
+        self._valid_bytes = 0
+        if resume and path.exists():
+            with path.open("rb") as handle:
+                header = handle.readline()
+                try:
+                    record = json.loads(header)
+                    expected = {"type": "header", "checkpoint_version": 1, "signature": signature}
+                    comparable = copy.deepcopy(record)
+                    if normalize_signature and isinstance(comparable, dict) and "signature" in comparable:
+                        comparable["signature"] = normalize_signature(comparable["signature"])
+                        expected["signature"] = normalize_signature(signature)
+                    if comparable != expected:
+                        raise ValueError("cache identity changed")
+                    self._valid_bytes = len(header)
+                    for line in handle:
+                        if not line.endswith(b"\n"):
+                            break
+                        item = json.loads(line)
+                        if (not isinstance(item, dict) or set(item) != {"key", "value"}
+                                or not isinstance(item["key"], str) or item["key"] in self.records):
+                            raise ValueError("invalid or duplicate cache record")
+                        self.records[item["key"]] = item["value"]
+                        self._valid_bytes += len(line)
+                except (ValueError, KeyError, TypeError) as error:
+                    raise ValueError(f"Cannot resume visual cache {path}: {error}. Use --no-resume or another output path.") from error
+        else:
+            self._create()
+        self._start_buffering()
+
+    def put(self, key, value):
+        self.records[key] = value
+        self._append({"key": key, "value": value})
+
+
+def ensure_packages(packages, auto_install):
+    from .dependencies import missing_packages, install_packages
+    missing = missing_packages(packages)
+    if missing:
+        install_packages(missing, auto_install)
+        remaining = missing_packages(packages)
+        if remaining:
+            raise ValueError("Packages remain unavailable: " + ", ".join(remaining))
+
+
+def runtime_identity(adapter):
+    result = {}
+    for name in adapter.dependencies:
+        try:
+            result[name] = version(name)
+        except PackageNotFoundError:
+            if name == "onnxruntime":
+                result[name] = version("onnxruntime-gpu")
+            else:
+                raise
+    return result
+
+
+def stage_args(args, task, model, path, device="cpu"):
+    return SimpleNamespace(command=task, config_path=args.config_path, backend=model["backend"],
+                           resolved_model=model, model_path=path, device=device,
+                           auto_install=args.auto_install, list_backend_options=False,
+                           invocation=args.invocation)
+
+
+def validate_lines(lines, width, height):
+    if not isinstance(lines, list):
+        raise ValueError("OCR must return a list of lines.")
+    for line in lines:
+        if not isinstance(line, dict) or not isinstance(line.get("text"), str) or not line["text"].strip():
+            raise ValueError("Invalid OCR line text.")
+        confidence = line.get("confidence")
+        if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
+            raise ValueError("Invalid OCR confidence.")
+        polygon = line.get("polygon")
+        if not isinstance(polygon, list) or len(polygon) != 4:
+            raise ValueError("OCR polygons must contain four points.")
+        for point in polygon:
+            if (not isinstance(point, list) or len(point) != 2 or any(
+                    type(v) not in (int, float) or not math.isfinite(v) for v in point)
+                    or not 0 <= point[0] <= width or not 0 <= point[1] <= height):
+                raise ValueError("OCR polygon coordinates exceed the source dimensions.")
+        x0, y0, x1, y1 = bounds(polygon)
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError("OCR polygon has zero area.")
+
+
+def crop_thumb(thumb, bbox, width, height):
+    x0, y0, x1, y1 = bbox
+    return thumb.crop((max(0, int(x0*thumb.width/width)), max(0, int(y0*thumb.height/height)),
+                       min(thumb.width, math.ceil(x1*thumb.width/width)),
+                       min(thumb.height, math.ceil(y1*thumb.height/height)))).resize((64, 24))
+
+
+def image_difference(a, b):
+    import numpy as np
+    return float(np.abs(np.asarray(a, dtype=float)-np.asarray(b, dtype=float)).mean()/255)
+
+
+def scene_changed(a, b, threshold):
+    if image_difference(a, b) <= threshold:
+        return False
+    # Moving texture can change most pixels while keeping the same distribution.
+    # Require a distribution change too, rather than treating motion as a cut.
+    ah, bh = a.histogram(), b.histogram()
+    a_bins = [sum(ah[i:i+16]) / (a.width*a.height) for i in range(0, 256, 16)]
+    b_bins = [sum(bh[i:i+16]) / (b.width*b.height) for i in range(0, 256, 16)]
+    return sum(abs(x-y) for x, y in zip(a_bins, b_bins))/2 > threshold
+
+
+def available_ocr_threads():
+    count = getattr(os, "process_cpu_count", lambda: None)()
+    if count is None and hasattr(os, "sched_getaffinity"):
+        try:
+            count = len(os.sched_getaffinity(0))
+        except OSError:
+            pass
+    return max(1, count or os.cpu_count() or 1)
+
+
+def ocr_options(args, adapter):
+    options = {key: spec.default for key, spec in adapter.options.items()}
+    overrides = parse_options(args.ocr_backend_option, adapter.options)
+    options.update(overrides)
+    requested = getattr(args, "ocr_threads", 4)
+    if type(requested) is not int or requested <= 0:
+        raise ValueError("--ocr-threads must be a positive integer.")
+    if "threads" not in adapter.options:
+        return options, None
+    # Preserve the existing backend-option spelling, with an explicit dedicated
+    # flag taking precedence independently of command-line order.
+    if "threads" in overrides and not getattr(args, "ocr_threads_explicit", False):
+        requested = overrides["threads"]
+    available = available_ocr_threads()
+    effective = min(requested, available)
+    options["threads"] = effective
+    return options, {"requested": requested, "available": available, "effective": effective}
+
+
+def ocr_cache_signature(signature):
+    """Thread count changes execution cost, not cached OCR content semantics."""
+    result = copy.deepcopy(signature)
+    if isinstance(result, dict):
+        if isinstance(result.get("options"), dict):
+            result["options"].pop("threads", None)
+        model = result.get("model", {})
+        if isinstance(model, dict):
+            specifications = model.get("options", {})
+            spec = specifications.get("threads", {}) if isinstance(specifications, dict) else {}
+            if isinstance(spec, dict):
+                spec.pop("default", None)
+    return result
+
+
+@profile_ocr
+def analyze_video(args, media, path, model, model_path, settings, glossary):
+    adapter = backend_class("ocr", model["backend"], args.config_path, model=model)
+    options, thread_settings = ocr_options(args, adapter)
+    if thread_settings:
+        print(f"OCR inference threads: {thread_settings['effective']} (requested {thread_settings['requested']}; available {thread_settings['available']})",
+              file=sys.stderr, flush=True)
+    ensure_packages(adapter.dependencies, args.auto_install)
+    import av
+    from PIL import ImageDraw
+    from wordfreq import zipf_frequency
+    from .visual_dictionary import DictionaryReview
+    dictionary_review = DictionaryReview(read_config(args.config_path), config_path=args.config_path,
+                                        auto_install=args.auto_install)
+    setup = stage_args(args, "ocr", model, model_path)
+    ensure_model(setup)
+    adapter.validate_model(model_path)
+    signature = {"version": 1, "media": file_identity(media), "model": adapter.configuration,
+                 "files": [file_identity(model_path / f["name"]) for f in model["files"]],
+                 "options": options, "runtime": runtime_identity(adapter)}
+    cache = VisualCache(path.with_suffix(".ocr-cache.jsonl"), signature, args.resume, ocr_cache_signature)
+    engine = None
+    stats = {"samples": 0, "ocr_calls": 0, "cached_samples": 0, "unchanged_samples": 0, "probes": 0,
+             "crop_retries": 0, "cached_retries": 0, "discarded_short_blocks": 0,
+             "rotation_calls": 0, "cached_rotations": 0}
+    angles = rotation_angles(getattr(args, "ocr_rotation", "90,270"))
+
+    def recognize_rotated(crop, angle):
+        nonlocal engine
+        key = digest({"rotation_crop": 1, "angle": angle, "size": crop.size,
+                      "pixels": hashlib.sha256(crop.tobytes()).hexdigest()})
+        if key in cache.records:
+            recognized = copy.deepcopy(cache.records[key])
+            stats["cached_rotations"] += 1
+        else:
+            if engine is None:
+                engine = measured("ocr_model_load", adapter, model_path, options)
+            recognized = measured("ocr_rotation_crop", getattr(engine, "recognize_crop", engine.recognize), crop)
+            validate_lines(recognized, crop.width, crop.height)
+            cache.put(key, recognized)
+            stats["rotation_calls"] += 1
+            stats["ocr_calls"] += 1
+        validate_lines(recognized, crop.width, crop.height)
+        return recognized
+    tracks, active, recent = [], [], deque(maxlen=128)
+    frame_records = []
+    previous_thumb, previous_ocr_thumb, previous_lines = None, None, []
+    last_ocr_time = -math.inf
+    next_sample, next_probe, last_t, origin = 0.0, 0.0, 0.0, None
+    cuts = []
+    review_dir = path.with_suffix(".review")
+    review_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with av.open(str(media)) as container:
+            if not container.streams.video:
+                raise ValueError("--input must contain video.")
+            stream = container.streams.video[0]
+            width, height = stream.width, stream.height
+            if stream.metadata.get("rotate", "0") not in ("0", "", None):
+                raise ValueError("Rotated video metadata is unsupported; normalize orientation first.")
+            nominal_step = 1 / float(stream.average_rate or 25)
+            progress = VideoProgress("Visual OCR", video_duration(stream, container, args.preview_seconds))
+            # Keep the container timeline for encoding; OCR times are relative to picture start.
+            if stream.start_time is not None:
+                origin = float(stream.start_time * stream.time_base)
+            for frame in measured_frames(container.decode(stream)):
+                if frame.pts is None or frame.time_base is None:
+                    raise ValueError("Video frames need presentation timestamps.")
+                stamp = float(frame.pts * frame.time_base)
+                if origin is None:
+                    origin = stamp
+                t = stamp - origin
+                if t < -1e-6:
+                    raise ValueError("Video presentation precedes its declared timeline origin.")
+                if args.preview_seconds is not None and t >= args.preview_seconds:
+                    break
+                last_t = t + nominal_step
+                if t + 1e-8 < next_probe and t + 1e-8 < next_sample:
+                    continue
+                validate_picture(frame)
+                image = measured("frame_to_image", frame.to_image)
+                thumb = image.convert("L")
+                thumb.thumbnail((settings["probe_width"], settings["probe_width"]))
+                scene_cut = previous_thumb is not None and scene_changed(thumb, previous_thumb, settings["scene_threshold"])
+                stats["probes"] += 1
+                if scene_cut:
+                    cuts.append(t)
+                    for track in active:
+                        track["end"] = t
+                    active = []
+                    recent.clear()
+                    previous_ocr_thumb = None
+                    previous_lines = []
+                # Motion/texture changes are diagnostic. Keep the box until the next
+                # sample supplies a replacement; closing it here would create gaps.
+                for track in active:
+                    crop = crop_thumb(thumb, track["bbox"], width, height)
+                    if image_difference(crop, track["_reference"]) > settings["region_change_threshold"]:
+                        track["_region_changed"] = True
+                recent.append((t, thumb))
+                while recent and recent[0][0] < t - args.video_translation_interval:
+                    recent.popleft()
+                previous_thumb = thumb
+                next_probe = t + settings["probe_interval"]
+                if t + 1e-8 < next_sample:
+                    continue
+                next_sample = t + args.video_translation_interval
+                stats["samples"] += 1
+                unchanged = (previous_ocr_thumb is not None and
+                             image_difference(thumb, previous_ocr_thumb) <= settings["change_threshold"] and
+                             t - last_ocr_time < settings["force_ocr_seconds"])
+                # Verify old text crops too: whole-image averages can hide a changed number.
+                if unchanged:
+                    for line in previous_lines:
+                        box = bounds(line["polygon"])
+                        if image_difference(crop_thumb(thumb, box, width, height),
+                                            crop_thumb(previous_ocr_thumb, box, width, height)) > settings["change_threshold"]:
+                            unchanged = False
+                            break
+                if unchanged:
+                    lines = copy.deepcopy(previous_lines)
+                    stats["unchanged_samples"] += 1
+                else:
+                    key = digest({"pts": frame.pts, "time_base": str(frame.time_base),
+                                  "pixels": hashlib.sha256(image.tobytes()).hexdigest()})
+                    if key in cache.records:
+                        lines = copy.deepcopy(cache.records[key])
+                        stats["cached_samples"] += 1
+                    else:
+                        if engine is None:
+                            print(f"Loading local OCR on CPU: {model_path}", file=sys.stderr, flush=True)
+                            engine = measured("ocr_model_load", adapter, model_path, options)
+                        lines = measured("ocr_full_frame", engine.recognize, image)
+                        validate_lines(lines, width, height)
+                        cache.put(key, lines)
+                        stats["ocr_calls"] += 1
+                    validate_lines(lines, width, height)
+                    lines = upright_vertical_lines(image, lines, angles, recognize_rotated, zipf_frequency,
+                                                   [language for language in (args.source_language, args.secondary_source_language) if language])
+                    previous_ocr_thumb, previous_lines, last_ocr_time = thumb, copy.deepcopy(lines), t
+                matched = set()
+                retry_budget = settings["max_ocr_retries_per_sample"] if not unchanged else 0
+                annotated = image.copy() if not unchanged else None
+                draw = ImageDraw.Draw(annotated) if annotated is not None else None
+                sample_image = str(review_dir/f"sample-{stats['samples']:06d}.jpg") if not unchanged else None
+                groups = group_lines(lines)
+                for group in groups:
+                    raw = group["raw_text"]
+                    character_count = text_character_count(raw)
+                    short = character_count < args.ocr_min_length
+                    same_kind = lambda candidate: bool(candidate.get("automatic_discard")) == short
+                    if short:
+                        stats["discarded_short_blocks"] += 1
+                        text, reasons, suggestions = raw, [], []
+                        language = args.source_language
+                        language_evidence = {"method":"not-assessed", "selected":language,
+                                             "reason":"below-minimum-length"}
+                    else:
+                        language, language_evidence = measured("language_selection", select_source_language, glossary.get(raw,raw), args.source_language,
+                                                                         args.secondary_source_language, settings, zipf_frequency)
+                        prepared, concatenations = raw, []
+                        if getattr(args, "ocr_auto_concat", True) and raw not in glossary:
+                            prepared, concatenations = concatenate_ocr_letters(raw, language, zipf_frequency,
+                                                                             settings["dictionary_min_zipf"])
+                        text, reasons, suggestions = measured("dictionary_review", review_text, prepared, language, group["confidence"],
+                                                           settings, zipf_frequency, glossary)
+                        suggestions.extend(concatenations)
+                        if any(line.get("rotation_recognition", {}).get("ambiguous") for line in group["lines"]):
+                            reasons = sorted(set(reasons + ["ocr-ambiguity"]))
+                    box = group["bbox"]
+                    dictionary_evidence = (measured("dictionary_coverage", dictionary_review.assess, text, language)
+                                           if not short and raw not in glossary else None)
+                    if dictionary_evidence and dictionary_review.flag(dictionary_evidence):
+                        reasons.append("low-dictionary-coverage")
+                    if set(reasons) - {"low-dictionary-coverage"} and retry_budget:
+                        retry_budget -= 1
+                        margin = max(3, round((box[3]-box[1])*0.15))
+                        retry_box = (max(0, int(box[0])-margin), max(0, int(box[1])-margin),
+                                     min(width, math.ceil(box[2])+margin), min(height, math.ceil(box[3])+margin))
+                        crop = image.crop(retry_box)
+                        if group["rotation"]:
+                            crop = crop.rotate(group["rotation"], expand=True)
+                        crop = crop.resize((max(1, round(crop.width*settings["retry_ocr_scale"])),
+                                            max(1, round(crop.height*settings["retry_ocr_scale"]))))
+                        retry_key = digest({"crop_retry": hashlib.sha256(crop.tobytes()).hexdigest(),
+                                            "size": crop.size})
+                        if retry_key in cache.records:
+                            retried = cache.records[retry_key]
+                            stats["cached_retries"] += 1
+                        else:
+                            if engine is None:
+                                engine = measured("ocr_model_load", adapter, model_path, options)
+                            retried = measured("ocr_crop_retry", engine.recognize, crop)
+                            validate_lines(retried, crop.width, crop.height)
+                            cache.put(retry_key, retried)
+                            stats["ocr_calls"] += 1
+                            stats["crop_retries"] += 1
+                        validate_lines(retried, crop.width, crop.height)
+                        retry_text = " ".join(line["text"] for line in sorted(retried, key=lambda l: bounds(l["polygon"])[1]))
+                        retry_confidence = min((l["confidence"] for l in retried), default=0)
+                        suggestions.append({"reason": "crop-retry", "text": retry_text, "confidence": retry_confidence})
+                        if normalized_text(retry_text) == normalized_text(text) and retry_confidence >= settings["ocr_review_confidence"]:
+                            reasons = [r for r in reasons if r != "low-confidence"]
+                        elif retry_text and normalized_text(retry_text) != normalized_text(text):
+                            reasons.append("ocr-ambiguity")
+                    reference = crop_thumb(thumb, box, width, height)
+                    track = next((a for a in active if same_kind(a) and a["id"] not in matched and box_overlap(a["bbox"], box) > 0.65
+                                  and a.get("rotation", 0) == group["rotation"]
+                                  and normalized_text(a["text"]) == normalized_text(text)
+                                  and a.get("language",args.source_language) == language
+                                  and max(abs(x-y) for x, y in zip(a["bbox"], box)) <= settings["max_geometry_drift"]), None)
+                    if track is None:
+                        track = next((a for a in active if same_kind(a) and a["id"] not in matched and box_overlap(a["bbox"], box) > 0.65
+                                      and a.get("rotation", 0) == group["rotation"]
+                                      and confusable_text(a["text"]) == confusable_text(text)
+                                      and a.get("language",args.source_language) == language
+                                      and max(abs(x-y) for x, y in zip(a["bbox"], box)) <= settings["max_geometry_drift"]
+                                      and image_difference(a["_reference"], reference) <= settings["change_threshold"]), None)
+                        if track is not None:
+                            track["review_reasons"] = sorted(set(track["review_reasons"] + ["ocr-ambiguity"]))
+                            track["suggestions"].append({"reason": "recognition-disagreement", "text": text, "timestamp": t})
+                    if track is None:
+                        moving = any(same_kind(a) and normalized_text(a["text"]) == normalized_text(text) for a in active)
+                        # Stop an old label where different text takes its place.
+                        for old in active:
+                            if same_kind(old) and box_overlap(old["bbox"], box) > 0.5:
+                                old["end"] = min(old["end"], t)
+                        active = [a for a in active if not same_kind(a) or box_overlap(a["bbox"], box) <= 0.5]
+                        onset = t
+                        for earlier, earlier_thumb in reversed(recent):
+                            if moving:
+                                break  # A moving block changes position at sample time.
+                            if image_difference(crop_thumb(earlier_thumb, box, width, height), reference) > settings["change_threshold"]:
+                                break
+                            onset = earlier
+                        # Do not backdate a new label across a previous label at the same position.
+                        onset = max([onset] + [min(t, a["end"]) for a in tracks if same_kind(a) and box_overlap(a["bbox"], box) > 0.5])
+                        polygon = group["lines"][0]["polygon"] if len(group["lines"]) == 1 else [
+                            [box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]]
+                        style = measured("background_estimation", estimate_background, image, polygon, settings)
+                        if moving:
+                            reasons.append("moving-text")
+                        if not style["flat"]:
+                            reasons.append("complex-background")
+                        if style["contrast"] < settings["minimum_contrast"]:
+                            reasons.append("low-contrast")
+                        if group["vertical"] or any(rotation(l["polygon"]) > settings["max_rotation_degrees"] for l in group["lines"]):
+                            reasons.append("rotated-text")
+                        track = {"id": f"text-{len(tracks)+1:06d}", "start": onset, "end": t,
+                                 "bbox": box, "polygon": polygon, "raw_text": raw, "text": text,
+                                 "rotation": group["rotation"],
+                                 "language": language, "language_evidence": language_evidence,
+                                 "lines": group["lines"], "line_count": len(group["lines"]),
+                                 "confidence": group["confidence"], "style": style,
+                                 "review_reasons": sorted(set(reasons)), "suggestions": suggestions,
+                                 "dictionary_review": dictionary_evidence,
+                                 "reviewed": False, "enabled": True, "observations": [],
+                                 "review_frame": {"timestamp": t, "pts": frame.pts,
+                                                  "time_base": str(frame.time_base),
+                                                  "image": sample_image}, "_reference": reference}
+                        tracks.append(track)
+                        active.append(track)
+                        crop = image.crop(tuple(map(int, box)))
+                        crop_hash = hashlib.sha256(crop.tobytes()).hexdigest()[:12]
+                        # Keep historical crops usable when filtering changes track IDs.
+                        track["review_crop"] = str(review_dir/f"{track['id']}-{crop_hash}.png")
+                        track["review_image"] = sample_image
+                        measured("save_crop", crop.save, track["review_crop"])
+                    else:
+                        if not unchanged:
+                            track["review_reasons"] = sorted(set(track["review_reasons"] + reasons))
+                            track["suggestions"].extend(suggestions)
+                        if max(abs(a-b) for a, b in zip(box, track["bbox"])) > settings["max_geometry_drift"]:
+                            track["review_reasons"] = sorted(set(track["review_reasons"] + ["moving-text"]))
+                    if short:
+                        track.update(enabled=False, reviewed=True, review_status="rejected", review_reasons=[],
+                                     automatic_discard={"reason":"below-minimum-length",
+                                                        "minimum_characters":args.ocr_min_length,
+                                                        "character_count":character_count})
+                    track["end"] = t + args.video_translation_interval + settings["end_padding_ms"]/1000
+                    matched.add(track["id"])
+                    track["observations"].append({"timestamp": t, "pts": frame.pts, "time_base": str(frame.time_base),
+                                                  "raw_text": raw, "confidence": group["confidence"],
+                                                  "bbox": box, "reused": unchanged,
+                                                  "language": language, "sample_image": sample_image,
+                                                  "region_changed_since_sample": track.pop("_region_changed", False)})
+                    if draw:
+                        draw.rectangle(box, outline="gray" if short else "red" if track["review_reasons"] else "lime", width=2)
+                        draw.text((box[0], max(0, box[1]-14)), track["id"], fill="red")
+                for old in active:
+                    if old["id"] not in matched:
+                        old["end"] = min(old["end"], t)
+                active = [a for a in active if a["id"] in matched]
+                # Snapshot every sampled frame before glossary, automatic joins,
+                # translation or later manual review can change the text.
+                frame_records.append({"id": f"sample-{stats['samples']:06d}",
+                                      "timestamp": t, "pts": frame.pts,
+                                      "time_base": str(frame.time_base), "image": sample_image,
+                                      **summarize_frame_text(group["raw_text"] for group in groups)})
+                # One review image per actual OCR event, no full frame dump.
+                if not unchanged:
+                    annotated.thumbnail((1280, 1280))
+                    measured("save_context", annotated.save, review_dir / f"sample-{stats['samples']:06d}.jpg")
+                progress.update(t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples")
+            if origin is None:
+                raise ValueError("Video contains no decoded frames.")
+            for track in tracks:
+                track.pop("_reference", None)
+                track.pop("_region_changed", None)
+                track["end"] = min(track["end"], last_t)
+            document = {"schema_version": "1.0", "kind": "visual-text", "stage": "ocr",
+                        "source": {**file_identity(media), "width": width, "height": height,
+                                   "video_stream": 0, "time_origin": origin, "duration": last_t,
+                                   "preview_seconds": args.preview_seconds},
+                        "source_language": args.source_language,
+                        "secondary_source_language": args.secondary_source_language,
+                        "frame_ocr": {"version": 1, "sort": "casefold_then_original",
+                                      "separator": "\n", "frames": frame_records},
+                        "processing": {"interval": args.video_translation_interval, "settings": settings,
+                                       "ocr_min_length": args.ocr_min_length,
+                                       "ocr_threads": thread_settings,
+                                       "ocr_rotation": list(angles),
+                                       "ocr_auto_concat": getattr(args, "ocr_auto_concat", True),
+                                       "dictionary_review": dictionary_review.settings,
+                                       "ocr_identity": signature, "stats": stats, "scene_cuts": cuts,
+                                       "glossary": glossary, "review_directory": str(review_dir)},
+                        "tracks": [track for track in tracks if track["end"] > track["start"]]}
+        cache.finish()
+        progress.update(last_t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples", complete=True)
+        return document
+    except BaseException:
+        cache.preserve_pending()
+        raise
+
+
+def load_visual(path, media, source_language, target_language=None):
+    document = load_json(path)
+    return validate_visual(document, media, source_language, target_language)
+
+
+def validate_visual(document, media=None, source_language=None, target_language=None):
+    if (not isinstance(document, dict) or document.get("schema_version") != "1.0"
+            or document.get("kind") != "visual-text" or document.get("stage") not in ("ocr","translated")
+            or not isinstance(document.get("tracks"), list)):
+        raise ValueError("Expected a completed visual-text schema 1.0 JSON document.")
+    source = document.get("source", {})
+    if media is not None and any(source.get(k) != v for k, v in file_identity(media).items()):
+        raise ValueError("Visual JSON source does not match --input.")
+    if source_language is not None and document.get("source_language") != source_language:
+        raise ValueError("Visual JSON source language differs from --source-language.")
+    if not isinstance(document.get("source_language"),str):
+        raise ValueError("Visual JSON must declare its primary source language.")
+    primary = normalize_language(document["source_language"])
+    secondary = document.get("secondary_source_language")
+    if secondary is not None:
+        secondary = normalize_language(secondary)
+        if secondary == primary:
+            raise ValueError("Visual primary and secondary source languages must differ.")
+    if target_language and document.get("target_language") != target_language:
+        raise ValueError("Translated visual JSON target differs from --target-language.")
+    if target_language and document.get("stage") != "translated":
+        raise ValueError("Rendering requires a completed translated visual JSON.")
+    for name in ("width", "height"):
+        if type(source.get(name)) is not int or source[name] <= 0:
+            raise ValueError("Visual JSON needs positive source dimensions.")
+    for name in ("time_origin", "duration"):
+        if type(source.get(name)) not in (int, float) or not math.isfinite(source[name]):
+            raise ValueError("Visual JSON has invalid source timing.")
+    identifiers = set()
+    for track in document["tracks"]:
+        if not isinstance(track, dict) or not isinstance(track.get("id"), str) or track["id"] in identifiers:
+            raise ValueError("Visual track IDs must be unique strings.")
+        identifiers.add(track["id"])
+        if any(type(track.get(k)) not in (int, float) or not math.isfinite(track[k]) for k in ("start", "end")):
+            raise ValueError("Visual track times must be finite.")
+        if not 0 <= track["start"] < track["end"] <= source["duration"] + 0.001:
+            raise ValueError("Visual track timing exceeds the source timeline.")
+        if not isinstance(track.get("text"), str) or not track["text"].strip():
+            raise ValueError("Visual tracks require nonempty source text.")
+        if normalize_language(track.get("language",primary)) not in (primary,secondary):
+            raise ValueError("Visual track language must match the declared primary or secondary language.")
+        validate_lines([{"text": track["text"], "polygon": track["polygon"], "confidence": track["confidence"]}],
+                       source["width"], source["height"])
+        if track.get("bbox") != bounds(track["polygon"]):
+            raise ValueError("Visual track bbox must match its polygon.")
+        if type(track.get("line_count")) is not int or track["line_count"] <= 0:
+            raise ValueError("Visual line_count must be a positive integer.")
+        for name in ("enabled", "reviewed"):
+            if type(track.get(name)) is not bool:
+                raise ValueError(f"Visual track {name} must be a boolean.")
+        if type(track.get("rotation", 0)) is not int or track.get("rotation", 0) not in (0, 90, 270):
+            raise ValueError("Visual track rotation must be 0, 90 or 270.")
+        if not isinstance(track.get("review_reasons"), list) or any(not isinstance(v, str) for v in track["review_reasons"]):
+            raise ValueError("Visual review_reasons must be an array of strings.")
+        if "translated_text" in track and (not isinstance(track["translated_text"], str) or not track["translated_text"].strip()):
+            raise ValueError("translated_text must be nonempty when supplied.")
+        if "review_status" in track and track["review_status"] not in ("accepted","rejected"):
+            raise ValueError("Visual review_status must be accepted or rejected when present.")
+    return document
+
+
+def secondary_translation_path(path, language, target):
+    return path.with_name(f"{path.stem}.{language}-{target}{path.suffix}")
+
+
+def translation_plans(args, document=None):
+    languages = {args.source_language}
+    if args.secondary_source_language:
+        languages.add(args.secondary_source_language)
+    if document:
+        languages.update(track.get("language",args.source_language) for track in document["tracks"])
+    plans = {}
+    for language in sorted(languages):
+        if language == args.target_language:
+            continue
+        model = model_config("translate", args.config_path, language, args.target_language, backend=args.translation_backend)
+        path = args.translation_model_path if language == args.source_language else None
+        plans[language] = (model, (path or Path(model["directory"])).expanduser().resolve())
+    return plans
+
+
+def translate_tracks(args, document, path, model, model_path):
+    result = copy.deepcopy(document)
+    result["stage"], result["target_language"] = "translated", args.target_language
+    groups = {}
+    passed = 0
+    for track in result["tracks"]:
+        # A previously translated document is a reusable source, including its
+        # rejected/unclear tracks. Never carry their old target text into a new render.
+        track.pop("translated_text", None)
+        track.pop("translation_status", None)
+        track.pop("translation_outdated", None)
+        track.pop("translation_dictionary_review", None)
+        if not track["enabled"] or (not track["reviewed"] and
+                set(track["review_reasons"]) & {"low-confidence","ocr-ambiguity"}):
+            continue
+        language = track.get("language",args.source_language)
+        if language == args.target_language:
+            track["translated_text"] = track["text"]
+            track["translation_status"] = "already-target-language"
+            passed += 1
+        else:
+            groups.setdefault(language,[]).append(track)
+    if set(groups) == {args.source_language} and not passed:
+        return _translate_track_group(args,result,path,model,model_path)
+    if passed:
+        print(f"Preserving {passed} visual blocks already in {args.target_language}.",file=sys.stderr,flush=True)
+    # Resolve all actual pairs before loading a model for any group.
+    plans = {}
+    for language in groups:
+        if language == args.source_language:
+            plans[language] = model, model_path
+        else:
+            resolved = model_config("translate",args.config_path,language,args.target_language,backend=args.translation_backend)
+            plans[language] = resolved, Path(resolved["directory"]).expanduser().resolve()
+    metadata = {}
+    for language, tracks in groups.items():
+        group_args = copy.copy(args)
+        group_args.source_language = language
+        group_doc = {**result,"tracks":tracks,"processing":copy.deepcopy(result["processing"])}
+        group_path = path if language == args.source_language else secondary_translation_path(path,language,args.target_language)
+        translated = _translate_track_group(group_args,group_doc,group_path,*plans[language])
+        by_id = {track["id"]:track for track in translated["tracks"]}
+        for track in tracks:
+            track.update(by_id[track["id"]])
+        metadata[language] = translated["processing"].get("translation",{})
+    result["processing"]["translation"] = {"language_groups":metadata,"already_target_blocks":passed}
+    if not groups:
+        print(format_progress(100, 0, "Visual translation", f"{passed} blocks already in target language; no model needed."),file=sys.stderr,flush=True)
+    return result
+
+
+def _translate_track_group(args, document, path, model, model_path):
+    from .dependencies import ensure_dependencies
+    from .gpu_errors import gpu_call
+    from .translation import source_pieces
+
+    progress_started = time.monotonic()
+    result = copy.deepcopy(document)
+    progress_label = f"Visual translation ({args.source_language}->{args.target_language})"
+    result["stage"], result["target_language"] = "translated", args.target_language
+    eligible = [t for t in result["tracks"] if t["enabled"] and
+                (t["reviewed"] or not set(t["review_reasons"]) & {"low-confidence", "ocr-ambiguity"})]
+    if not eligible:
+        print("No accepted visual text to translate. Review OCR JSON and mark corrected tracks reviewed=true.", file=sys.stderr)
+        print(format_progress(100, time.monotonic()-progress_started, progress_label, "0/0 unique blocks"), file=sys.stderr, flush=True)
+        return result
+    setup = stage_args(args, "translate", model, model_path, args.translation_device)
+    ensure_model(setup)
+    adapter = backend_class("translate", model["backend"], args.config_path, model=model)
+    adapter.validate_model(model_path)
+    ensure_dependencies(setup)
+    options = parse_options(args.translation_backend_option, adapter.options)
+    identity = {"version": 1, "source": args.source_language, "target": args.target_language,
+                "configuration": adapter.configuration, "options": options, "device": args.translation_device,
+                "files": [file_identity(p) for p in sorted(model_path.rglob("*")) if p.is_file()],
+                "runtime": runtime_identity(adapter)}
+    cache = VisualCache(path.with_suffix(".translation-cache.jsonl"), identity, args.resume)
+    backend = None
+    unique = {normalized_text(t["text"]): None for t in eligible}
+    missing = []
+    for text in unique:
+        key = digest({"text": text, "identity": identity})
+        if key in cache.records:
+            value = cache.records[key]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Corrupt visual translation cache.")
+            unique[text] = value
+        else:
+            missing.append((text, key))
+    reused = len(unique)-len(missing)
+    try:
+        if missing:
+            backend = gpu_call(setup, adapter, model_path, options,
+                               target_prefix=model.get("target_prefix", ""), device=args.translation_device)
+        # Batch independent labels, splitting oversized blocks without truncation.
+        units = []
+        for text, key in missing:
+            pieces = list(source_pieces({"id": key, "text": text, "start": 0, "end": 1}, backend))
+            units.extend((text, key, piece["source_text"]) for piece in pieces)
+        outputs = {text: [] for text, _ in missing}
+        counts = {text: sum(u[0] == text for u in units) for text, _ in missing}
+        completed, last_percent = reused, reused*100//max(1, len(unique))
+        initial_percent = reused*100/max(1,len(unique))
+        print(format_progress(last_percent, time.monotonic()-progress_started, progress_label,
+                              f"{completed}/{len(unique)} unique blocks | {reused} cached",
+                              initial_percent=initial_percent), file=sys.stderr, flush=True)
+        for offset in range(0, len(units), args.batch_size):
+            batch = units[offset:offset+args.batch_size]
+            values = gpu_call(setup, backend.translate_batch, [u[2] for u in batch])
+            if len(values) != len(batch) or any(not isinstance(v, str) or not v.strip() for v in values):
+                raise ValueError("Translation backend returned invalid visual text results.")
+            for (text, key, _), value in zip(batch, values):
+                outputs[text].append(value)
+                if len(outputs[text]) == counts[text]:
+                    unique[text] = " ".join(outputs[text])
+                    cache.put(key, unique[text])
+                    completed += 1
+            percent = completed*100//max(1, len(unique))
+            if percent > last_percent:
+                print(format_progress(percent, time.monotonic()-progress_started, progress_label,
+                                      f"{completed}/{len(unique)} unique blocks",
+                                      initial_percent=initial_percent), file=sys.stderr, flush=True)
+                last_percent = percent
+        for track in eligible:
+            track["translated_text"] = unique[normalized_text(track["text"])]
+        result["processing"]["translation"] = {"unique_blocks": len(unique), "reused_blocks": reused, "identity": identity,
+            "retranslation": {"backend":model["backend"],"model_path":str(model_path.resolve()),
+                              "source":args.source_language,"target":args.target_language,
+                              "target_prefix":model.get("target_prefix",""),"device":args.translation_device,
+                              "batch_size":args.batch_size,
+                              "options":{**{name:spec.default for name,spec in adapter.options.items()},**options}}}
+        cache.finish()
+        return result
+    except BaseException:
+        cache.preserve_pending()
+        raise
+    finally:
+        if backend is not None:
+            torch = getattr(backend, "torch", None)
+            del backend
+            if args.translation_device == "cuda" and torch is not None:
+                torch.cuda.empty_cache()
+
+
+def run_video_translation(args):
+    args.source_language = normalize_language(args.source_language)
+    if args.secondary_source_language:
+        args.secondary_source_language = normalize_language(args.secondary_source_language)
+        if args.secondary_source_language == args.source_language:
+            raise ValueError("--secondary-source-language must differ from --source-language.")
+    if args.target_language:
+        args.target_language = normalize_language(args.target_language)
+    stages = [s for s in ("ocr", "translate", "render") if s not in args.skip]
+    limit = ("ocr", "translate", "render").index(args.stop_after)
+    stages = [s for s in stages if ("ocr", "translate", "render").index(s) <= limit]
+    if not stages:
+        print("All visual-text stages skipped.")
+        return 0
+    for name in ("video_translation_interval", "preview_seconds"):
+        value = getattr(args, name)
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError(f"--{name.replace('_', '-')} must be finite and positive.")
+    if args.batch_size <= 0:
+        raise ValueError("--batch-size must be positive.")
+    if args.ocr_min_length < 0:
+        raise ValueError("--ocr-min-length must be nonnegative (0 disables filtering).")
+    rotation_angles(getattr(args, "ocr_rotation", "90,270"))
+    if type(args.ocr_threads) is not int or args.ocr_threads <= 0:
+        raise ValueError("--ocr-threads must be a positive integer.")
+    if args.ocr_review_confidence is not None and (not math.isfinite(args.ocr_review_confidence) or not 0 <= args.ocr_review_confidence <= 1):
+        raise ValueError("--ocr-review-confidence must be a finite fraction between 0 and 1.")
+    if any(s in stages for s in ("translate", "render")) and not args.target_language:
+        raise ValueError("--target-language is required for translation/rendering.")
+    if args.source_language == args.target_language:
+        raise ValueError("Source and target languages must differ.")
+    if args.translated_audio and "render" not in stages:
+        raise ValueError("--translated-audio requires an enabled render stage.")
+    if args.audio_stream is not None and (args.audio_stream < 0 or not args.translated_audio):
+        raise ValueError("--audio-stream must be nonnegative and requires --translated-audio.")
+    media = args.input.expanduser().resolve()
+    if not media.is_file():
+        raise ValueError(f"Input video not found: {media}")
+    config = read_config(args.config_path)
+    settings = settings_from_config(config, ocr_review_confidence=args.ocr_review_confidence)
+    suffix = ".preview" if args.preview_seconds is not None else ""
+    folder = media.parent/f"{media.stem}_generated"
+    ocr_path = (args.ocr_output or folder/f"{media.stem}.visual.{args.source_language}{suffix}.json").expanduser().resolve()
+    translated_path = (args.translation_output or folder/f"{media.stem}.visual.{args.target_language}{suffix}.json").expanduser().resolve()
+    output = (args.output or folder/f"{media.stem}.visual.{args.target_language}{suffix}.mp4").expanduser().resolve()
+    if output.suffix.lower() != ".mp4" or any(p.suffix.lower() != ".json" for p in (ocr_path, translated_path)):
+        raise ValueError("Visual output requires .mp4; OCR/translation outputs require .json.")
+    if len({ocr_path, translated_path, output}) != 3:
+        raise ValueError("Visual output paths must be distinct.")
+    document = None
+    if "ocr" not in stages and "translate" in stages:
+        document = load_visual(ocr_path,media,args.source_language)
+    if "translate" not in stages and "render" in stages:
+        document = load_visual(translated_path,media,args.source_language,args.target_language)
+    if document is not None:
+        secondary = document.get("secondary_source_language")
+        if args.secondary_source_language is not None and args.secondary_source_language != secondary:
+            raise ValueError("--secondary-source-language differs from saved OCR; rerun with OCR enabled to rebuild language decisions.")
+        args.secondary_source_language = secondary
+    model = model_config("ocr", args.config_path, backend=args.ocr_backend) if "ocr" in stages else None
+    model_path = (args.ocr_model_path or Path(model["directory"])).expanduser().resolve() if model else None
+    if model:
+        for language in (args.source_language,args.secondary_source_language):
+            if language is not None and language not in model.get("languages", []):
+                raise ValueError(f"Selected OCR model does not declare support for {language}.")
+    plans = translation_plans(args,document) if "translate" in stages else {}
+    translation_model, translation_model_path = plans.get(args.source_language,(None,None))
+    glossary = {}
+    if args.glossary and "ocr" in stages:
+        glossary = load_json(args.glossary.expanduser().resolve())
+        if not isinstance(glossary, dict) or any(not isinstance(k, str) or not k.strip() or
+                                               not isinstance(v, str) or not v.strip() for k, v in glossary.items()):
+            raise ValueError("--glossary requires a JSON object of nonempty source text corrections.")
+    protected = [media]
+    if args.translated_audio:
+        args.translated_audio = args.translated_audio.expanduser().resolve()
+        if not args.translated_audio.is_file():
+            raise ValueError(f"Translated audio not found: {args.translated_audio}")
+        protected.extend([args.translated_audio, args.translated_audio.with_suffix(".json")])
+    protected.extend(p.expanduser().resolve() for p in (args.glossary, args.font, args.config_path) if p)
+    outputs = tuple(p for s, p in (("ocr", ocr_path), ("translate", translated_path), ("render", output),
+                                   ("render", output.with_suffix(".render.json"))) if s in stages)
+    if len(set(outputs)) != len(outputs):
+        raise ValueError("Visual JSON, video and render report paths must be distinct.")
+    if "ocr" in stages:
+        review_dir = ocr_path.with_suffix(".review")
+        if review_dir.exists() and not review_dir.is_dir():
+            raise ValueError(f"Review image path is not a directory: {review_dir}")
+        outputs += tuple(review_dir.glob("text-*.png")) + tuple(review_dir.glob("sample-*.jpg"))
+    # Skipped artifacts are protected inputs, never overwritten by another stage.
+    protected.extend(p for s, p in (("ocr", ocr_path), ("translate", translated_path)) if s not in stages)
+    cache_paths = [ocr_path.with_suffix(".ocr-cache.jsonl"), translated_path.with_suffix(".translation-cache.jsonl")]
+    cache_paths.extend(secondary_translation_path(translated_path,language,args.target_language).with_suffix(".translation-cache.jsonl")
+                       for language in plans if language != args.source_language)
+    extra_locations = [ocr_path.with_suffix(".review").resolve()] if "ocr" in stages else []
+    for candidate in (*outputs, *cache_paths, *extra_locations):
+        if candidate in protected:
+            raise ValueError(f"Visual output/cache must not replace an input: {candidate}")
+        for root in (model_path, *(pair[1] for pair in plans.values())):
+            if root and candidate.is_relative_to(root):
+                raise ValueError("Visual outputs/cache must be outside model directories.")
+    args.overwrite = check_outputs(outputs, media, model_path, args.overwrite)
+    # Validate reused artifacts and renderer dependencies before expensive inference.
+    if document is not None and document["source"].get("preview_seconds") != args.preview_seconds:
+        raise ValueError("Visual JSON preview range differs; use the same --preview-seconds or a full artifact.")
+    if "render" in stages:
+        ensure_packages({"av": ("av", "av>=11"), "Pillow": ("PIL", "Pillow>=11,<13")}, args.auto_install)
+        from .visual_render import preflight_render
+        preflight_render(args, media, settings)
+    if "ocr" in stages:
+        args.active_command, args.active_device = "ocr", "cpu"
+        document = analyze_video(args, media, ocr_path, model, model_path, settings, glossary)
+        from .visual_frame_text import update_frame_text_lengths
+        document = update_frame_text_lengths(document)
+        save_json(ocr_path, document, args.overwrite)
+        print(f"Wrote OCR tracks: {ocr_path}")
+    if "translate" in stages:
+        args.active_command, args.active_device = "translate", args.translation_device
+        document = translate_tracks(args, document, translated_path, translation_model, translation_model_path)
+        from .visual_dictionary import DictionaryReview
+        assessor = DictionaryReview(config, config_path=args.config_path, auto_install=args.auto_install)
+        if assessor.settings["enabled"]:
+            document = assessor.assess_document(document)
+        from .visual_frame_text import update_frame_text_lengths
+        document = update_frame_text_lengths(document)
+        save_json(translated_path, document, args.overwrite)
+        # Translation journals are recovery files, not user-facing artifacts.
+        # Keep them if inference or publication fails; remove them only after
+        # the translated document has been published successfully.
+        for cache_path in cache_paths[1:]:
+            cache_path.unlink(missing_ok=True)
+        print(f"Wrote translated visual text: {translated_path}")
+    if "render" in stages:
+        args.active_command, args.active_device = "translate-video-text", "cpu"
+        # Re-read the published JSON through the same validation used by skipped stages.
+        document = load_visual(translated_path, media, args.source_language, args.target_language)
+        from .visual_render import render_video
+        render_video(args, media, output, document, settings)
+        print(f"Wrote translated video: {output}")
+    return 0

@@ -14,12 +14,20 @@ from . import __version__
 from .options import describe_type, parse_options
 from .output import OperationCancelled, check_outputs, default_transcription_output, output_paths, write_outputs
 from .gpu_errors import failure_message, gpu_call, print_cpu_fallback
+from .progress import format_progress
+from .visual_orientation import rotation_argument
 
 
 def boolean_argument(value: str) -> bool:
     if value.lower() not in ("true", "false"):
         raise argparse.ArgumentTypeError("Use true or false.")
     return value.lower() == "true"
+
+
+class OCRThreadsAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.ocr_threads_explicit = True
 
 
 def audio_bitrate_argument(value: str) -> int:
@@ -68,6 +76,51 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     parser = argparse.ArgumentParser(description="Transcribe, translate, synthesize narration and assemble translated videos locally.")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
+    visual_review = commands.add_parser("review-video-text", help="Open a local GUI to accept, edit or reject visual text in a completed JSON.")
+    visual_review.add_argument("--input", type=Path, help="OCR or translated visual JSON; otherwise choose a file in the GUI.")
+    visual_review.add_argument("--review-directory", type=Path, help="Override the folder containing text crops and context images.")
+    visual_review.add_argument("--field", choices=["source", "translation"], help="Initially focus the source or translation editor; both are shown in translated files. Default from JSON stage.")
+    visual_review.add_argument("--dictionary-check", nargs="?", const=True, type=boolean_argument, default=True, metavar="true|false",
+                               help="Reassess source/translation dictionary coverage on opening and saving (default: true).")
+    visual_review.add_argument("--verbose", action="store_true")
+    add_dependency_arguments(visual_review)
+    visual = commands.add_parser("translate-video-text", help="OCR, translate and overlay sampled video text; preserve audio.")
+    visual.add_argument("--input", type=Path, required=True, help="Original video; never modified.")
+    visual.add_argument("--output", type=Path, help="MP4 output; default: <input-stem>_generated/<stem>.visual.<target>.mp4")
+    visual.add_argument("--ocr-output", type=Path, help="Editable OCR tracks JSON.")
+    visual.add_argument("--translation-output", type=Path, help="Editable translated visual tracks JSON.")
+    visual.add_argument("--translated-audio", type=Path, help="Optional AAC/M4A narration: replace the selected audio track during rendering.")
+    visual.add_argument("--audio-stream", type=int, help="Original audio track to replace; default from narration report, otherwise 0.")
+    visual.add_argument("--source-language", default="de", help="Explicit OCR source language (default: de).")
+    visual.add_argument("--secondary-source-language", help="Optional second OCR source language; choose the more plausible dictionary reading per block.")
+    visual.add_argument("--target-language", help="Required when translating or rendering.")
+    visual.add_argument("--video-translation-interval", type=float, default=1.0, help="Seconds between OCR samples (default: 1).")
+    visual.add_argument("--ocr-backend", help="Registered OCR adapter; default from config.json.")
+    visual.add_argument("--ocr-model-path", type=Path)
+    visual.add_argument("--ocr-backend-option", action="append", default=[], metavar="KEY=VALUE")
+    visual.add_argument("--ocr-review-confidence", type=float, help="OCR confidence required to avoid low-confidence review, from 0 to 1; default from video-translation.ocr_review_confidence (0.85).")
+    visual.add_argument("--ocr-min-length", type=int, default=3, help="Discard OCR blocks with fewer than N letters/digits before review (default: 3; 0 disables).")
+    visual.add_argument("--ocr-rotation", type=rotation_argument, default="90,270",
+                        help="Extra recognition rotations for tall text crops: 90,270 (also 90,-90); none disables. Default: 90,270.")
+    visual.add_argument("--ocr-auto-concat", nargs="?", const=True, default=True,
+                        type=boolean_argument, metavar="true|false",
+                        help="Join dictionary-supported single-letter OCR fragments (default: true).")
+    visual.add_argument("--ocr-threads", type=int, default=4, action=OCRThreadsAction,
+                        help="CPU inference threads per OCR operation (default: 4); capped to available CPUs at runtime.")
+    visual.add_argument("--translation-backend", help="Reuse a registered text translation adapter.")
+    visual.add_argument("--translation-model-path", type=Path)
+    visual.add_argument("--translation-backend-option", action="append", default=[], metavar="KEY=VALUE")
+    visual.add_argument("--translation-device", choices=["cpu", "cuda"], default="cpu")
+    visual.add_argument("--batch-size", type=int, default=4)
+    visual.add_argument("--font", type=Path, help="TrueType/OpenType font; choose one covering the target alphabet.")
+    visual.add_argument("--glossary", type=Path, help="JSON object of exact OCR text corrections; values are source-language text.")
+    visual.add_argument("--skip", action="append", choices=["ocr", "translate", "render"], default=[], metavar="STAGE")
+    visual.add_argument("--stop-after", choices=["ocr", "translate", "render"], default="render")
+    visual.add_argument("--preview-seconds", type=float, help="Process only the first N seconds; use distinct preview outputs.")
+    visual.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    visual.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    visual.add_argument("--verbose", action="store_true")
+    add_dependency_arguments(visual)
     validate_config = commands.add_parser("validate-config", help="Validate backends, models, language routing and command defaults.")
     validate_config.add_argument("--config", dest="config_path", type=Path,
                                  help="Application configuration JSON (default: packaged config.json).")
@@ -297,6 +350,14 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.command == "review-video-text":
+        from .visual_review import run_visual_review
+
+        return run_visual_review(args)
+    if args.command == "translate-video-text":
+        from .video_translation import run_video_translation
+
+        return run_video_translation(args)
     if args.command == "prepare-speech":
         from .pronunciation import run_prepare_speech
 
@@ -443,9 +504,10 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         nonlocal last_report
         now = time.monotonic()
         if now - last_report >= 5:
-            percent = min(100, end / duration * 100) if duration else 100
-            print(f"  {percent:5.1f}% | audio {end:.1f}/{duration:.1f}s | "
-                  f"elapsed {now - started:.0f}s", file=sys.stderr, flush=True)
+            percent = min(99, end / duration * 100) if duration else None
+            initial = checkpoint.start_seconds / duration * 100 if duration else 0
+            print(format_progress(percent, now-started, "Transcription", f"audio {end:.1f}/{duration:.1f}s",
+                                  initial_percent=initial), file=sys.stderr, flush=True)
             last_report = now
 
     try:
@@ -460,6 +522,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         checkpoint.finish()
         # Resolve even if a future backend returns metadata without a callback.
         transcription_info(info)
+        print(format_progress(100, time.monotonic()-started, "Transcription",
+                              f"audio {len(audio)/16000:.1f}/{len(audio)/16000:.1f}s"), file=sys.stderr, flush=True)
     except BaseException:
         checkpoint.preserve_pending()
         print(f"\nSaved transcription remains at:\n{checkpoint_path}\n"
@@ -576,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("prepare-speech requires --input PATH.")
         if args.command == "synthesize" and "--pronunciation-map" not in supplied:
             args.pronunciation_map = None
-        if args.command not in ("translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
+        if args.command not in ("review-video-text", "translate-video-text", "translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         return run(args, parser)
     except OperationCancelled as error:
@@ -590,6 +654,8 @@ def main(argv: list[str] | None = None) -> int:
 
         active = getattr(args, "active_command", args.command)
         selected = (getattr(args, "transcription_backend", None) if active == "transcribe" and args.command == "run"
+                    else getattr(args, "ocr_backend", None) if active == "ocr" and args.command == "translate-video-text"
+                    else getattr(args, "translation_backend", None) if active == "translate" and args.command == "translate-video-text"
                     else getattr(args, "translation_backend", None) if active == "translate" and args.command == "run"
                     else getattr(args, "resolved_model", {}).get("backend") or getattr(args, "backend", None))
         command = format_command([sys.executable, "-m", "pip", "install",

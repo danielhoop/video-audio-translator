@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import wave
+import time
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -18,6 +19,7 @@ from .models import ensure_model, model_config, model_filenames, normalize_langu
 from .options import describe_type, parse_options
 from .output import check_outputs
 from .gpu_errors import gpu_call
+from .progress import format_progress
 from .translation import load_transcript
 from .pronunciation import apply_pronunciations, load_pronunciation_map
 
@@ -229,7 +231,7 @@ def synthesis_paths(input_path: Path, output: Path | None, model: str, voice: st
                     preview: bool) -> tuple[Path, Path]:
     if output is None:
         suffix = ".preview" if preview else ""
-        output = input_path.parent / f"{input_path.stem}.{model}.{voice}{suffix}"
+        output = input_path.parent / f"{input_path.stem}.voices{suffix}"
     else:
         output = output.expanduser().resolve()
     stem = re.sub(r"\.(m4a|wav|json)$", "", output.name, flags=re.IGNORECASE)
@@ -319,8 +321,7 @@ def run_synthesis(args) -> int:
     map_path = getattr(args, "pronunciation_map", None)
     pronunciations = (load_pronunciation_map(map_path, document["language"])
                       if map_path is not None else None)
-    print(f"Synthesis: {config['name']} — backend {config['backend']} — language {document['language']} — voice {voice}",
-          file=sys.stderr, flush=True)
+    configured_voice_pool = voice
     voices, overrides = voice_configuration(args, config, language_settings)
     speaker_numbers = {}
     for segment in document["segments"]:
@@ -332,6 +333,11 @@ def run_synthesis(args) -> int:
         raise ValueError(f"--speaker-voice refers to speaker(s) not present in the transcript: {sorted(unknown)}")
     speaker_voices = {speaker: overrides.get(number, voices[number % len(voices)])
                       for speaker, number in speaker_numbers.items()}
+    voices = list(dict.fromkeys(speaker_voices[str(segment.get("speaker_id", 0))]
+                               for segment in document["segments"][:args.max_segments] if segment["text"].strip()))
+    voice = "+".join(voices)
+    print(f"Synthesis: {config['name']} — backend {config['backend']} — language {document['language']} — voice {voice}",
+          file=sys.stderr, flush=True)
     validate_synthesis_parameters(args)
     settings = synthesis_options(backend_class, args.backend_option)
     args.resolved_model = config
@@ -400,7 +406,7 @@ def run_synthesis(args) -> int:
                  "runtime": {name: runtime_version(name) for name in backend_class.runtime_distributions},
                  "device": args.device,
                  "language": document["language"],
-                 "phonemizer": language_settings.get("phonemizer"), "voice": voice,
+                 "phonemizer": language_settings.get("phonemizer"), "voice": configured_voice_pool,
                  "speed": args.speed, "settings": settings, "cache_version": 1}
     signature["backend_configuration"] = backend_class.configuration
     if pronunciations is not None:
@@ -451,6 +457,7 @@ def run_synthesis(args) -> int:
     temporary_json = None
     records = []
     position = 0
+    progress_started = time.monotonic()
     try:
         print(f"Encoding AAC/M4A at {bit_rate / 1000:g} kb/s ({bit_rate_source}).",
               file=sys.stderr, flush=True)
@@ -526,8 +533,8 @@ def run_synthesis(args) -> int:
                                 "remaining_timeline_overlap_seconds": timeline_overlap,
                                 "start": start / sample_rate, "end": position / sample_rate,
                                 "start_drift_seconds": drift, "clip": str(clip), "reused": reused})
-                print(f"  {index / len(passages):6.1%} | passage {index}/{len(passages)} | "
-                      f"{'cached' if reused else 'generated'} | {len(pcm) / 2 / sample_rate:.1f}s audio | speed {speed:.6g}",
+                print(format_progress(index*100/len(passages), time.monotonic()-progress_started, "Synthesis",
+                      f"passage {index}/{len(passages)} | {'cached' if reused else 'generated'} | {len(pcm) / 2 / sample_rate:.1f}s audio | speed {speed:.6g}"),
                       file=sys.stderr, flush=True)
             source_duration = (document.get("source") or {}).get("duration_seconds", segments[-1]["end"])
             if type(source_duration) not in (int, float) or not math.isfinite(source_duration) or source_duration < 0:
@@ -559,7 +566,7 @@ def run_synthesis(args) -> int:
                   "duration_seconds": position / sample_rate, "audio_path": str(paths[0]),
                   "processing": signature, "segments": records}
         temporary_json = temporary_path(paths[1])
-        temporary_json.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        temporary_json.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
                                   encoding="utf-8")
         publish(temporary_audio, paths[0], args.overwrite)
         publish(temporary_json, paths[1], args.overwrite)

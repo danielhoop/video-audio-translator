@@ -1,0 +1,366 @@
+"""Composite cached text patches on original frames and optionally replace narration."""
+
+import heapq
+import math
+import os
+import sys
+from contextlib import ExitStack
+from fractions import Fraction
+from pathlib import Path
+
+from .muxing import copy_stream, packets, replacement_track, stream_start
+from .synthesis import publish, temporary_path
+from .visual_text import validate_picture, readable_colors
+from .visual_progress import VideoProgress
+
+
+def resolve_font(args, settings):
+    from PIL import ImageFont
+    explicit = args.font or settings["font"]
+    candidates = [str(Path(explicit).expanduser().resolve())] if explicit else [
+        str(Path(os.environ.get("WINDIR", "C:/Windows"))/"Fonts"/"arial.ttf"),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf",
+    ]
+    for candidate in candidates:
+        try:
+            return ImageFont.truetype(candidate, 20).path
+        except OSError:
+            continue
+    raise ValueError("No usable font found. Supply --font PATH to a TrueType/OpenType font covering the target language.")
+
+
+def inspect_audio(args, video, audio):
+    if len(audio.streams.audio) != 1 or audio.streams.audio[0].codec_context.name != "aac":
+        raise ValueError("--translated-audio must contain exactly one AAC audio track (synthesis M4A output).")
+    track = replacement_track(args, args.input.expanduser().resolve(), args.translated_audio)
+    if video.streams.audio and track >= len(video.streams.audio):
+        raise ValueError("--audio-stream exceeds the original audio track count; use list-audio-tracks.")
+    if not video.streams.audio and track != 0:
+        raise ValueError("Original video has no audio; omit --audio-stream or use 0.")
+    return track
+
+
+def preflight_render(args, media, settings):
+    import av
+
+    args.resolved_visual_font = resolve_font(args, settings)
+    with av.open(str(media)) as video:
+        if len(video.streams.video) != 1:
+            raise ValueError("Visual rendering currently requires exactly one video stream.")
+        stream = video.streams.video[0]
+        if stream.width % 2 or stream.height % 2:
+            raise ValueError("Visual rendering currently requires even video dimensions for yuv420p.")
+        if stream.metadata.get("rotate", "0") not in ("0", "", None):
+            raise ValueError("Rotated video metadata is unsupported; normalize orientation first.")
+        if stream.codec_context.format and any(c.bits > 8 for c in stream.codec_context.format.components):
+            raise ValueError("High-bit-depth/HDR video is unsupported by the initial 8-bit visual renderer.")
+        first_frame = next(video.decode(stream), None)
+        if first_frame is None:
+            raise ValueError("Video contains no decoded frames.")
+        validate_picture(first_frame)
+        try:
+            av.Codec(settings["encoder"], "w")
+        except Exception as error:
+            raise ValueError(f"Video encoder {settings['encoder']!r} is unavailable: {error}") from error
+        if args.translated_audio:
+            if media == args.translated_audio:
+                raise ValueError("--translated-audio must differ from --input.")
+            with av.open(str(args.translated_audio)) as audio:
+                inspect_audio(args, video, audio)
+
+
+def wrap_text(draw, text, font, width):
+    lines = []
+    for paragraph in text.splitlines() or [text]:
+        current = ""
+        for word in paragraph.split():
+            if draw.textbbox((0, 0), word, font=font)[2] > width:
+                return None
+            candidate = f"{current} {word}".strip()
+            if current and draw.textbbox((0, 0), candidate, font=font)[2] > width:
+                lines.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+    return "\n".join(lines)
+
+
+def enlarged_layout(draw, text, font, original_box, dimensions, pad, spacing):
+    """Find the smallest uniform four-sided growth that fits at the minimum font."""
+    original_width = original_box[2]-original_box[0]
+    original_height = original_box[3]-original_box[1]
+    maximum = math.ceil(max(dimensions[0]-original_width, dimensions[1]-original_height)/2)
+
+    def measure(growth):
+        width = min(dimensions[0], original_width+2*growth)
+        height = min(dimensions[1], original_height+2*growth)
+        if width <= 2*pad or height <= 2*pad:
+            return None
+        wrapped = wrap_text(draw, text, font, width-2*pad)
+        if wrapped is None:
+            return None
+        extent = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
+        tw, th = extent[2]-extent[0], extent[3]-extent[1]
+        if tw > width-2*pad or th > height-2*pad:
+            return None
+        # Center first. When an edge prevents half the growth, transfer it to
+        # the opposite side, retaining the full size until the frame is full.
+        left = min(max(0, round((original_box[0]+original_box[2]-width)/2)), dimensions[0]-width)
+        top = min(max(0, round((original_box[1]+original_box[3]-height)/2)), dimensions[1]-height)
+        box = [left, top, left+width, top+height]
+        return box, wrapped, extent
+
+    if measure(maximum) is None:
+        raise ValueError("Translation does not fit within the video frame even after enlarging the box at minimum_font_size.")
+    # Wrapping gets no taller as the width increases. Binary search finds the
+    # first fitting pixel of uniform growth without testing every frame width.
+    lo, hi = 1, maximum
+    while lo < hi:
+        middle = (lo+hi)//2
+        if measure(middle) is None:
+            lo = middle+1
+        else:
+            hi = middle
+    box, wrapped, extent = measure(hi)
+    return box, wrapped, extent, hi
+
+
+def make_patch(track, dimensions, font_path, settings):
+    from PIL import Image, ImageDraw, ImageFont
+
+    angle = track.get("rotation", 0)
+    if angle:
+        from .visual_orientation import rotate_box
+        if angle not in (90, 270):
+            raise ValueError("Visual rotation must be 0, 90 or 270.")
+        upright_dimensions = (dimensions[1], dimensions[0])
+        upright = dict(track, rotation=0, bbox=rotate_box(track["bbox"], dimensions, angle))
+        patch, _, layout = make_patch(upright, upright_dimensions, font_path, settings)
+        patch = patch.rotate(-angle, expand=True)
+        for key in ("bbox", "original_bbox"):
+            if key in layout:
+                layout[key] = rotate_box(layout[key], upright_dimensions, 360-angle)
+        layout["rotation"] = angle
+        return patch, tuple(layout["bbox"][:2]), layout
+
+    text = track["translated_text"]
+    x0, y0, x1, y1 = track["bbox"]
+    pad = max(2, round((y1-y0)*settings["padding"]))
+    box = [max(0, math.floor(x0)-pad), max(0, math.floor(y0)-pad),
+           min(dimensions[0], math.ceil(x1)+pad), min(dimensions[1], math.ceil(y1)+pad)]
+    width, height = box[2]-box[0], box[3]-box[1]
+    style = track.get("style", {})
+    for key in ("background", "foreground"):
+        color = style.get(key)
+        if not isinstance(color, list) or len(color) != 3 or any(type(v) is not int or not 0 <= v <= 255 for v in color):
+            raise ValueError(f"Track {track['id']} requires an RGB {key} color.")
+    palette = [style["foreground"], *(list(bytes.fromhex(color[1:])) for color in settings["foreground_palette"])]
+    background, foreground, ratio, fallback = readable_colors(style["background"], palette, settings["minimum_contrast"])
+    patch = Image.new("RGB", (width, height), tuple(background))
+    draw = ImageDraw.Draw(patch)
+    original_box = list(box)
+    minimum_size = settings["minimum_font_size"]
+    if minimum_size > 2*max(dimensions):
+        raise ValueError("minimum_font_size is too large for the video frame.")
+    max_size = max(settings["minimum_font_size"], round((y1-y0)/max(1, track.get("line_count", 1))))
+    # Guard manual JSON edits from allocating arbitrarily large fonts.
+    max_size = max(minimum_size, min(max_size, height, 512))
+    for size in range(max_size, minimum_size-1, -1):
+        font = ImageFont.truetype(font_path, size)
+        missing = font.getmask("\U0010ffff")
+        missing_key = (missing.size, bytes(missing))
+        for char in set(text)-set("\n\r\t "):
+            mask = font.getmask(char)
+            if (mask.size, bytes(mask)) == missing_key:
+                raise ValueError(f"Font lacks character {char!r}; choose another --font.")
+        spacing = max(1, round(size*0.15))
+        wrapped = wrap_text(draw, text, font, width-2*pad)
+        if wrapped is None:
+            continue
+        extent = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
+        tw, th = extent[2]-extent[0], extent[3]-extent[1]
+        if tw <= width-2*pad and th <= height-2*pad:
+            draw.multiline_text(((width-tw)/2-extent[0], (height-th)/2-extent[1]), wrapped,
+                                font=font, fill=tuple(foreground), spacing=spacing, align="center")
+            return patch, tuple(box[:2]), {"font_size": size, "lines": wrapped.splitlines(), "bbox": box,
+                                         "background": background, "foreground": foreground,
+                                         "contrast": ratio, "color_fallback": fallback, "enlarged": False}
+    # The last attempt always uses the minimum font. Keep it when expanding;
+    # retrying a larger font would make the fallback unnecessarily obtrusive.
+    box, wrapped, extent, growth = enlarged_layout(draw, text, font, original_box, dimensions, pad, spacing)
+    width, height = box[2]-box[0], box[3]-box[1]
+    patch = Image.new("RGB", (width, height), tuple(background))
+    draw = ImageDraw.Draw(patch)
+    tw, th = extent[2]-extent[0], extent[3]-extent[1]
+    draw.multiline_text(((width-tw)/2-extent[0], (height-th)/2-extent[1]), wrapped,
+                        font=font, fill=tuple(foreground), spacing=spacing, align="center")
+    return patch, tuple(box[:2]), {"font_size": minimum_size, "lines": wrapped.splitlines(), "bbox": box,
+                                 "original_bbox": original_box, "enlarged": True,
+                                 "growth_pixels": growth,
+                                 "background": background, "foreground": foreground,
+                                 "contrast": ratio, "color_fallback": fallback}
+
+
+def render_video(args, media, destination, document, settings):
+    import av
+    from .video_translation import stage_json
+
+    report_path = destination.with_suffix(".render.json")
+    entries, report_tracks = [], []
+    dimensions = document["source"]["width"], document["source"]["height"]
+    duration = document["source"]["duration"]
+    if args.preview_seconds is not None:
+        duration = min(duration, args.preview_seconds)
+    progress = VideoProgress("Rendering visual text", duration)
+    last_elapsed = 0.0
+    for track in document["tracks"]:
+        reason = None
+        if not track["enabled"]:
+            reason = "disabled"
+        elif track.get("translation_outdated"):
+            reason = "translation outdated after source edit; translate again or review the translation"
+        elif track.get("translation_status") == "already-target-language":
+            reason = "already in target language; original text preserved"
+        elif not track.get("translated_text"):
+            reason = "no accepted translation"
+        elif not track["reviewed"]:
+            blocking = set(track["review_reasons"]) - {"moving-text", "complex-background", "low-contrast", "rotated-text"}
+            if blocking:
+                reason = ", ".join(sorted(blocking)) + "; edit JSON and set reviewed=true to accept"
+        if reason is None:
+            try:
+                patch, position, layout = make_patch(track, dimensions, args.resolved_visual_font, settings)
+                # A padded block must not cover another label, translated or otherwise.
+                box = layout["bbox"]
+                for other in document["tracks"]:
+                    if other is track or other["end"] <= track["start"] or other["start"] >= track["end"]:
+                        continue
+                    a = other["bbox"]
+                    if min(box[2], a[2]) > max(box[0], a[0]) and min(box[3], a[3]) > max(box[1], a[1]):
+                        raise ValueError("Overlay would cover another text block; adjust its bbox.")
+                entries.append((track["start"], track["end"], patch, position, track["id"]))
+                report_tracks.append({"id": track["id"], "rendered": True,
+                                      "notes": track["review_reasons"], **layout})
+            except ValueError as error:
+                reason = str(error)
+        if reason:
+            print(f"Visual track {track['id']} kept unchanged: {reason}", file=sys.stderr)
+            report_tracks.append({"id": track["id"], "rendered": False, "reason": reason})
+    entries.sort(key=lambda e: e[0])
+    temporary = temporary_path(destination)
+    report_temporary = None
+    count = 0
+    try:
+        with ExitStack() as stack:
+            video = stack.enter_context(av.open(str(media)))
+            # Independent demuxers allow bounded, DTS-ordered merging with delayed video encoding.
+            original_audio = stack.enter_context(av.open(str(media)))
+            translated = (stack.enter_context(av.open(str(args.translated_audio))) if args.translated_audio else None)
+            output = stack.enter_context(av.open(str(temporary), "w", format="mp4", options={"movflags": "+faststart"}))
+            source = video.streams.video[0]
+            if (source.width, source.height) != dimensions:
+                raise ValueError("Visual JSON dimensions do not match the original video.")
+            output.metadata.update(video.metadata)
+            selected_index = inspect_audio(args, video, translated) if translated else None
+            selected = video.streams.audio[selected_index] if translated and video.streams.audio else None
+            narration = translated.streams.audio[0] if translated else None
+            mapping, retained, replacement, encoded = {}, [], None, None
+            for stream in video.streams:
+                if stream.type == "video":
+                    encoded = output.add_stream(settings["encoder"], rate=source.average_rate or Fraction(25))
+                    encoded.width, encoded.height, encoded.pix_fmt = source.width, source.height, "yuv420p"
+                    encoded.time_base = source.time_base
+                    encoded.codec_context.time_base = source.time_base
+                    encoded.codec_context.sample_aspect_ratio = source.codec_context.sample_aspect_ratio or Fraction(1)
+                    encoded.options = {"crf": str(settings["crf"]), "preset": settings["preset"]}
+                    encoded.metadata.update(source.metadata)
+                    encoded.disposition = source.disposition
+                elif selected is not None and stream.index == selected.index:
+                    replacement = copy_stream(output, narration)
+                    replacement.disposition = selected.disposition
+                elif stream.type == "audio":
+                    original = original_audio.streams[stream.index]
+                    retained.append(original)
+                    mapping[stream.index] = copy_stream(output, original)
+            if translated and replacement is None:
+                replacement = copy_stream(output, narration)
+            if replacement:
+                codes = {"en": "eng", "de": "deu", "ru": "rus", "uk": "ukr", "fr": "fra", "it": "ita", "es": "spa"}
+                replacement.metadata.update({"language": codes.get(args.target_language, "und"),
+                                             "title": f"Translated narration ({args.target_language})"})
+            output.start_encoding()
+            origin = Fraction(str(document["source"]["time_origin"]))
+            end = origin + Fraction(str(document["source"]["duration"]))
+            if narration and narration.duration is not None:
+                audio_origin = stream_start(selected) if selected else stream_start(source)
+                overrun = audio_origin + narration.duration*narration.time_base - end
+                if overrun > Fraction(1, 10) and args.preview_seconds is None:
+                    print(f"Warning: narration extends {float(overrun):.1f}s past picture; audio is preserved.", file=sys.stderr)
+
+            def video_packets():
+                nonlocal count, last_elapsed
+                next_entry, active = 0, []
+                for frame in video.decode(source):
+                    validate_picture(frame)
+                    if frame.pts is None or frame.time_base is None:
+                        raise ValueError("Cannot render video without frame timestamps.")
+                    t = float(frame.pts*frame.time_base-origin)
+                    if args.preview_seconds is not None and t >= args.preview_seconds:
+                        break
+                    active = [entry for entry in active if entry[1] > t]
+                    while next_entry < len(entries) and entries[next_entry][0] <= t:
+                        entry = entries[next_entry]
+                        if entry[1] > t:
+                            active.append(entry)
+                        next_entry += 1
+                    if active:
+                        image = frame.to_image()
+                        for _, _, patch, position, _ in active:
+                            image.paste(patch, position)
+                        rendered = av.VideoFrame.from_image(image)
+                    else:
+                        rendered = frame.reformat(format="yuv420p")
+                    rendered.pts, rendered.time_base = frame.pts, frame.time_base
+                    rendered.pict_type = 0
+                    for packet in encoded.encode(rendered):
+                        yield packet.dts*packet.time_base, encoded, packet
+                    count += 1
+                    frame_duration = getattr(frame, "duration", 0)
+                    step = float(frame_duration*frame.time_base) if frame_duration else 1/float(source.average_rate or 25)
+                    last_elapsed = max(last_elapsed, t+step)
+                    progress.update(last_elapsed, f"{count} frames")
+                for packet in encoded.encode():
+                    yield packet.dts*packet.time_base, encoded, packet
+
+            def trim(iterator):
+                for stamp, target, packet in iterator:
+                    if args.preview_seconds is not None and stamp >= end:
+                        break
+                    yield stamp, target, packet
+
+            sources = [video_packets()]
+            if retained:
+                sources.append(trim(packets(original_audio, retained, mapping)))
+            if translated:
+                offset = (stream_start(selected) if selected else stream_start(source)) - stream_start(narration)
+                sources.append(trim(packets(translated, [narration], {narration.index: replacement}, offset)))
+            for _, target, packet in heapq.merge(*sources, key=lambda v: v[0]):
+                packet.stream = target
+                output.mux(packet)
+            if not count:
+                raise ValueError("No video frames were rendered.")
+        report_temporary = stage_json(report_path, {
+            "schema_version": "1.0", "kind": "visual-render", "source": document["source"],
+            "video": str(destination), "frames": count, "font": str(args.resolved_visual_font),
+            "translated_audio": str(args.translated_audio) if args.translated_audio else None,
+            "tracks": report_tracks})
+        publish(temporary, destination, args.overwrite)
+        publish(report_temporary, report_path, args.overwrite)
+        progress.update(last_elapsed, f"{count} frames", complete=True)
+    finally:
+        temporary.unlink(missing_ok=True)
+        if report_temporary is not None:
+            report_temporary.unlink(missing_ok=True)
+    print(f"Rendered {len(entries)}/{len(document['tracks'])} visual tracks. Report: {report_path}")

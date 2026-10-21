@@ -174,7 +174,7 @@
 - TTS is now authorized. `synthesize` reads timed transcript/translation JSON and
   writes mono AAC in M4A plus a JSON timing report. FLAC clips retain 24 kHz PCM16
   samples losslessly. No background music. Video remuxing is a separate operation.
-  Default outputs are `<input-folder>/<stem>.<model>.<voice>`;
+  Default outputs are `<input-folder>/<stem>.voices`;
   previews add .preview. --output accepts M4A/JSON suffix or a base filename;
   legacy WAV suffixes are normalized to M4A.
 - Keep --synth-model independent from --voice. First model is kokoro, through the
@@ -272,6 +272,38 @@
   Keep implementation details there and link both guides to each other.
 
 # Working conventions
+
+- Visual dictionary coverage is a separate language-neutral adapter in
+  visual_dictionary.py. Root dictionary-review config owns engines/dependencies,
+  pinned per-language file manifests and thresholds (80% word coverage, skip when
+  digits exceed 75% of full text length). Keep source dictionary_review and target
+  translation_dictionary_review separate. Preserve explicit review decisions on
+  reassessment. review-video-text --dictionary-check defaults true via config;
+  assess before showing rows and after edits without rerunning OCR/translation.
+  Normal GUI persistence uses an ordered background queue with immutable snapshots,
+  atomic publication and external-file fingerprint protection. Retain failed edits
+  and backups; wait for pending saves on close/switch. Source edits retain target
+  text with translation_outdated until retranslation or target acceptance; never
+  render outdated text. See docs/dictionary_inventory.md for configured languages,
+  available transcription dictionary candidates and Chinese segmentation limits.
+  Accepting source text in a translated visual JSON queues fresh translation with
+  its recorded backend; target edits keep the user's wording. Manual translation
+  also runs in the ordered save queue. Per-edit request IDs prevent stale merges
+  and duplicate inference across overlapping snapshots. Translation failures still
+  save corrected source with an outdated target and a visible error. Frame transfer
+  includes translations; pending shared requests reuse one result. The gear dialog
+  stores per-JSON thresholds under processing.visual_review.thresholds. Low OCR
+  score uses that file's cutoff; Dictionary warnings was removed.
+  Review startup parses JSON off Tk's thread. Show an activity indicator and stage
+  explanations during startup/translation; ordinary saves use text status only.
+  Table rows needing attention are black and okay rows dark green. Recalculate
+  separate frame_text_lengths for enabled source/current target regions after
+  edits, translation, frame transfers, rejection and undo; exclude outdated/pending
+  target text. Preserve original frame_ocr raw strings/lengths for similarity.
+  Show Incl. and Short columns and a selected-item Included checkbox. Short uses
+  saved OCR minimum letter/digit count, independent of confidence/inclusion; keep
+  automatic_discard history when users explicitly include a short region. Toggling
+  inclusion saves stored text decisions and preserves any unsaved editor contents.
 
 - Documentary pronunciations use --pronunciation-map PATH on synthesize/run,
   with the pipeline map default under defaults.synthesize inherited via RUN_DEFAULT_SOURCES.
@@ -706,3 +738,68 @@
   local terminal. Full GPU inference has not been verified in this environment.
 - A `.tmp/` directory remains from trying a workspace-local temporary directory.
   Cleanup was rejected by the execution approval policy; it is ignored by Git.
+
+
+- Synthesis defaults now omit voice/model names from paths: `<stem>.voices.m4a`,
+  matching `.json` report and `.voices.clips/`; previews use `.voices.preview`.
+  Keep explicit output paths and existing files unchanged. Reports/status list
+  voices actually assigned to the requested passages; preserve configured rankings
+  and speaker routing.
+- Frame transfer defaults to rectangle similarity, with text Levenshtein retained
+  as an independently selectable metric. Normalize corners by frame width/height; compare
+  counts within 20% of source count inclusively. One rectangle uses mean corner
+  difference <3%; multiple rectangles require every corner difference <3%, unique
+  destination matches and >=80% matching source rectangles. Both thresholds are
+  configurable and saved per JSON independently of text similarity.
+  GridCandidateReview defaults to 4x4 unchecked image tiles, page navigation,
+  click selection and double-click resizable preview. Accept selected/remaining
+  reuse background transfer/save transactions. Retain CandidateReview as the
+  legacy code fallback. Remember window geometry/state on ReviewWindow in session;
+  first opening is maximized. Load thumbnails off Tk and discard stale results.
+
+- Frame similarity supports Rectangles/Text checkboxes and an And/Or operator,
+  with separate position/count and text-distance/text-length percentage inputs.
+  Save selections/operator/thresholds atomically under processing.visual_review.
+  frame_similarity after the Apply/review action; Cancel does not save. Show similar
+  frames uses these saved settings too. Search Track supports Match case, Whole
+  word and Regex; Whole word and Regex uncheck one another. Use re.IGNORECASE
+  unless Match case is enabled. Invalid regex preserves the visible table and
+  shows status. Search flags are session-only; frame navigation resets them.
+
+- Review similar frames: Accept all shown (left of Next) checks pending frames on
+  the current grid page without saving, retaining selections on other pages.
+  Accept selected and close transfers checked frames and closes only on success;
+  unselected frames remain untouched and failures keep the grid open.
+
+- Individual rectangle pairing during frame transfer is configurable separately
+  from frame similarity: exact original OCR string and/or normalized bbox corner
+  positions, And/Or, and position tolerance (default 3%, inclusive; zero exact).
+  Default pairing remains exact OCR only. Save frame_region_matching alongside
+  frame_similarity in one metadata transaction. Preview and sync/async acceptance
+  use the same frozen settings. Full layout replacement retains proximity pairing
+  of leftovers/additions/disabling extras; matching modes keep/disable unmatched
+  regions as selected. Visible dialog action: Apply to similar frames (review in
+  the next step). Keep the direct-apply button hidden for now.
+
+- Review complete frames right-click preserves multi-selection when clicking a
+  selected row. Show Reject all text in selected frames for multiple selected
+  rows and reject their deduplicated track IDs as one undoable batch. Clicking
+  an unselected row selects it alone; similar-frame transfer uses the focused row.
+
+- Text -> similar text(s) in the main review context menu searches individual
+  current text tracks with rectangle/text similarity, adjustable position,
+  Levenshtein and length thresholds, And/Or, and optional translation comparison.
+  Two lists stage choices; double-click/Enter and Accept/Remove context actions
+  support multiple rows. Apply uses stored text, normal acceptance/translation,
+  ordered saves and one-batch undo; Cancel saves nothing. Already accepted items
+  are hidden by default and unaffected. Include already accepted puts them on the
+  left initially, never the right; turning it off removes their staged choices.
+  Removing a choice never revokes a saved acceptance. Keep staged choices visible
+  across metric changes and guard against stale text/session snapshots on Apply.
+
+- Text similarity review propagates the reference decision: rejected/excluded
+  reference -> rejection; otherwise acceptance. Show that action in the header,
+  right-list title, context menu and Apply button. Never re-enable a rejected
+  reference during rejection propagation. Skip already rejected no-ops; preserve
+  text/timing and hidden accepted items. Rejection never queues translation.
+  Validate the frozen reference signature on Apply even if it was not selected.

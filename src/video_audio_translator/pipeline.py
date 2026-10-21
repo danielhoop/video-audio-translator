@@ -2,11 +2,13 @@
 
 import sys
 import math
+import time
 from pathlib import Path
 
 from .dependencies import ensure_dependencies
 from .models import model_config, normalize_language
 from .output import check_outputs, default_transcription_output, output_paths
+from .progress import format_progress
 
 
 STAGES = ("validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "mux")
@@ -249,7 +251,7 @@ def run_pipeline(args, parser) -> int:
             validate_synthesis_parameters(args)
             synthesis_options(synthesis_class, args.synthesis_backend_option)
             print(f"Synthesis: {synthesis_config['name']} — backend {synthesis_config['backend']} — "
-                  f"language {target} — voice {voice}", file=sys.stderr, flush=True)
+                  f"language {target}", file=sys.stderr, flush=True)
 
     # All known language/model choices are checked before even media dependency
     # setup. Source auto-detection and new multilingual tags are checked again
@@ -361,6 +363,7 @@ def run_pipeline(args, parser) -> int:
         elif name in skipped:
             print(f"Skipping {name}.", file=sys.stderr)
 
+    pipeline_started = time.monotonic()
     for number, name in enumerate((name for name in STAGES if name in enabled), 1):
         stage = stages[name]
         if name == "translate":
@@ -389,7 +392,8 @@ def run_pipeline(args, parser) -> int:
                 require_artifact(mux.audio, "synthesize", name, "--speech-output")
         args.active_command = name
         args.active_device = getattr(stage, "device", "cpu")
-        print(f"\nStep {number}/{len(enabled)}: {name}\n", file=sys.stderr, flush=True)
+        print(format_progress((number-1)*100/len(enabled), time.monotonic()-pipeline_started,
+                              "Pipeline", f"Step {number}/{len(enabled)}: {name}"), file=sys.stderr, flush=True)
         status = run(stage, parser)
         if status:
             return status
@@ -405,7 +409,7 @@ def run_pipeline(args, parser) -> int:
         elif name == "mux":
             args.result_video = mux.result_video
 
-    print("\nPipeline complete.")
+    print(format_progress(100, time.monotonic()-pipeline_started, "Pipeline", "Complete"), file=sys.stderr, flush=True)
     for label, attribute in (("Translated video", "result_video"), ("Narration", "result_audio"),
                              ("JSON", "result_json")):
         if hasattr(args, attribute):

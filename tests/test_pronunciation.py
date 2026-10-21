@@ -274,7 +274,7 @@ class PronunciationTests(unittest.TestCase):
             (root / "model").mkdir()
             stack.enter_context(patch.object(synthesis, "load_transcript", return_value=document))
             stack.enter_context(patch.object(synthesis, "resolve_synthesis", return_value=(
-                model, Backend, "test", {"voice_ids": ["test"], "default_voice_ids": ["test"]})))
+                model, Backend, "test+unused", {"voice_ids": ["test", "unused"], "default_voice_ids": ["test", "unused"]})))
             stack.enter_context(patch.object(synthesis, "synthesis_options", return_value={}))
             stack.enter_context(patch.object(synthesis, "ensure_model"))
             stack.enter_context(patch("video_audio_translator.dependencies.ensure_dependencies"))
@@ -295,6 +295,8 @@ class PronunciationTests(unittest.TestCase):
                 return json.loads(args.result_json.read_text(encoding="utf-8"))
 
             first = run({"Hubble": "spoken"})
+            self.assertEqual(first["voice"], "test")
+            self.assertEqual(first["voices"], ["test"])
             second = run({"Hubble": "spoken"}, "changed other language")
             third = run({"Hubble": "changed"})
             self.assertEqual([call[0] for call in calls], ["spoken", "changed"])

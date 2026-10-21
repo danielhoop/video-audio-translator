@@ -373,3 +373,15 @@ When "run" is called with a pronounciation map, apply that new subcommand, and d
 
 -----------------------------------
 Don't create a separate json for .speech. Integrate it into the existing one. In the "run" pipeline, overwrite automatically without requiring the --overwrite flag. Only in the standalone prepare-speech command, require confirmation.
+
+-----------------------------------
+How should me move forward here?
+We certainly need a new subcommand like translate-video or translate-images.
+We have to make sure that we don't waste alog of computing resource analyzing each frame. I suggest we make the interval configurable like "--video-translation-interval 1" (in seconds).
+The command needs to OCR read text from the image, and save timestampe (or frame number), position (from x to x, from y, to y) as well as the contained text; optionally the number of lines...?
+In a second stage, translate the texts, but do not translate the same text serveral times - i.e. use a hash of the input text to figure this out, for example...
+In a third stage: Enter the text into the video frames.
+From the starting frame, taking into account the sampling interval, show the text for that interval plus some millieconds. What we want to achieve: when the same text is shown over several seconds, there must be no blank frame in between.
+When creating the text, overlay sample from the frame in the video the background color. You can sample, e.g., 100 random pixels and count the number of colors. I would assume that the background covers much more pixels than the font, so you look which color has the most occurences. Smoothen/round the colors a little bit, because the background might be with different colors because of the video compression algorithm, even though it's probably one main color. So we want to be able to regocnize that dark or bright background color and not get confused by small deviations.
+When you have identified the background color, choose a practicable font-color that will be well readable by humans. You can a color map into the config.json file that will help the algorithm find the right color easily without a lot of compute.
+Anything else I forgot?

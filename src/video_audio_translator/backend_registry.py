@@ -58,7 +58,7 @@ def backend_definition(task: str, name: str | None = None, config_path: Path | N
             raise ValueError(f"Parameter mapping for {operation!r} must be an object.")
         for canonical, native in mapping.items():
             native_name = native.get("name") if isinstance(native, dict) else native
-            if not isinstance(native_name, str) or not native_name.isidentifier():
+            if not isinstance(native_name, str) or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", native_name):
                 raise ValueError(f"Invalid native parameter for {canonical!r}.")
             if isinstance(native, dict) and native.get("transform", "identity") not in ("identity", "reciprocal"):
                 raise ValueError("Parameter transforms support only identity and reciprocal.")
@@ -131,6 +131,7 @@ def backend_class(task: str, name: str | None = None, config_path: Path | None =
     if not inspect.isclass(adapter):
         raise ValueError(f"Registered adapter is not a class: {definition['adapter']}")
     methods = {"transcribe": ("configure", "validate", "transcribe"),
+               "ocr": ("validate_model", "recognize"),
                "translate": ("validate_model", "token_count", "translate_batch"),
                "synthesize": ("synthesize",)}
     for method in methods[task]:

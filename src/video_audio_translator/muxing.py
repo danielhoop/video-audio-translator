@@ -10,6 +10,7 @@ from pathlib import Path
 from .models import normalize_language
 from .synthesis import publish, temporary_path
 from .output import check_outputs
+from .visual_progress import VideoProgress
 
 
 def video_output_path(video: Path, audio_folder: Path, language: str,
@@ -167,20 +168,24 @@ def run_mux(args) -> int:
                             origin - stream_start(narration)),
                     key=lambda item: item[0],
                 )
-                last_report = time.monotonic()
+                progress_origin = min([origin] + [stream_start(stream) for stream in retained])
+                progress_streams = [(stream_start(stream), stream) for stream in retained] + [(origin,narration)]
+                duration = None
+                if all(stream.duration is not None and stream.time_base is not None for _,stream in progress_streams):
+                    duration = float(max(start + stream.duration*stream.time_base for start,stream in progress_streams)-progress_origin)
+                progress = VideoProgress("Mux", duration)
                 count = 0
+                last_position = 0.0
                 for timestamp, stream, packet in merged:
                     packet.stream = stream
                     output.mux(packet)
                     count += 1
-                    now = time.monotonic()
-                    if now - last_report >= 5:
-                        print(f"  copied {count} packets | media {float(timestamp):.1f}s",
-                              file=sys.stderr, flush=True)
-                        last_report = now
+                    last_position = max(last_position,float(timestamp-progress_origin))
+                    progress.update(last_position, f"copied {count} packets | media {float(timestamp):.1f}s")
                 if not count:
                     raise ValueError("No media packets were available to copy.")
         publish(temporary, output_path, args.overwrite)
+        progress.update(last_position, f"copied {count} packets", complete=True)
     except av.error.FFmpegError as error:
         raise ValueError(f"Could not copy video/audio into MP4: {error}. "
                          "The original and synthesized audio are preserved. "

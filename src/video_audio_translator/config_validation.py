@@ -56,6 +56,9 @@ def validate_defaults(config: dict) -> None:
             raise ValueError(f"defaults.{command}.retry-speedup requires auto-speedup.")
         if effective(command, "auto-speedup") and effective(command, timing) != "aligned":
             raise ValueError(f"defaults.{command}.auto-speedup requires aligned timing.")
+    secondary = effective("translate-video-text","secondary-source-language")
+    if secondary is not None and normalize_language(secondary) == normalize_language(effective("translate-video-text","source-language")):
+        raise ValueError("defaults.translate-video-text.secondary-source-language must differ from source-language.")
     from .pronunciation import load_pronunciation_map
 
     for command in ("synthesize", "prepare-speech"):
@@ -125,6 +128,15 @@ def validate_backend(task: str, name: str, config_path: Path | None) -> int:
         for source, target in sorted(pairs):
             model_config(task, config_path, source, target, backend=name)
         return len(pairs)
+    if task == "ocr":
+        model = model_config(task, config_path, backend=name)
+        language_list(model.get("languages"), "OCR model languages")
+        names = [entry["name"] for entry in model["files"]]
+        for key in ("detection_file", "recognition_file", "classification_file"):
+            if model.get(key) not in names:
+                raise ValueError(f"OCR {key} must reference its files manifest.")
+        if not isinstance(model.get("parameters"), dict):
+            raise ValueError("OCR model parameters must be an object.")
     return 0
 
 
@@ -199,11 +211,13 @@ def run_config_validation(config_path: Path | None = None) -> int:
     if not isinstance(registry, dict):
         errors.append("backends must be an object.")
         registry = {}
-    unknown = set(registry) - {"transcribe", "translate", "synthesize"}
+    unknown = set(registry) - {"transcribe", "translate", "synthesize", "ocr"}
     if unknown:
         errors.append(f"Unknown backend stage(s): {', '.join(sorted(unknown))}.")
     count, pairs = 0, 0
-    for task in ("transcribe", "translate", "synthesize"):
+    for task in ("transcribe", "translate", "synthesize", "ocr"):
+        if task == "ocr" and task not in registry:
+            continue  # Existing user configurations remain usable without visual translation.
         entries = registry.get(task)
         if not isinstance(entries, dict) or not entries:
             errors.append(f"backends.{task} must be a nonempty object.")
@@ -219,6 +233,10 @@ def run_config_validation(config_path: Path | None = None) -> int:
     check("diarize", validate_diarization, config, config_path)
     check("defaults", validate_defaults, config)
     check("transcript-review", validate_review, config)
+    from .visual_text import settings_from_config
+    check("video-translation", settings_from_config, config)
+    from .visual_dictionary import dictionary_settings
+    check("dictionary-review", dictionary_settings, config)
     if errors:
         raise ValueError("Configuration is invalid:\n" + "\n".join(f"  - {error}" for error in errors))
     print(f"Configuration is valid ({count} backends, {pairs} translation pairs, "

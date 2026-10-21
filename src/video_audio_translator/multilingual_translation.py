@@ -12,6 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import __version__
+from .progress import format_progress
 from .backend_registry import backend_class
 from .checkpoints import TranslationCheckpoint, file_identity
 from .dependencies import ensure_dependencies
@@ -123,10 +124,14 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
             checkpoint = TranslationCheckpoint(checkpoint_path, signature, units, resume=args.resume)
             checkpoints.append(checkpoint)
             resumed = len(checkpoint.segments)
+            pair_started = time.monotonic()
             last_percent = resumed * 100 // max(1, len(units))
             resumed_units += resumed
             print(f"Translation checkpoint: {checkpoint_path} ({resumed}/{len(units)} units reused).",
                   file=sys.stderr, flush=True)
+            if resumed == len(units):
+                print(format_progress(100, time.monotonic()-pair_started, f"Translation {language} -> {target}",
+                                      f"{resumed}/{len(units)} units | cached"), file=sys.stderr, flush=True)
             for offset in range(resumed, len(units), args.batch_size):
                 batch = units[offset:offset + args.batch_size]
                 texts = gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch])
@@ -137,9 +142,9 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                                       for index, (unit, text) in enumerate(zip(batch, texts))])
                 percent = len(checkpoint.segments) * 100 // len(units)
                 if percent > last_percent:
-                    print(f"  {language} -> {target}: {percent:3d}% | "
-                          f"{len(checkpoint.segments)}/{len(units)} units | "
-                          f"elapsed {time.monotonic() - started:.0f}s", file=sys.stderr, flush=True)
+                    print(format_progress(len(checkpoint.segments)*100/len(units), time.monotonic()-pair_started, f"Translation {language} -> {target}",
+                                          f"{len(checkpoint.segments)}/{len(units)} units",
+                                          initial_percent=resumed*100/max(1,len(units))), file=sys.stderr, flush=True)
                     last_percent = percent
             checkpoint.finish()
             translated.extend({**segment, "language": target, "translation_skipped": False}

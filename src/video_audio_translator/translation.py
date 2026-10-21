@@ -11,6 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import __version__
+from .progress import format_progress
 from .backend_registry import backend_class
 from .options import describe_type, parse_options
 from .output import check_outputs, output_paths, write_outputs
@@ -220,6 +221,9 @@ def run_translation(args) -> int:
         print(f"Resuming translation: reusing {resumed_units}/{len(units)} completed units.",
               file=sys.stderr, flush=True)
     try:
+        if resumed_units == len(units):
+            print(format_progress(100, time.monotonic()-started, "Translation",
+                                  f"{resumed_units}/{len(units)} units | cached"), file=sys.stderr, flush=True)
         for offset in range(resumed_units, len(units), args.batch_size):
             batch = units[offset:offset + args.batch_size]
             texts = gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch])
@@ -233,8 +237,9 @@ def run_translation(args) -> int:
             checkpoint.add_batch(completed)
             percent = len(translated) * 100 // len(units)
             if percent > last_percent:
-                print(f"  {percent:3d}% | {len(translated)}/{len(units)} units | "
-                      f"elapsed {time.monotonic() - started:.0f}s", file=sys.stderr, flush=True)
+                print(format_progress(len(translated)*100/len(units), time.monotonic()-started, "Translation",
+                                      f"{len(translated)}/{len(units)} units",
+                                      initial_percent=resumed_units*100/max(1,len(units))), file=sys.stderr, flush=True)
                 last_percent = percent
         checkpoint.finish()
     except BaseException:

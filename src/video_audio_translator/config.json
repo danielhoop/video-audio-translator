@@ -162,6 +162,52 @@
       "verbose": false,
       "pause-on-error": "auto",
       "config": null
+    },
+    "review-video-text": {
+      "input": null,
+      "dictionary-check": true,
+      "review-directory": null,
+      "field": null,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto",
+      "config": null
+    },
+    "translate-video-text": {
+      "input": null,
+      "output": null,
+      "ocr-output": null,
+      "translation-output": null,
+      "source-language": "de",
+      "secondary-source-language": null,
+      "target-language": null,
+      "video-translation-interval": 1.0,
+      "ocr-backend": null,
+      "ocr-model-path": null,
+      "ocr-backend-option": [],
+      "ocr-review-confidence": null,
+      "ocr-min-length": 3,
+      "ocr-rotation": "90,270",
+      "ocr-auto-concat": true,
+      "ocr-threads": 4,
+      "translation-backend": null,
+      "translation-model-path": null,
+      "translation-backend-option": [],
+      "translation-device": "cpu",
+      "batch-size": 4,
+      "font": null,
+      "glossary": null,
+      "skip": [],
+      "stop-after": "render",
+      "preview-seconds": null,
+      "resume": true,
+      "overwrite": null,
+      "verbose": false,
+      "auto-install": null,
+      "pause-on-error": "auto",
+      "config": null,
+      "translated-audio": null,
+      "audio-stream": null
     }
   },
   "backends": {
@@ -565,6 +611,118 @@
           }
         }
       }
+    },
+    "ocr": {
+      "rapidocr": {
+        "adapter": "video_audio_translator.backends.rapid_ocr:RapidOCRBackend",
+        "runtime": "adapter",
+        "runtime_distributions": [
+          "rapidocr",
+          "onnxruntime"
+        ],
+        "dependencies": {
+          "rapidocr": {
+            "module": "rapidocr",
+            "requirement": "rapidocr==3.8.1"
+          },
+          "onnxruntime": {
+            "module": "onnxruntime",
+            "requirement": "onnxruntime>=1.21,<1.27"
+          },
+          "Pillow": {
+            "module": "PIL",
+            "requirement": "Pillow>=11,<13"
+          },
+          "numpy": {
+            "module": "numpy",
+            "requirement": "numpy>=1.26"
+          },
+          "av": {
+            "module": "av",
+            "requirement": "av>=11"
+          },
+          "wordfreq": {
+            "module": "wordfreq",
+            "requirement": "wordfreq==3.1.1"
+          }
+        },
+        "options": {
+          "text_score": {
+            "type": "float",
+            "default": 0.5,
+            "minimum": 0,
+            "maximum": 1,
+            "target": "options"
+          },
+          "box_thresh": {
+            "type": "float",
+            "default": 0.5,
+            "minimum": 0,
+            "maximum": 1,
+            "target": "options"
+          },
+          "threads": {
+            "type": "int",
+            "default": 4,
+            "minimum": 1,
+            "maximum": 64,
+            "target": "options"
+          }
+        },
+        "parameter_mappings": {
+          "initialize": {
+            "model_root": "Global.model_root_dir",
+            "detection_path": "Det.model_path",
+            "recognition_path": "Rec.model_path",
+            "classification_path": "Cls.model_path"
+          },
+          "options": {
+            "text_score": "Global.text_score",
+            "box_thresh": "Det.box_thresh",
+            "threads": "EngineConfig.onnxruntime.intra_op_num_threads"
+          }
+        },
+        "model": {
+          "directory": "models/pp-ocrv5-latin",
+          "repository": "RapidAI/RapidOCR",
+          "revision": "v3.8.0",
+          "languages": [
+            "de",
+            "en",
+            "fr",
+            "it",
+            "es",
+            "pt",
+            "nl"
+          ],
+          "detection_file": "ch_PP-OCRv5_det_mobile.onnx",
+          "recognition_file": "latin_PP-OCRv5_rec_mobile.onnx",
+          "classification_file": "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
+          "parameters": {
+            "Det.ocr_version": "PP-OCRv5",
+            "Rec.ocr_version": "PP-OCRv5",
+            "Rec.lang_type": "latin",
+            "Cls.ocr_version": "PP-OCRv5",
+            "EngineConfig.onnxruntime.use_cuda": false,
+            "Global.use_cls": false,
+            "Global.log_level": "warning"
+          },
+          "files": [
+            {
+              "name": "ch_PP-OCRv5_det_mobile.onnx",
+              "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.8.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx"
+            },
+            {
+              "name": "latin_PP-OCRv5_rec_mobile.onnx",
+              "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.8.0/onnx/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile.onnx"
+            },
+            {
+              "name": "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
+              "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.8.0/onnx/PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx"
+            }
+          ]
+        }
+      }
     }
   },
   "transcribe": {
@@ -751,5 +909,305 @@
     "low-word-probability": 0.2,
     "removal-low-probability-word-fraction": 0.5,
     "auto-remove-repetitions": true
+  },
+  "video-translation": {
+    "secondary_language_min_margin": 0.8,
+    "secondary_language_min_coverage": 0.7,
+    "probe_interval": 0.1,
+    "probe_width": 480,
+    "scene_threshold": 0.22,
+    "change_threshold": 0.035,
+    "region_change_threshold": 0.16,
+    "force_ocr_seconds": 5.0,
+    "background_offset": 0.12,
+    "background_patch": 0.12,
+    "color_bin_size": 24,
+    "color_tolerance": 40,
+    "minimum_dominance": 0.65,
+    "foreground_palette": [
+      "#ffffff",
+      "#111111"
+    ],
+    "minimum_contrast": 4.5,
+    "padding": 0.1,
+    "minimum_font_size": 10,
+    "end_padding_ms": 80,
+    "ocr_review_confidence": 0.85,
+    "dictionary_min_zipf": 2.0,
+    "max_rotation_degrees": 3.0,
+    "encoder": "libx264",
+    "crf": 20,
+    "preset": "medium",
+    "font": null,
+    "retry_ocr_scale": 2.0,
+    "max_ocr_retries_per_sample": 3,
+    "max_geometry_drift": 2.0
+  },
+  "dictionary-review": {
+    "enabled": true,
+    "minimum_coverage_percent": 80,
+    "numeric_skip_percent": 75,
+    "maximum_word_length": 64,
+    "engines": {
+      "spylls": {
+        "dependencies": {
+          "spylls": {"module": "spylls", "requirement": "spylls==0.1.7"}
+        }
+      }
+    },
+    "dictionaries": {
+      "fr": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/fr-FR",
+        "name": "fr",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "fr.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/fr_FR/fr.aff"
+          },
+          {
+            "name": "fr.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/fr_FR/fr.dic"
+          },
+          {
+            "name": "README_fr.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/fr_FR/README_fr.txt"
+          }
+        ]
+      },
+      "es": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/es-ES",
+        "name": "es_ES",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "es_ES.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/es/es_ES.aff"
+          },
+          {
+            "name": "es_ES.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/es/es_ES.dic"
+          },
+          {
+            "name": "README_hunspell_es.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/es/README_hunspell_es.txt"
+          },
+          {
+            "name": "LICENSE.md",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/es/LICENSE.md"
+          }
+        ]
+      },
+      "it": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/it-IT",
+        "name": "it_IT",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "it_IT.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/it_IT/it_IT.aff"
+          },
+          {
+            "name": "it_IT.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/it_IT/it_IT.dic"
+          },
+          {
+            "name": "README_it_IT.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/it_IT/README_it_IT.txt"
+          }
+        ]
+      },
+      "ru": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/ru-RU",
+        "name": "ru_RU",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "ru_RU.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/ru_RU/ru_RU.aff"
+          },
+          {
+            "name": "ru_RU.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/ru_RU/ru_RU.dic"
+          },
+          {
+            "name": "README_ru_RU.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/ru_RU/README_ru_RU.txt"
+          }
+        ]
+      },
+      "uk": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/uk-UA",
+        "name": "uk_UA",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "uk_UA.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/uk_UA/uk_UA.aff"
+          },
+          {
+            "name": "uk_UA.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/uk_UA/uk_UA.dic"
+          },
+          {
+            "name": "README_uk_UA.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/uk_UA/README_uk_UA.txt"
+          }
+        ]
+      },
+      "pt": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/pt-PT",
+        "name": "pt_PT",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "pt_PT.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_PT/pt_PT.aff"
+          },
+          {
+            "name": "pt_PT.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_PT/pt_PT.dic"
+          },
+          {
+            "name": "README_pt_PT.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_PT/README_pt_PT.txt"
+          },
+          {
+            "name": "LICENSES.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_PT/LICENSES.txt"
+          }
+        ]
+      },
+      "pt-br": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/pt-BR",
+        "name": "pt_BR",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "pt_BR.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_BR/pt_BR.aff"
+          },
+          {
+            "name": "pt_BR.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_BR/pt_BR.dic"
+          },
+          {
+            "name": "README_pt_BR.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_BR/README_pt_BR.txt"
+          },
+          {
+            "name": "README_en.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/pt_BR/README_en.txt"
+          }
+        ]
+      },
+      "hi": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/hi-IN",
+        "name": "hi_IN",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "hi_IN.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/hi_IN/hi_IN.aff"
+          },
+          {
+            "name": "hi_IN.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/hi_IN/hi_IN.dic"
+          },
+          {
+            "name": "README_hi_IN.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/hi_IN/README_hi_IN.txt"
+          },
+          {
+            "name": "COPYING",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/hi_IN/COPYING"
+          }
+        ]
+      },
+      "en-gb": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/en-GB",
+        "name": "en_GB",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "en_GB.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/en_GB.aff"
+          },
+          {
+            "name": "en_GB.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/en_GB.dic"
+          },
+          {
+            "name": "README_en_GB.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/README_en_GB.txt"
+          },
+          {
+            "name": "license.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/license.txt"
+          }
+        ]
+      },
+      "en-us": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/en-US",
+        "name": "en_US",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {
+            "name": "en_US.aff",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/en_US.aff"
+          },
+          {
+            "name": "en_US.dic",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/en_US.dic"
+          },
+          {
+            "name": "README_en_US.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/README_en_US.txt"
+          },
+          {
+            "name": "license.txt",
+            "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/license.txt"
+          }
+        ]
+      },
+      "en": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/en-US",
+        "name": "en_US",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {"name": "en_US.aff", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/en_US.aff"},
+          {"name": "en_US.dic", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/en_US.dic"},
+          {"name": "README_en_US.txt", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/README_en_US.txt"},
+          {"name": "license.txt", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/en/license.txt"}
+        ]
+      },
+      "de": {
+        "engine": "spylls",
+        "directory": "models/dictionaries/de-DE-frami",
+        "name": "de_DE_frami",
+        "revision": "31bc2a1104a1cd175f900902f994c76dea35c763",
+        "files": [
+          {"name": "de_DE_frami.aff", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/de/de_DE_frami.aff"},
+          {"name": "de_DE_frami.dic", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/de/de_DE_frami.dic"},
+          {"name": "README_de_DE_frami.txt", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/de/README_de_DE_frami.txt"},
+          {"name": "COPYING_GPLv2", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/de/COPYING_GPLv2"},
+          {"name": "COPYING_GPLv3", "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/de/COPYING_GPLv3"}
+        ]
+      }
+    }
+  },
+  "ocr": {
+    "backend": "rapidocr"
   }
 }

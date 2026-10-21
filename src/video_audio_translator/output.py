@@ -195,7 +195,7 @@ def write_json_output(document: dict, path: Path, overwrite: bool) -> None:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
                                          prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
             temporary = Path(handle.name)
-            json.dump(json_safe(document), handle, ensure_ascii=False, indent=2, allow_nan=False)
+            json.dump(json_safe(document), handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             handle.write("\n")
         if overwrite:
             os.replace(temporary, path)
@@ -213,7 +213,7 @@ def write_outputs(document: dict, paths: tuple[Path, Path], overwrite: bool,
     if not transcription_details:
         document = without_transcription_details(document)
     contents = (
-        json.dumps(json_safe(document), ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        json.dumps(json_safe(document), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
         subtitles,
     )
     staged = []

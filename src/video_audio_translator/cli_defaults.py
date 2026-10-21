@@ -93,18 +93,18 @@ def default_value(action, raw, key: str, command: str, config: dict):
         raise ValueError("Invalid choice.")
     if key in ("device", "transcription-device", "translation-device", "synthesis-device", "diarization-device") and value not in ("cpu", "cuda"):
         raise ValueError("Invalid device.")
-    if key in ("source-language", "target-language", "language"):
+    if key in ("source-language", "secondary-source-language", "target-language", "language"):
         if not (value == "auto" and key == "source-language") and not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*", value):
             raise ValueError("Invalid language code.")
-    if key in ("overlap-threshold", "language-confidence-threshold") and not 0 <= value <= 1:
+    if key in ("overlap-threshold", "language-confidence-threshold", "ocr-review-confidence") and not 0 <= value <= 1:
         raise ValueError("Expected a fraction in [0, 1].")
     if key == "speed" and not 0.5 <= value <= 2:
         raise ValueError("Speed must be in [0.5, 2].")
-    if key in ("audio-stream", "device-index", "max-drift") and value < 0:
+    if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length") and value < 0:
         raise ValueError("Expected a nonnegative number.")
-    if key in ("max-segments", "batch-size") and value <= 0:
+    if key in ("max-segments", "batch-size", "video-translation-interval", "preview-seconds", "ocr-threads") and value <= 0:
         raise ValueError("Expected a positive integer.")
-    backend_tasks = {"backend": command, "transcription-backend": "transcribe", "translation-backend": "translate"}
+    backend_tasks = {"backend": command, "ocr-backend": "ocr", "transcription-backend": "transcribe", "translation-backend": "translate"}
     if key in backend_tasks and value not in config.get("backends", {}).get(backend_tasks[key], {}):
         raise ValueError("Unregistered backend.")
     if key == "synth-model" and value not in config.get("synthesize", {}).get("models", {}):

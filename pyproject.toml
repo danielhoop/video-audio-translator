@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = ["faster-whisper==1.2.1", "packaging>=23"]
 
 [project.optional-dependencies]
+video-text = ["rapidocr==3.8.1", "onnxruntime>=1.21,<1.27", "Pillow>=11,<13", "wordfreq==3.1.1", "spylls==0.1.7", "av>=11"]
 multilingual = ["lingua-language-detector==2.1.1"]
 synthesis = ["kokoro-onnx==0.6.1", "av>=11"]
 silero = ["torch>=2.6,<3", "numpy>=1.26", "av>=11"]

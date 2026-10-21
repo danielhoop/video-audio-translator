@@ -39,6 +39,8 @@ def cpu_fallback_option(args, error) -> str | None:
         return "transcribe --device cpu"
     if operation not in ("transcribe", "translate", "synthesize"):
         return None
+    if args.command == "translate-video-text" or getattr(args, "invocation", [])[:1] == ["translate-video-text"]:
+        return "--translation-device cpu" if operation == "translate" else None
     if args.command == "run" or getattr(args, "invocation", [])[:1] == ["run"]:
         return {"transcribe": "--device cpu", "translate": "--translation-device cpu",
                 "synthesize": "--synthesis-device cpu"}[operation]

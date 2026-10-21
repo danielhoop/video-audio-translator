@@ -5,6 +5,7 @@ import re
 import sys
 import tempfile
 import time
+from .progress import format_progress
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
@@ -38,7 +39,7 @@ def model_config(task: str, config_path: Path | None = None,
             raise ValueError(f"Unknown synthesis model {name!r}. Configured models: {', '.join(available)}.")
         model = dict(available[name], name=name)
     model = dict(model)
-    if task in ("transcribe", "translate"):
+    if task in ("transcribe", "translate", "ocr"):
         definition = backend_definition(task, backend, config_path)
         if definition["name"] != model.get("backend") and not isinstance(definition.get("model"), dict):
             raise ValueError(f"Backend {definition['name']!r} needs its own model settings in "
@@ -179,7 +180,7 @@ def download_model(task: str, destination: Path | None = None,
                 if "text/html" in response.headers.get("Content-Type", "").lower():
                     raise ValueError(f"Server returned an HTML page instead of model file {name}.")
                 received = 0
-                last_report = time.monotonic()
+                download_started = last_report = time.monotonic()
                 with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.",
                                                  suffix=".download", delete=False) as handle:
                     temporary = Path(handle.name)
@@ -187,8 +188,9 @@ def download_model(task: str, destination: Path | None = None,
                         handle.write(chunk)
                         received += len(chunk)
                         if time.monotonic() - last_report >= 5:
-                            progress = f" ({received / total:.1%})" if total else ""
-                            print(f"  {name}: {received / 1024**2:.1f} MiB{progress}",
+                            percent = min(99, received*100/total) if total else None
+                            print(format_progress(percent, time.monotonic()-download_started, "Download",
+                                  f"{name}: {received / 1024**2:.1f} MiB"),
                                   file=sys.stderr, flush=True)
                             last_report = time.monotonic()
                 if not received or (total and total != received):
@@ -201,6 +203,8 @@ def download_model(task: str, destination: Path | None = None,
                 os.link(temporary, target)
                 temporary.unlink()
             temporary = None
+            print(format_progress(100, time.monotonic()-download_started, "Download",
+                                  f"{name}: {received / 1024**2:.1f} MiB"), file=sys.stderr, flush=True)
             print(f"Saved: {name} ({received / 1024**2:.1f} MiB)", file=sys.stderr, flush=True)
         except HTTPError as error:
             raise ValueError(f"Cannot download {name} (HTTP {error.code}). Check its configured URL:\n"

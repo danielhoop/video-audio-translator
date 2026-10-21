@@ -48,6 +48,8 @@ out of version control. Existing exclusions cover `models/`, `media/`, and
 | `options.py` | Typed backend settings and validation; no arbitrary Python evaluation. |
 | `backend_registry.py`, `cli_defaults.py` | Config-driven adapter lookup, dependencies, native parameter mappings, and validated CLI defaults. |
 | `output.py` | Canonical JSON/SRT export, path normalization, staging, output protection. |
+| `video_translation.py`, `visual_text.py`, `visual_render.py`, `visual_progress.py`, `backends/rapid_ocr.py` | Independent visual OCR/translation journals, text tracks, dictionary review, style estimation, progress, timestamp-preserving video rendering and optional narration replacement. |
+| `visual_review.py` | Tk review GUI, atomic accept/edit/reject saves, backup, conflict detection and audit history. |
 
 Default transcription output paths use output.default_transcription_output:
 `<media-parent>/<media-stem>_generated/<media-stem>.<language>.json`. Standalone
@@ -559,6 +561,10 @@ at one unless memory use has been considered. No silent device fallback.
 
 Canonical artifacts are UTF-8 JSON, schema version `1.0`; SRT is a review/export
 format. Timestamps are seconds from the start of the decoded audio stream.
+Generated final JSON documents and reports use compact separators with no pretty
+printing, matching journal record formatting, followed by one newline. This
+applies to transcription, translation, speech preparation, synthesis reports,
+visual OCR/translation/render reports, review saves/backups and OCR profiles.
 Unusual container offsets/discontinuities can require a subtitle delay in VLC.
 
 | Field | Contract |
@@ -798,6 +804,511 @@ after the picture ends. Stage output and atomically publish after successful mux
 
 ## Maintenance and validation
 
+### Visual text translation
+
+`translate-video-text` is independent of the speech `run` pipeline. The optional
+`--translated-audio` replaces one audio stream in the same encoding pass as the
+visual overlays. It shares `muxing.copy_stream`, audio-report track selection,
+timestamp offset rules and DTS-ordered packet merging. Other audio streams retain
+their original packets, order and dispositions. A separate source demuxer feeds
+audio while video decoding/encoding yields delayed packets; `heapq.merge` keeps
+memory bounded. Video is encoded through PyAV; no FFmpeg executable is invoked.
+The renderer currently supports one unrotated 8-bit video, even dimensions,
+H.264/yuv420p, and horizontal opaque text boxes at sampled positions. It omits subtitle/data streams.
+
+Register OCR adapters under `backends.ocr.<name>` with `validate_model(path)` and
+`recognize(PIL_RGB_image)` methods. A result is a list of `{text, confidence,
+polygon}` lines with four original-resolution points in top-left, top-right,
+bottom-right, bottom-left order. Heavy imports belong inside initialization.
+`ocr.backend` selects the default; model files, declared languages, dependencies,
+options and native parameter mappings live in the registry. Native mapping names
+may use dotted paths (RapidOCR's parameter convention).
+
+The shipped adapter uses RapidOCR 3.8.1 and explicit PP-OCRv5 ONNX model paths:
+mobile detection, Latin recognition and the orientation classifier. RapidOCR
+initializes its classifier even when orientation classification is disabled, so
+its file remains in the consented manifest. All files use explicit versioned URLs
+from [the upstream model manifest](https://github.com/RapidAI/RapidOCR/blob/v3.8.1/python/rapidocr/default_models.yaml).
+The recognizer dictionary is embedded in the ONNX model. No engine-managed model
+downloads are needed. OCR is deliberately CPU-only in the initial adapter;
+translation retains the existing explicit CPU/CUDA controls and error context.
+
+`video-translation` holds validated processing/style defaults; `defaults.translate-video-text`
+holds only CLI arguments. OCR sampling defaults to one second. A bounded deque of
+recent grayscale thumbnails supports onset backtracking; thumbnail/region probes
+default to 100 ms. Region changes are diagnostic; only cuts or the next OCR sample
+close/replace an active overlay. Cuts require both thumbnail-pixel and histogram
+distribution changes so moving texture alone does not create overlay gaps. Unchanged frames
+reuse detections, with periodic OCR rechecks and stricter checks on existing text
+crops so whole-frame differences cannot alone hide changed labels. Persistent
+tracks use one interval, not separately scheduled sample overlays. Boundaries are
+estimates; brief text or subtle changes can be missed. The probe does not eliminate
+decoding cost. Geometry drift produces a new fixed-position interval at sample
+time, holding the previous box until then; no optical flow is performed.
+
+`progress.format_progress` gives console progress a shared prefix:
+`PPP% | elapsed SSSSs | ETA SSSSs`, followed by the stage and its own counters.
+Fields reserve three percentage digits and four second digits, right-aligned;
+larger times expand rather than saturating. Unknown progress/remaining time uses
+`---%`/`----s`. ETA is ceil(elapsed*(100-percent)/(percent-initial_percent));
+zero/newly resumed work has unknown ETA and completion has zero ETA. Initial
+resumed percentages are excluded from the current-run processing rate. Each
+translation language pair has its own timer. Wall-clock elapsed time is distinct
+from the audio/video timeline. Downloads count bytes, muxing uses retained stream
+and replacement audio time ranges, synthesis counts passages and pipeline updates
+count completed stages. Existing output throttling remains in place.
+
+`visual_progress.py` reports OCR/rendering progress using elapsed picture time,
+not frame counts (which can be unreliable with variable frame rates). OCR prefers
+video stream duration, then frame/rate metadata or container duration, bounded by
+the preview limit. Missing duration yields unknown percentage/ETA updates. Video updates
+are throttled to five seconds and increasing integer percentages, capped at 99%
+until explicit completion; rendering completes after encoding/muxing/publication.
+Translation reports unique-block percentages and initializes from reused blocks,
+including a visible 100% when all translations are cached.
+
+Wordfreq provides local language-aware frequency evidence for language selection,
+letter concatenation and confusable-character suggestions. Its unknown-word hints
+remain informational. CLI `--ocr-review-confidence` overrides
+`defaults.translate-video-text.ocr-review-confidence` when non-null, then
+`video-translation.ocr_review_confidence` (compiled fallback 0.85). Threshold
+changes rebuild review flags on an OCR rerun while retaining raw OCR cache identity;
+skipping OCR retains saved decisions. The backend's `text_score` remains a separate
+recognition-result cutoff.
+`visual_dictionary.py` separately assesses source-word coverage through the
+`WordDictionary.accepts` protocol and a fixed engine registry. The first adapter
+uses Spylls 0.1.7 (pure Python Hunspell lookup); spelling suggestions and custom
+compound splitting are not invoked. Root `dictionary-review` config owns enable,
+coverage/numeric thresholds, lookup length limit, engine dependencies and per-language
+dictionary manifests. The shipped German frami .aff/.dic files, README and GPL
+licenses use pinned LibreOffice URLs and normal setup consent/atomic download
+publication. Other language codes are explicitly unassessed until configured.
+Missing section in older custom configs disables this new check. Validation needs
+neither dictionary files nor Spylls imports. Dictionary parsing is cached by engine,
+absolute path and file size/mtime; up to two dictionaries and 50,000 lookup results
+per dictionary are retained. Words over the configured length are unknown without
+compound lookup; this bounds input length, not the library's worst-case complexity.
+
+Assess the prepared source OCR after auto-concatenation, before crop retry. Exact
+glossary entries and automatically discarded short blocks bypass coverage. Split
+on whitespace, strip Unicode outer punctuation/symbols, retain internal corruption,
+exclude tokens without letters, and count each remaining token once. Strictly
+greater numeric fraction skips coverage; strictly lower word coverage flags
+`low-dictionary-coverage`. Save assessed text, dictionary/revision, counts, unknown
+words, percentage and assessment status in each track's `dictionary_review`, and
+snapshot settings in processing metadata. This flag appears in Needs review and
+the source-coverage filter but alone triggers neither crop retries nor translation gating;
+translated output remains useful for judging OCR. OCR caches keep their identity,
+so a rerun can rebuild coverage from raw recognitions without a fresh model pass.
+After translation, reassess both source and target. Keep source evidence in
+`dictionary_review` for compatibility and target evidence in
+`translation_dictionary_review`; the latter uses the document's target language.
+`low-translation-dictionary-coverage` is an independent pending-review reason.
+Explicit accepted/rejected decisions remain resolved during reassessment.
+`review-video-text --dictionary-check` (default true) refreshes both before showing
+rows, then after saved edits and retranslation. False preserves saved metrics and
+avoids dictionary loading; edits invalidate their obsolete metrics. The GUI supplies
+independent sortable coverage columns, low-coverage filters and clickable evidence.
+Track metric statuses distinguish numeric, empty, unsupported and disabled from 0%.
+Limited I/l/1 and O/o/0 substitutions
+produce suggestions, never blanket correction. Low-confidence/ambiguous blocks
+get a bounded higher-resolution crop retry (configurable budget/scale); independent
+recognition disagreements remain reviewable. Exact-block `--glossary` corrections
+are authoritative, nonrecursive source-text overrides. The glossary and original
+recognitions remain in the output. Text normalization for cache keys uses NFC and
+collapsed whitespace; case, punctuation, digits and diacritics are preserved.
+
+`--ocr-min-length` (default 3, owning CLI default in config.json) counts NFC
+Unicode letters/digits, ignoring whitespace/punctuation. Apply it to grouped
+blocks before dictionary review and crop retries. Keep tracks/crops/context images
+for short blocks with `enabled: false`, `reviewed: true`, `review_status: rejected`
+and empty pending reasons. `automatic_discard` records the reason, threshold and
+letter/digit count, retaining provenance after manual acceptance. Initial language
+is the primary language with `not-assessed` evidence; the GUI can correct it.
+Keep discarded tracks separate during matching/onset calculations so they cannot
+truncate accepted tracks. `0` disables the filter. Aggregate
+`discarded_short_blocks` counts still count detections across samples; raw cached backend responses are retained so a
+different cutoff can reuse inference. Existing final JSON is not filtered by a
+skipped OCR stage. Content-hashed crop names and explicit `review_crop` /
+`review_image` fields make references direct and preserve old crops when IDs shift.
+Each OCR track also records `review_frame` with the sample timestamp, source PTS,
+time base and context image path. The GUI shows a sortable Frame column, so tracks
+from the same analyzed sample can be selected together and rejected in one batch.
+
+`defaults.translate-video-text.ocr-rotation` is a string (`"90,270"` by default,
+also accepting `"90,-90"`; `"none"` disables). Detected regions at least 16 pixels
+high and at least 1.5 times taller than wide receive the configured quarter-turn
+recognition passes. RapidOCR recognizes these crops directly without another
+detection/classification pass, restoring its full-frame flags afterward. Select
+direction using recognition confidence plus source-language dictionary evidence;
+retain candidate text/scores under each line's `rotation_recognition`. Spaced
+lettering's joined form contributes only to direction scoring, without changing
+recognized text. Cache each crop/direction independently in the existing journal;
+raw full-frame cache identities remain compatible. Processing stats record
+`rotation_calls` and `cached_rotations`.
+
+Tall/rotated detections are not merged with horizontal lines (or each other).
+Tracks store `rotation` as the counterclockwise angle used to make text upright
+(0/90/270, missing means 0). The renderer lays out in the upright coordinate
+system and inversely rotates the patch and its bounds, including enlarged
+overlays. This does not search full rotated frames for missed detections or
+implement stacked-letter layouts. Existing completed OCR JSON must be rebuilt
+by rerunning OCR to gain the new recognition and grouping behavior.
+
+`defaults.translate-video-text.ocr-auto-concat` defaults to boolean `true`;
+`--ocr-auto-concat false` disables it. After source-language selection and before
+dictionary review, consider letter-only word tokens with adjacent single-letter
+runs on either side, separated by spaces/tabs. Do not cross digits, punctuation
+or line breaks, or merge an all-single-letter sequence without a word anchor.
+Common original words (Zipf >= max(4.0, dictionary_min_zipf)) remain unchanged.
+Require a joined word to meet dictionary_min_zipf and exceed its original word
+by >=0.75 Zipf. Resolve overlapping proposals by strongest dictionary gain and
+then longest span, applying accepted replacements once. Explicit exact glossary
+entries take precedence. Preserve raw_text and original OCR lines; store each
+join's original offsets, from/to text, language and dictionary scores under
+suggestions with reason `auto-concat`. No extra inference or raw-cache identity
+change is needed; toggling this option can reuse the same OCR journal.
+
+`--secondary-source-language` is opt-in. The Latin recognizer already reads the
+configured primary/secondary scripts in one pass; there is no second language
+model or fabricated alternate recognition score. `select_source_language` scores
+alphabetic tokens against each wordfreq dictionary using length-weighted mean
+Zipf frequency and known-word coverage. Prefer secondary only when it exceeds
+primary by `secondary_language_min_margin` (default 0.8) and meets
+`secondary_language_min_coverage` (0.7), with a larger margin required if primary
+coverage is already good. Otherwise keep primary, including numeric-only text.
+Record the heuristic and its scores under `language_evidence`, independently of
+OCR `confidence`. Names/short/shared words can be ambiguous; the review GUI lets
+the operator override `language` within the declared source pair.
+See the upstream [Latin model route](https://rapidai.github.io/RapidOCRDocs/main/model_list/)
+and [wordfreq frequency lookup](https://github.com/rspeer/wordfreq).
+
+OCR capability checks validate both declared languages before setup. Each selected
+translation pair is resolved before model inference, including tags in reused
+JSON. Primary and secondary language must differ, and primary and target must
+differ as before. A secondary language equal to target passes through without
+model setup; it is tagged `translation_status: "already-target-language"`, and
+rendering preserves the original region. Other language groups run through the
+existing bounded adapter logic, with unique-text reuse inside each pair. Primary
+translation cache names/identities remain compatible; another source pair uses
+`<translated-stem>.<source>-<target>.translation-cache.jsonl`. Explicit primary
+model-path override does not select an unrelated secondary-language model.
+
+`review-video-text` defers Tk/Pillow imports until launch; its initial dictionary
+check uses local dictionary data, not OCR or translation inference models.
+Translated files display labeled source and target editors side by side. Dirty checks
+compare against the loaded editor values so background translation results do not
+look like user edits. `ReviewSession.decide_editors` publishes both edits once and
+records one undo entry. Source-only corrections queue translation; an edited target
+is accepted as the user's wording without inference. Untouched target drafts cannot
+overwrite newer background results. OCR files show only the source editor;
+`--field` chooses initial focus rather than switching the visible field.
+
+Normal GUI sessions use `visual_review_save.ReviewSaveQueue`, a single-worker
+executor for dictionary assessment, serialization, backup creation and publication.
+ReviewSession mutations use copy-on-write for edited tracks, track lists and mutable
+processing metadata so queued snapshots stay immutable without copying all frame
+observations on every click. Edits/undo update the UI immediately. Ordered snapshots
+cannot overwrite newer saves out of order; a failure blocks subsequent writes until
+retry, preserving all pending in-memory edits. Source/target assessment results are
+merged on Tk's thread only when their text/language still match the current item;
+they never replace newer edits or decisions. Sentence assessments and word lookups
+are cached. All Tk calls, including status/error updates, remain on the UI thread.
+Pending saves delay close/file switching without blocking Tk. Backups are deleted
+only after successful completion, including on normal final cleanup. Unexpected
+window destruction drains the executor and retains backups if a save failed.
+Synchronous ReviewSession persistence remains available for non-GUI callers/tests.
+Production review startup also parses/validates ReviewSession in a read-only
+background loader. Generation IDs suppress replaced/closed load results. Tk polls
+both loader and save activity; an indeterminate indicator appears during startup
+and actual translation, with backend/model/inference explanations. Ordinary saves
+use their text status only. Worker activity is plain state; workers never call Tk.
+Table tags use black text for items requiring attention and black text on light
+green for okay items,
+including explicitly accepted low-dictionary-coverage rows.
+
+`visual_frame_text.update_frame_text_lengths` builds a separate top-level
+`frame_text_lengths` version-1 snapshot keyed by sample filename. Each frame records
+`source_text_length` and `translation_text_length`: enabled regions only, duplicate
+labels retained, Unicode code points plus newline separators, and outdated/pending
+targets excluded. Recompute after queued translations/edits/decisions/transfers/undo
+and before OCR/translation publication. Original `frame_ocr.raw_text` and
+`raw_text_length` remain immutable and solely drive Levenshtein matching. Queue
+results merge length snapshots only when current text/enabled/request signatures
+still match, so an older completed save cannot install stale lengths. Live selected
+frame counts use the same rules without rewriting raw evidence.
+The text table also has Incl. and Short columns. Short recomputes NFC Unicode
+letter/digit count against processing.ocr_min_length (owning CLI config fallback);
+it is independent of confidence and enabled status. A native Included checkbox
+persists an explicit accepted/rejected inclusion decision while retaining unsaved
+editor contents. This overrides automatic short-text exclusion, preserves its
+automatic_discard audit, and only requests missing/outdated translation on enable.
+Temporary OCR profiling is opt-in through the `VAT_OCR_PROFILE` environment
+variable, set to a new JSON report path before `translate-video-text`. Existing
+report paths are refused before analysis; unset the variable for ordinary runs.
+`visual_profiling.py` wraps only OCR analysis, preserving raw cache identities and
+OCR behavior. Reports include wall/process CPU time, explicit category timers
+(decode, frame conversion, model load, full-frame OCR, crop retries, language
+selection, dictionary review, background estimation, crop/context saves), counters,
+effective model/settings and the full cProfile function table. Category times
+cover those calls; unassigned work is visible in the function table. Cumulative
+function times overlap and must not be summed. Final JSON publication after
+analysis, translation and rendering are outside this profile. cProfile adds
+overhead, so compare equally instrumented runs, not profiled versus normal runs.
+For a primary/secondary comparison use the same preview, interval, thresholds,
+thread count and separate fresh output/cache paths, with OCR-only execution and
+alternating run order. The isolated local runner is `.tmp/profile_visual_ocr.py`.
+
+`translate-video-text --ocr-threads N` defaults to 4 via its command defaults.
+Resolve the effective count as `min(requested, available)` before model setup,
+using `os.process_cpu_count()` when present, then process affinity on supported
+systems, then `os.cpu_count()`, with a final fallback of 1. It controls native
+inference threads only, preserving sequential frames/tracking/cache writes.
+The existing `--ocr-backend-option threads=N` overrides the configured command
+default; an explicitly supplied dedicated flag takes precedence in either order.
+Record requested/available/effective counts in `processing.ocr_threads` and print
+the effective selection. OCR cache compatibility ignores only the execution
+thread count and its registered default, including older headers with default 2.
+Other options, model/runtime/media identities and translation caches retain their
+existing validation. Cache headers need no rewrite or version change.
+
+`ReviewSession` loads/validates completed visual JSON without requiring the original
+media to exist. The Tk window supplies pending/low-OCR/coverage/all/accepted/rejected
+filters, search, crop/context previews, source or translation editing, source
+language selection, immediate save/advance and session undo. Explicit image
+references are preferred; old `<id>.png` crops and the first subsequent annotated
+frame by file modification time provide compatibility for existing artifacts.
+The GUI labels inferred context accordingly. `--review-directory` handles moved
+image folders, including artifacts originating on another OS.
+
+Column headers sort complete text/IDs, numeric OCR confidence or numeric **Chars**
+(full source string length including whitespace), preserving the
+current selection where possible. Search matches casefolded partial IDs/proposed
+text and every recorded frame filename; confidence has independent below/at-least percentage filtering and does not
+alter processing flags or configuration. The extended Treeview supports native
+range/toggle selection plus select-all for visible rows. Context-menu batch
+decisions require an explicit count confirmation, validate every selected entry,
+publish once and roll back the entire in-memory batch on validation/save failure.
+The session undo stack stores whole batches so one undo restores all their tracks.
+Bulk actions use stored text; the single-entry save applies editor changes.
+
+The main Proposed text column, sorting and character counts always use track.text.
+Saved translated_text is a separate Translated reference, using reference_preview
+and the same full-text dialog. The retranslate button is available for differing
+source/target languages, including when source editing has invalidated the previous
+translation. visual_retranslation resolves recorded language-group or flat identity
+metadata; newer visual translations also store retranslation backend/model_path,
+effective options, device, target_prefix and batch_size next to identity (without
+changing existing cache keys). Legacy paths are recovered from recorded model-file
+parents. Adapter imports come from the current trusted registry and must match the
+recorded adapter path; recorded configuration restores parameter mappings/options.
+Existing local weights are validated and dependencies checked before inference.
+No text cache is consulted; source_pieces preserves token-limit handling.
+
+Automatic source acceptance and manual retranslations run in the ordered save
+worker through visual_review_translation.py. A per-edit request token correlates
+fresh results with the current source version; overlapping save snapshots reuse a
+completed request instead of translating it again. Merge on Tk's thread only when
+that request/source/language still match. Source acceptance, translation and saved
+history form one undoable action. Translation failure still publishes corrected
+source with an outdated target and review_translation_error, and reports a separate
+translation-error event; it does not poison subsequent file saves. Save failures
+continue to retain pending edits and preserve external-file changes. Pending work
+delays close/file switching. Moving to another dirty editor preserves its unsaved
+text. Missing translation dependencies never read terminal input from
+the worker; only explicit review auto-install authorizes package installation.
+
+The gear dialog stores validated 0–100 decimal percentages in
+processing.visual_review.thresholds: ocr_confidence_percent, source_coverage_percent,
+translation_coverage_percent and numeric_skip_percent. Per-document values override
+application defaults on reopening and in source/target dictionary assessment. Numeric
+thresholds participate in the assessment cache key; evidence records the appropriate
+source or target cutoff. Threshold changes recompute pending OCR flags and dictionary
+metrics in the save worker, preserving explicit decisions. Low OCR score filters raw
+track.confidence against that file's cutoff independently of review status. The old
+Dictionary warnings filter was removed; wordfreq remains in language selection,
+orientation ranking, letter concatenation and confusable-character suggestions.
+
+Discard reloads the selected entry from the last saved session state without
+writing the JSON. References update against the editor contents on Tk modified
+events; identical text is hidden. The shared preview rule truncates to 100
+characters plus `...` only above 200 characters or two newlines. Bold underlined
+labels open selectable read-only full text. Missing target text disables the
+translation selector for that entry. The top-right help button provides a hover
+hint and a command guide using the opened JSON as the skipped OCR input.
+
+`frame_references` indexes review_image/review_frame plus observations.sample_image,
+deduplicating each track per filename. `frame_index` aggregates tracks across all
+saved observations without filtering their review state. `FrameReviewWindow` shares
+the main session, uses independent filters, and lazily loads only viewport thumbnails
+from the existing sample directory (including moved-directory overrides). Frame
+batch rejection deduplicates track IDs and calls the existing atomic decide_many
+path; the main refresh updates both windows, including after undo. Reopening a JSON
+closes the old frame browser. Missing images leave rows/counts available and show
+an unavailable-image message rather than triggering extraction or inference.
+
+New OCR exports persist `frame_ocr` version 1 for subsequent similarity review.
+Every sampled frame (including reused and empty samples) has an id, timestamp,
+source PTS/time_base and image path (null when no new context image was saved).
+`raw_texts` contains raw grouped readings sorted by casefold then original text;
+duplicates and original spacing/case are preserved. `raw_text` joins them with
+a newline; `raw_text_length` counts Unicode characters including separators.
+The container records the sort/separator conventions. Values precede glossary,
+automatic joins, translation and manual corrections and include short/disabled
+detections. Cached OCR runs export these too without invalidating journals or
+generating extra images. Translation retains this source snapshot unchanged.
+Review similarity and batch transfer are separate from this export preparation.
+
+`visual_transfer.py` consumes these immutable summaries (falling back to raw
+observations for older artifacts). Membership also includes reused samples with
+null image paths, identified by timestamp. Raw strings exclude synthetic regions
+created by layout transfers. The length prefilter uses strict <20% relative to
+source length; normalized Levenshtein is distance / mean(lengths) * 100, inclusive
+of the configured threshold. Empty source strings match nothing. A banded exact
+Levenshtein implementation uses the threshold-derived integer cutoff and removes
+common edges; no additional inference or edit-distance dependency is installed.
+
+`processing.visual_review.frame_transfer_threshold_percent` defaults to 3 and is
+published when the Apply/review action is chosen, independently of undoable track changes.
+The dialog accepts decimal points/commas and finite 0–100 percentages. Search runs
+in a daemon worker and returns via a polled queue; generation IDs discard stale
+results and destroy cancels pending Tk jobs. The source region snapshot stays
+fixed for the batch. Candidate navigation/exclusion performs no writes; acceptance
+publishes that candidate. Without-review mode stages all candidates in one working
+copy and publishes once. The default exact raw-text matching preserves rectangles; equal-cost
+duplicate assignments are marked ambiguous and require reviewed acceptance.
+Replace-layout mode assigns remaining regions by proximity, copies source geometry,
+disables extras and creates `transfer-*` IDs for additions. Original destination
+raw text/observations and precomputed raw frame summaries are preserved. Added
+regions have empty destination raw_text plus transfer_source_raw_text provenance.
+
+Session transfer publication validates the complete visual document and rolls back
+on failure. GUI candidate acceptance copies, transfers and validates in a worker;
+Tk commits the prepared snapshot only if the current document is unchanged,
+otherwise preparation restarts against the latest edits/translation results.
+Publication uses the ordered background save queue. Closing/switching the main
+review waits for pending transfer preparation and saves. Candidate review closes
+automatically when all frames are accepted or excluded; failed transfers remain
+available for retry. The default GridCandidateReview loads thumbnails in daemon
+workers and publishes PhotoImages only on Tk; generation IDs discard stale pages.
+CandidateReview retains the former detailed view as a code fallback.
+Undo entries support original track snapshots and null sentinels for
+newly created tracks, removing additions on undo. Matching shared source/target
+continuous IDs is a no-op; shared source tracks are never overwritten. Transfers
+retain source reviewed/enabled flags instead of silently approving unresolved
+source detections. History records the source ID, destination frame, mode and
+previous values. `visual_transfer_ui.py` provides the visible information tooltips,
+side-by-side frame/layout previews and independent candidate acceptance states.
+
+Frame/text navigation resolves an exact sample search before the initial crop
+reference. Opening the frame browser resets its filters and focuses that source.
+Double-clicking a frame row returns to the main table with an exact filename
+search, All review states and confidence >=0; main sample search also indexes
+frame_ocr timestamp membership for reused samples without JPEGs. Such previews
+can be decoded in memory and expanded without writing image files. The similar
+view requires one source selection on activation, freezes its source/name set
+and threshold, and allows subsequent multiselection. A background search uses
+the existing matcher and generation cancellation. Committed edits refresh live
+track membership via the session fingerprint without changing the frozen filter.
+
+Accept/reject clears pending reasons and saves explicit `review_status` together
+with `enabled` and `reviewed`. Original text, flags and language are retained in
+per-track `review_history`; rejection preserves the text and marks it disabled.
+The first write creates a `.review-backup.json` if absent. The GUI tracks backup
+paths for every successfully opened document and removes them on accepted window
+close, with idempotent cleanup also in the mainloop's finally block. Cancelling
+close keeps the backups; unlink failure reports an error and keeps the window open.
+Writes use staged
+UTF-8 JSON, flush/fsync and atomic publication, with source-content fingerprints
+checked before staging and immediately before replacement. Optimistic conflict
+detection preserves edits from another process. Failed background saves retain
+pending edits in memory and expose Retry save / Save copy to a new JSON filename.
+A source-text/language edit retains translated text with
+`translation_outdated: true` and `translation_status: needs-translation`. Rendering
+skips it until retranslation or explicit acceptance of the translation clears the flag. Review
+modifies only the chosen JSON; source changes are applied to downstream artifacts
+by rerunning translation with OCR skipped, and target-only changes by skipping
+both OCR and translation. Rerunning OCR regenerates its review decisions.
+A previously translated JSON is accepted through `--skip ocr --ocr-output PATH`
+for another target. Corrected source text drives inference/cache keys; previous
+target text/status is cleared before routing, including disabled/unclear tracks.
+Choose a distinct translation output; normal protected-input preflight prevents
+replacement of the reviewed source. Old audit history and original OCR survive.
+Model-free tests exercise session persistence/conflicts/undo and real Tk buttons;
+the Tk smoke test skips gracefully on machines without a graphical display.
+
+Visual JSON uses `schema_version: "1.0"`, `kind: "visual-text"` and `stage: "ocr"`
+or `"translated"`. It is separate from speech JSON and produces no SRT. `source`
+stores file identity, dimensions, stream, picture time origin and analyzed duration.
+Track times are seconds relative to picture start; observations retain native PTS
+and time base. Tracks store raw/accepted text, original line polygons, bbox,
+confidence, style, review evidence, `enabled` and `reviewed`; translations add
+`translated_text`. Saved JSON is validated before reuse and against the media's
+path/stat identity. Editing `text` requires rerunning translation; editing
+`translated_text` requires only rendering. Manual geometric edits must keep bbox
+and polygon consistent. OCR review flags normally preserve the original region;
+explicit `reviewed: true` accepts the operator's corrections. Moving text,
+complex backgrounds, low estimated contrast and angled source lettering are
+informational notes that do not block rendering.
+
+Color estimation samples deterministic patches outside four polygon corners,
+offset according to text height, clamps to frame bounds, quantizes colors and
+compares per-patch modes/variation. Disagreement triggers inside fallback.
+The foreground palette is ranked by sRGB relative-luminance contrast. If the
+palette cannot meet minimum_contrast, black/white is used; if necessary, the box
+itself becomes black with white text. Rendering rechecks saved colors, including
+manually edited JSON. Actual RGB colors/contrast and fallback are recorded in the
+render report. Style is fixed per interval to avoid flicker. The background estimate
+is a heuristic, not an inpainting/masking model; uncertainty does not prevent
+drawing the opaque box. Do not treat corner agreement as proof of a uniform
+interior. Patches that overlap another active label are rejected during layout.
+
+Layout first tries wrapping at progressively smaller font sizes in the padded
+source box. If none fits, fallback keeps exactly `minimum_font_size` and enlarges
+the box uniformly on all four sides. A binary search finds the smallest fitting
+integer growth, keeping layout work logarithmic in frame dimensions. The box is
+centered on the original; frame-edge clamping transfers unavailable growth to the
+opposite side, still covering the original region. Dimensions stop at frame size.
+`enlarged`, `original_bbox`, `growth_pixels`, `bbox` and `font_size` in the render
+report describe the fallback. Missing glyphs, impossibly long unbreakable words,
+text that cannot fit the frame, and collisions with other active labels remain
+reported layout failures; source JSON geometry and text remain unchanged.
+
+`<ocr-stem>.ocr-cache.jsonl` journals complete OCR results, keyed by frame
+PTS/time-base/pixel hash or retry crop hash. Identity includes source path/stat,
+adapter/model configuration and files, effective OCR options and runtime versions.
+`<translated-stem>.translation-cache.jsonl` journals unique accepted-text results;
+keys include the conservative text normalization, source/target languages,
+model/configuration/files, settings, device and runtime versions. Changing text
+adds a new translation; it does not invalidate unrelated accepted translations.
+An oversized block uses existing token-boundary splitting and is committed only
+after every piece completes. Unrelated labels are never joined as narration.
+
+Both journals reuse the existing buffered 60-second flush/fsync primitives, force
+flush on successful completion or graceful failure, reject changed identities or
+corrupt complete records, and ignore only a torn final record. `--no-resume`
+resets caches. Caches remain after success for review-driven reruns; `--overwrite`
+independently protects completed JSON/video/report files. OCR review images can
+be regenerated. Final video/report files are fully staged before publication;
+each replacement is atomic, the pair is not a transaction. Rendering restarts
+from the beginning, reusing saved tracks/translations. Previews use distinct
+default names and preserve the original timestamp origin. Audio ends are clipped
+only for explicit previews, at encoded packet boundaries.
+
+Validation on Windows/Python 3.13 includes real PP-OCRv5 inference on synthetic
+German labels, local Marian translation, actual H.264/AAC rendering, two-track
+audio replacement and preservation, nonzero PTS, sample continuity, cache reuse,
+review suggestions, background sampling and skipped-backend behavior. This does
+not establish quality on moving documentary footage; review representative
+documentary crops and previews before a full render. Optional test packages and
+smoke artifacts were isolated under ignored `.tmp/`.
+
+Review GUI validation also loads the existing documentary's 3,673 tracks and legacy
+images in a read-only-source smoke check, saving decisions only on a temporary
+JSON copy. GUI button tests verify accept/edit/reject/undo; native OCR tests cover
+German/English dictionary selection and minimum-length filtering using already
+installed local models (skipped when model files are unavailable).
+
 When changing CLI arguments, update the relevant user table, defaults, and example
 in README.md. Keep internals here rather than adding them to ordinary usage flows.
 Keep AGENTS.md consistent with accepted project decisions.
@@ -809,3 +1320,150 @@ quality; report those limits with the relevant verification.
 
 Follow the repository convention: do not add or run tests unless requested. Do
 not download weights or perform lengthy inference merely to check documentation.
+
+## Dictionary language inventory
+
+The [dictionary inventory](docs/dictionary_inventory.md) lists pinned resources
+against all 100 configured transcription language codes and every synthesis
+language, separates tested configurations from additional candidates, and explains
+the tokenizer/lexicon work required for Chinese. Twelve exact language-code entries
+are configured, covering all current synthesis languages. Only dictionaries needed
+for a requested assessment are loaded/downloaded, with normal installation consent.
+
+
+Rectangle similarity and narration naming
+-----------------------------------------
+The transfer dialog defaults to normalized rectangle geometry; the text metric
+is independently selectable. Show similar frames uses the saved combined settings.
+`frames_for_transfer` attaches per-sample observed bboxes (track bbox fallback),
+including disabled regions, and source image dimensions. Rectangle count differs
+by at most 20% of source count by default. A single pair uses mean absolute corner
+difference; multiple pairs require all normalized coordinate differences strictly
+below the position threshold (default 3 percentage points). A bipartite matching
+prevents reuse of one destination rectangle and handles ordering/ambiguous
+neighbors. At least 100 minus count-tolerance percent of source rectangles must
+match. `frame_rectangle_threshold_percent` and
+`frame_rectangle_count_threshold_percent` live in processing.visual_review,
+independent of the existing text threshold. Transfer semantics are unchanged.
+
+The contact sheet defaults to 4x4, with unchecked selections retained across
+pages. Accept selected and close and Accept for all remaining share the existing background
+transaction/save path; exclusions and navigation do not edit the document. Window
+geometry/state is held on the owning ReviewWindow for that session. Image double
+click cancels the pending single-click toggle and opens a resizable preview.
+
+Default narration paths are `<transcript-stem>.voices.m4a` and matching JSON,
+with `.preview` appended for previews and `.clips/` for cached passages. Voice and
+model names remain in reports rather than generated path names. Explicit output
+paths are preserved. Reports and synthesis status list only voices assigned to
+nonempty passages in the requested preview/full input. Cache signatures preserve
+the configured pool identity; existing artifacts are neither moved nor renamed.
+
+
+Combined similarity and track search
+-----------------------------------
+`processing.visual_review.frame_similarity` stores rectangles/text booleans,
+operator (And/Or), position_percent, count_percent, text_percent and length_percent.
+Missing settings inherit the original per-metric threshold fields and compiled
+3/20 percentage defaults. The Apply/review action validates and publishes all settings in one
+metadata save; the original threshold fields remain synchronized. Cancel and
+search previews never save. At least one metric is required. Disabled fields
+preserve their last valid values; invalid disabled inputs are ignored.
+`combined_similar_frames` intersects/unions result names, preserving chronological
+order and per-metric passing distances/matched_metrics. And mode narrows the text
+search to rectangle matches. Show similar frames shares this function/settings.
+Text length tolerance preserves the original strict upper boundary; zero tolerance
+allows equal lengths. Rectangle count tolerance remains inclusive.
+
+`visual_review_search.track_search` compiles the track-table matcher once per
+refresh. Plain mode preserves casefold substring matching unless Match case is
+selected. Whole word escapes literal input and surrounds it with Unicode-aware
+negative word lookarounds. Regex uses re.compile with re.IGNORECASE unless Match
+case is selected. Whole word and Regex are mutually exclusive via guarded Tk
+variable traces. All modes search IDs, source/target text and sample membership.
+Invalid regex leaves the current table/selection/editors untouched and reports the
+error in status. Frame-to-text navigation resets pattern flags before setting the
+literal frame query. Search options remain session-local and never edit JSON.
+
+The grid's Accept all shown button only checks pending candidates on the current
+page, preserving selections elsewhere; it performs no transfer or save. Accept
+selected and close passes close_on_success to the shared batch acceptance path,
+closing after successful publication even if unchecked candidates remain. Failed
+or cancelled transfers leave the grid open. The legacy acceptance path retains its
+existing completion behavior.
+
+
+Individual rectangle matching for transfer
+------------------------------------------
+`processing.visual_review.frame_region_matching` holds exact_text, position,
+operator (And/Or) and position_percent. Defaults are exact original OCR only,
+And, and 3 percent. At least one method is required. `validate_region_matching`
+is dependency-free; invalid persisted settings fall back to these defaults.
+Frame similarity and transfer pairing have separate controls and settings.
+`save_transfer_search` optionally validates/publishes both sets in one metadata
+transaction. Cancel leaves both unchanged. The visible action is Apply to similar
+frames (review in the next step); the direct-apply button remains unmounted.
+
+`transfer_plan` filters eligible pairs by the chosen exact/position methods.
+Position uses all four bbox coordinates, normalized by document width/height,
+and an inclusive tolerance (zero allows identical bboxes). Eligible pairs retain
+existing one-to-one proximity ordering, shared-track priority and ambiguity
+checks. Full layout replacement still pairs remaining regions by proximity,
+adds missing regions and disables extra destination regions. Matched modes retain
+or disable unmatched regions according to their mode. Matching settings are
+frozen for preview and passed explicitly through grid/legacy acceptance,
+background preparation, rebase retries, and synchronous application. Transfer
+history records the chosen pairing settings. Raw OCR and target timing survive;
+position-only pairing can transfer exclusion to differently recognized text.
+
+In Review complete frames, right-clicking a selected row preserves the existing
+multi-selection. The rejection menu label switches between this frame and
+selected frames, and the existing reject path deduplicates all selected frame
+track IDs into one confirmed, undoable batch. Right-clicking an unselected row
+selects it alone. The similar-frame transfer source remains the focused row.
+
+FrameReviewWindow's selected-frame copy mode freezes the focused source regions
+and rectangle matching settings, then applies `replace_layout` to the selected
+destinations, excluding the source. It reuses the existing transfer preparation,
+ordered save queue and batch undo. Copy controls remain available after errors
+for retry; successful application or Cancel clears the session-only mode.
+Fully accepted frames use the same light green row background as okay text rows.
+During copy mode, the frozen source instead uses a yellow row background and a
+`[COPY SOURCE]` suffix, retaining its identity through selection and refresh.
+
+
+Similar-text acceptance review
+------------------------------
+The main text context menu's Text -> similar text(s) opens TextSimilarityReview.
+visual_text_similarity adapts current stored source/target strings and one track
+bbox per item to the existing combined frame-metric functions; it does not reuse
+immutable raw-frame OCR. Rectangle count tolerance is zero because each item has
+one rectangle. The reference is included if eligible. Default metrics are text
+only, position/text 3%, length 20%. Searches snapshot tracks and run in daemon
+workers; generations discard stale results, and Tk alone updates widgets.
+Threshold preferences live on the owning ReviewWindow for the session.
+
+Already accepted tracks are filtered out by default. Include already accepted
+puts them on the left, never initially on the right. The right side is only staged
+choices, and switching the filter off prunes any accepted choices/signatures.
+Per-track saved status remains visible. Double-click, Return, context menus and
+multi-selection move choices without saving. Decisions survive changes to metrics;
+right-hand choices no longer matching stay visible until removed. Source/target
+field selection is disabled while choices are staged.
+
+Apply checks session identity and track signatures (texts, bbox, language,
+inclusion/review state, target staleness) before using existing decide_many.
+The reference's rejected/excluded state selects rejection; otherwise acceptance.
+Only explicitly selected eligible items change. Rejection can change included
+accepted items but skips already rejected references/no-ops and never requests
+translation. Acceptance skips already accepted items unless explicitly reviewing
+an outdated target. Source acceptance reuses auto-translation when enabled. The existing ordered save queue, immutable snapshots, external-file
+protection, backup, rollback and one-batch undo apply unchanged. Cancel never saves.
+A file switch destroys the dialog. No inference occurs during similarity search.
+
+Similar-text action is frozen at dialog opening from reference_action: disabled
+or explicitly rejected references propagate rejection; others use acceptance.
+The reference signature is checked before Apply even if that row was not selected.
+Header and context menu name the action. The right-list title is Copy targets;
+the Apply button reads Copy to selected and save for both actions. Hidden
+accepted rows are excluded from both choices and application in either mode.
