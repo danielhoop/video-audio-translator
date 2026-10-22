@@ -250,6 +250,15 @@ class FamilySelectionWindowTests(unittest.TestCase):
         self.assertFalse(browser.cancel_family_button.winfo_manager())
         self.assertEqual(browser.tree.focus(), name(1))
 
+    def test_regroup_button_is_bottom_left_and_hidden_only_during_copy_mode(self):
+        browser = self.browser
+        self.assertEqual(browser.regroup_button.winfo_manager(), "pack")
+        self.assertEqual(browser.regroup_button.pack_info()["side"], "left")
+        browser.start_copy_mode()
+        self.assertFalse(browser.regroup_button.winfo_manager())
+        browser.cancel_copy_mode()
+        self.assertEqual(browser.regroup_button.winfo_manager(), "pack")
+
     def test_cancel_and_switching_modes_do_not_save_anything(self):
         browser = self.browser
         before = self.path.read_bytes()

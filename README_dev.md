@@ -1519,7 +1519,32 @@ the time window when needed. Defaults are 60 seconds, 60 samples, 3% normalized
 corner difference, 20% rectangle-count tolerance and the second matching sample
 as parent. The group is stored in `processing.visual_review.similar_frame_groups`
 and copied to translated JSON. `group-similar-frames` rebuilds these groups on an
-existing JSON with command-line overrides.
+existing JSON with command-line overrides. `translate-video-text --regroup`
+dispatches to the same runner before video, language, dependency or model setup.
+It accepts both OCR and translated visual JSON, defaults to in-place publication
+with tri-state overwrite approval, and supports a separate `--output` JSON.
+Only `similar_frame_groups` is replaced; content and review decisions are retained.
+Both entry points expose builder, lookahead, minimum samples (static only), parent
+position, rectangle position and count thresholds. `--parent-position` aliases
+`--similar-frame-parent-position` on `translate-video-text`; the same overrides
+also apply when families are initially built after OCR.
+
+Regrouping accepts the common `--from`/`--to`/`--sequence-length` syntax on both
+CLI entry points. It selects sampled timestamps in `[start, end)` without rebasing
+or cropping the document and caps the end at its saved duration. Selected members
+are detached from existing families before new groups are built; unaffected
+groups survive verbatim, crossing groups retain their outside members and choose
+a remaining parent if necessary, and singleton leftovers are dissolved. Static
+minimum-sample extension cannot escape the selected interval. New groups record
+the effective interval in their settings.
+
+`visual_regroup_ui.RegroupDialog` is opened by the bottom-left Review frames
+button (hidden in selected-copy mode). The dialog exposes all grouping controls
+and start/end fields through the shared time parser. Background preparation
+retries against current document identity if edits/translations arrive, then
+commits only groups and `processing.visual_review.regroup_settings` through the
+existing save queue. The processing undo entry restores groups and settings in
+one operation; normal save failure and external-file protections remain active.
 
 `--family-builder` on both OCR and regrouping selects `static` (default) or
 `dynamic`, backed by `video-translation.family_builder`. Dynamic grouping compares

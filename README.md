@@ -872,19 +872,23 @@ distribution alongside one already used for synthesis.
 | `--from TIME` | Start time in seconds or `HH:MM:SS` (fractional seconds accepted). | `0` |
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
-| `--input PATH` | Original video, never modified. | Required |
-| `--output PATH` | Rendered MP4. | `<input-folder>/<stem>_generated/<stem>.visual.<target>.mp4` |
+| `--input PATH` | Original video; with `--regroup`, existing OCR or translated visual JSON. | Required |
+| `--output PATH` | Rendered MP4; with `--regroup`, destination JSON. | `<input-folder>/<stem>_generated/<stem>.visual.<target>.mp4`; regroup defaults to input |
+| `--regroup` | Rebuild saved frame families only, without OCR, translation or rendering. Normal overwrite approval applies, including in-place updates. | Disabled |
 | `--ocr-output PATH` | Editable source visual-text JSON; with `--skip ocr`, reads an existing source or translated JSON, using its corrected source text. | Same folder, `<stem>.visual.<source>.json` |
 | `--translation-output PATH` | Editable translated visual-text JSON. | Same folder, `<stem>.visual.<target>.json` |
 | `--translated-audio PATH` | Optional AAC/M4A narration to replace the selected original audio track during rendering. Other audio tracks are copied. | None; copy original audio |
 | `--audio-stream N` | Zero-based original audio track to replace; requires `--translated-audio`. | Narration report's `source.audio_stream`, otherwise `0` |
 | `--source-language CODE` | Explicit OCR source language. The shipped OCR model declares `de`, `en`, `fr`, `it`, `es`, `pt`, `nl`. | `de` |
 | `--secondary-source-language CODE` | Optional second source language. Select the more plausible language per block using dictionary evidence. Must differ from primary. | None |
-| `--target-language CODE` | Translation/rendering language; source and target must differ. | Required except with `--stop-after ocr` |
+| `--target-language CODE` | Translation/rendering language; source and target must differ. | Required except with `--stop-after ocr` or `--regroup` |
 | `--video-translation-interval SECONDS` | Positive time between OCR samples, with milliseconds using `.` or `,` (for example `0.125` or `0,125`). Actual samples use available video frames. | `1` |
-| `--similar-frame-parent-position N` | Choose the 1-based member of each automatically detected similar-frame group as its parent. Groups use rectangle geometry only. | `2`, configurable under `video-translation.similar_frame_parent_position` |
+| `--similar-frame-parent-position N`, `--parent-position N` | Choose the 1-based member of each similar-frame group as its parent. Groups use rectangle geometry only. | `2`, configurable under `video-translation.similar_frame_parent_position` |
 | `--family-builder static\|dynamic` | Choose a fixed first-frame reference or chain consecutive matching frames when building families. | `static`, from `video-translation.family_builder` |
 | `--lookahead-seconds N` | Family comparison window; dynamic mode never extends past this limit. | `60`, from `video-translation.similar_frame_lookahead_seconds` |
+| `--minimum-frames N` | Minimum following samples compared in static mode; may extend its time window. Ignored in dynamic mode. | `60`, from `video-translation.similar_frame_minimum_frames` |
+| `--position-threshold PERCENT` | Rectangle corner tolerance, from 0 to 100, for either grouping method. | `3`, from `video-translation.similar_frame_position_percent` |
+| `--count-threshold PERCENT` | Rectangle count difference tolerance, from 0 to 100, for either grouping method. | `20`, from `video-translation.similar_frame_count_percent` |
 | `--ocr-backend NAME` | Registered OCR adapter. | `rapidocr` |
 | `--ocr-model-path PATH` | Local OCR model directory. | `models/pp-ocrv5-latin` |
 | `--ocr-threads N` | Positive CPU inference thread count, capped at runtime to available logical CPUs. Frames and cache writes remain sequential. | `4`, configured under `defaults.translate-video-text.ocr-threads` |
@@ -934,12 +938,32 @@ thresholds. The command updates the input by default and follows the usual
 overwrite confirmation; `--output` can write a separate JSON.
 
 ```powershell
-python -m video_audio_translator group-similar-frames --input "media/documentary_generated/documentary.visual.de.json" --position-threshold 2.5 --count-threshold 15 --parent-position 2 --overwrite
+python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.visual.en.json" --family-builder dynamic --lookahead-seconds 60 --position-threshold 2.5 --count-threshold 15 --parent-position 2 --overwrite
 ```
 
-`group-similar-frames` accepts `--family-builder static|dynamic` and
-`--lookahead-seconds N`; both use the same settings as automatic OCR grouping.
-For example, add `--family-builder dynamic --lookahead-seconds 60` to that command.
+Add `--output "regrouped.visual.en.json"` to keep the original JSON. Regrouping
+preserves text, translations and review decisions; it replaces only family groups.
+No target language, original video or model setup is needed. Static grouping also
+accepts `--minimum-frames N`; dynamic grouping ignores this minimum. The existing
+`group-similar-frames` command remains available with the same grouping controls.
+
+Limit regrouping with `--from`, `--to` or `--sequence-length`, using seconds or
+`HH:MM:SS` with `.` or `,` milliseconds. These refer to the JSON's saved frame
+timestamps. The end is exclusive and capped at the JSON's duration; timestamps
+and media are preserved. Families outside the interval are retained. Crossing
+families lose their selected members, which are regrouped independently; remaining
+families with fewer than two members are dissolved.
+
+```powershell
+python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.visual.en.json" --from "00:01:40.123" --to "00:02:00,456" --family-builder dynamic --parent-position 2 --overwrite
+```
+
+In **Review frames**, use **Regroup families…** at the bottom left. It is hidden
+while **Copy -> selected** mode is active. Its dialog exposes the method, parent
+position, lookahead, minimum frame count (enabled only for static), position/count
+tolerances, and start/end times. Regrouping runs in the background, saves through
+the review save queue, and supports **Undo last save**. The dialog remembers its
+settings in the reviewed JSON.
 
 In **Copy OCR to similar frames**, open the similarity settings to select
 **Family / copy algorithm** (`static` or `dynamic`) and the dynamic time limit.

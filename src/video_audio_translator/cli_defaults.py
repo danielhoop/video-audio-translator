@@ -113,8 +113,11 @@ def default_value(action, raw, key: str, command: str, config: dict):
         raise ValueError("Speed must be in [0.5, 2].")
     if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length") and value < 0:
         raise ValueError("Expected a nonnegative number.")
-    if key in ("max-segments", "batch-size", "video-translation-interval", "ocr-threads") and value <= 0:
+    if key in ("max-segments", "batch-size", "video-translation-interval", "ocr-threads",
+               "lookahead-seconds", "minimum-frames", "parent-position", "similar-frame-parent-position") and value <= 0:
         raise ValueError("Expected a positive integer.")
+    if key in ("position-threshold", "count-threshold") and not 0 <= value <= 100:
+        raise ValueError("Expected a percentage in [0, 100].")
     backend_tasks = {"backend": command, "ocr-backend": "ocr", "transcription-backend": "transcribe", "translation-backend": "translate"}
     if key in backend_tasks and value not in config.get("backends", {}).get(backend_tasks[key], {}):
         raise ValueError("Unregistered backend.")

@@ -86,8 +86,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual_review.add_argument("--verbose", action="store_true")
     add_dependency_arguments(visual_review)
     visual = commands.add_parser("translate-video-text", help="OCR, translate and overlay sampled video text; preserve audio.")
-    visual.add_argument("--input", type=Path, required=True, help="Original video; never modified.")
-    visual.add_argument("--output", type=Path, help="MP4 output; default: <input-stem>_generated/<stem>.visual.<target>.mp4")
+    visual.add_argument("--input", type=Path, required=True, help="Original video, or existing visual JSON with --regroup.")
+    visual.add_argument("--output", type=Path, help="MP4 output; with --regroup, JSON output (default: update input after overwrite approval).")
+    visual.add_argument("--regroup", action="store_true", help="Rebuild families in an existing visual JSON without OCR, translation or rendering.")
     visual.add_argument("--ocr-output", type=Path, help="Editable OCR tracks JSON.")
     visual.add_argument("--translation-output", type=Path, help="Editable translated visual tracks JSON.")
     visual.add_argument("--translated-audio", type=Path, help="Optional AAC/M4A narration: replace the selected audio track during rendering.")
@@ -97,12 +98,18 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--target-language", help="Required when translating or rendering.")
     visual.add_argument("--video-translation-interval", type=time_argument, default=1.0,
                         help="Seconds between OCR samples, with . or , milliseconds (e.g. 0.125 or 0,125; default: 1).")
-    visual.add_argument("--similar-frame-parent-position", type=int,
+    visual.add_argument("--similar-frame-parent-position", "--parent-position", type=int,
                         help="1-based member to choose as parent in each rectangle-similarity group; default from video-translation settings (2).")
     visual.add_argument("--family-builder", choices=["static", "dynamic"],
                         help="Compare every sample to the first (static) or chain consecutive matches (dynamic). Default from config: static.")
     visual.add_argument("--lookahead-seconds", type=float,
                         help="Family comparison window; a hard maximum for dynamic grouping. Default from config: 60.")
+    visual.add_argument("--minimum-frames", type=int,
+                        help="Minimum following samples to compare in static grouping; ignored by dynamic. Default from config: 60.")
+    visual.add_argument("--position-threshold", type=float,
+                        help="Rectangle corner threshold percent for family grouping; default from config: 3.")
+    visual.add_argument("--count-threshold", type=float,
+                        help="Rectangle count difference percent for family grouping; default from config: 20.")
     visual.add_argument("--ocr-backend", help="Registered OCR adapter; default from config.json.")
     visual.add_argument("--ocr-model-path", type=Path)
     visual.add_argument("--ocr-backend-option", action="append", default=[], metavar="KEY=VALUE")
@@ -364,7 +371,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--verbose", action="store_true")
     add_dependency_arguments(pipeline)
     for child in commands.choices.values():
-        if child.prog.split()[-1] in ("run", "transcribe", "translate", "synthesize", "mux", "translate-video-text"):
+        if child.prog.split()[-1] in ("run", "transcribe", "translate", "synthesize", "mux", "translate-video-text", "group-similar-frames"):
             add_range_arguments(child)
         for action in child._actions:
             if action.dest == "overwrite":

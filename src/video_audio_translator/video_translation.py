@@ -847,6 +847,8 @@ def visual_output_paths(args, media):
 
 
 def run_video_translation(args):
+    if getattr(args, "regroup", False):
+        return run_group_similar_frames(args)
     args.source_language = normalize_language(args.source_language)
     if args.secondary_source_language:
         args.secondary_source_language = normalize_language(args.secondary_source_language)
@@ -989,10 +991,13 @@ def run_video_translation(args):
             document, lookahead_seconds=(lookahead_seconds if lookahead_seconds is not None
                                          else settings["similar_frame_lookahead_seconds"]),
             family_builder=getattr(args, "family_builder", None) or settings["family_builder"],
-            minimum_frames=settings["similar_frame_minimum_frames"],
+            minimum_frames=(args.minimum_frames if getattr(args, "minimum_frames", None) is not None
+                            else settings["similar_frame_minimum_frames"]),
             parent_position=(parent_position or settings["similar_frame_parent_position"]),
-            position_percent=settings["similar_frame_position_percent"],
-            count_percent=settings["similar_frame_count_percent"])
+            position_percent=(args.position_threshold if getattr(args, "position_threshold", None) is not None
+                              else settings["similar_frame_position_percent"]),
+            count_percent=(args.count_threshold if getattr(args, "count_threshold", None) is not None
+                           else settings["similar_frame_count_percent"]))
         save_json(ocr_path, document, args.overwrite)
         args.result_ocr_json = ocr_path
         print(f"Wrote OCR tracks: {ocr_path}")
@@ -1039,13 +1044,19 @@ def run_group_similar_frames(args):
         raise ValueError("--output must end in .json.")
     document = load_json(source)
     validate_visual(document)
+    parent_position = getattr(args, "similar_frame_parent_position", None)
+    if parent_position is None:
+        parent_position = getattr(args, "parent_position", None)
     parameters = {
         "family_builder": getattr(args, "family_builder", None) or defaults["family_builder"],
         "lookahead_seconds": defaults["similar_frame_lookahead_seconds"] if args.lookahead_seconds is None else args.lookahead_seconds,
         "minimum_frames": defaults["similar_frame_minimum_frames"] if args.minimum_frames is None else args.minimum_frames,
-        "parent_position": defaults["similar_frame_parent_position"] if args.parent_position is None else args.parent_position,
+        "parent_position": defaults["similar_frame_parent_position"] if parent_position is None else parent_position,
         "position_percent": defaults["similar_frame_position_percent"] if args.position_threshold is None else args.position_threshold,
         "count_percent": defaults["similar_frame_count_percent"] if args.count_threshold is None else args.count_threshold,
+        "range_from": getattr(args, "range_from", 0.0),
+        "range_to": getattr(args, "range_to", None),
+        "sequence_length": getattr(args, "sequence_length", None),
     }
     updated = group_similar_frames(document, **parameters)
     validate_visual(updated)

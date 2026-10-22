@@ -274,11 +274,13 @@ class ReviewSession:
                 "text": target.get("text")})
         return previous
 
-    def update_similar_frame_groups(self, groups, *, sync_parent=None):
+    def update_similar_frame_groups(self, groups, *, sync_parent=None, regroup_settings=None):
         previous = copy.deepcopy(self.document.get("processing", {}))
         original = self.document
         self.document = dict(original, processing=copy.deepcopy(previous))
         review = self.document["processing"].setdefault("visual_review", {})
+        if regroup_settings is not None:
+            review["regroup_settings"] = copy.deepcopy(regroup_settings)
         if groups:
             review["similar_frame_groups"] = copy.deepcopy(groups)
         else:
@@ -2837,6 +2839,8 @@ class FrameReviewWindow:
         self.copy_source = None
         self.family_parent = None
         self._copy_busy = False
+        self.regroup_button = ttk.Button(buttons, text="Regroup families…", command=self.open_regroup)
+        self.regroup_button.pack(side="left")
         self.copy_button = ttk.Button(buttons, text="Copy to selected frames", command=self.copy_to_selected_frames)
         self.cancel_copy_button = ttk.Button(buttons, text="Cancel copy", command=self.cancel_copy_mode)
         from .visual_transfer import MODES, frame_transfer_mode
@@ -2874,6 +2878,7 @@ class FrameReviewWindow:
         self.owner.show_current()
         self.copy_source = (self.session, name, copy.deepcopy(frame_regions(self.session.document, source)),
                             copy.deepcopy(region_matching_settings(self.session.document)))
+        self.regroup_button.pack_forget()
         self.copy_notice.configure(text=f'Copy mode: select frames and click "Copy to selected frames."\nSource frame: {name}')
         self.copy_notice.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
         self.copy_button.pack(side="left", padx=(0, 8))
@@ -2891,7 +2896,15 @@ class FrameReviewWindow:
         self.copy_button.pack_forget()
         self.cancel_copy_button.pack_forget()
         self.copy_mode_box.pack_forget()
+        self.regroup_button.pack(side="left")
         self.refresh_frame_tags()
+
+    def open_regroup(self):
+        if self.copy_source is not None or self._copy_busy or not self.owner.save_edits_before_navigation():
+            return
+        self.cancel_family_selection()
+        from .visual_regroup_ui import RegroupDialog
+        RegroupDialog(self)
 
     def copy_mode_changed(self, event=None):
         from tkinter import messagebox

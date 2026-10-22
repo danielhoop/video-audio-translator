@@ -4,6 +4,7 @@ import copy
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from test_visual_family_selection import family_document, name
@@ -28,6 +29,61 @@ def drifting_document():
 
 
 class DynamicFamiliesTests(unittest.TestCase):
+    def test_translate_video_text_regroup_bypasses_inference_and_preserves_content(self):
+        from video_audio_translator.cli import build_parser, run
+        session = self.session(drifting_document())
+        parser = build_parser(use_config_defaults=False)
+        for builder in ("static", "dynamic"):
+            with self.subTest(builder=builder):
+                output = session.path.with_name(f"{builder}.json")
+                args = parser.parse_args([
+                    "translate-video-text", "--regroup", "--input", str(session.path),
+                    "--output", str(output), "--family-builder", builder,
+                    "--lookahead-seconds", "2", "--minimum-frames", "60",
+                    "--position-threshold", "1.1", "--count-threshold", "0",
+                    "--parent-position", "1"])
+                with patch("video_audio_translator.video_translation.ensure_packages") as packages, \
+                     patch("video_audio_translator.video_translation.model_config") as model:
+                    self.assertEqual(run(args, parser), 0)
+                packages.assert_not_called()
+                model.assert_not_called()
+                result = json.loads(output.read_text(encoding="utf-8"))
+                groups = result["processing"]["visual_review"].pop("similar_frame_groups")
+                self.assertEqual(result, session.document)
+                self.assertEqual(groups[0]["settings"]["family_builder"], builder)
+                expected = [name(1), name(2)] if builder == "static" else [name(1), name(2), name(3)]
+                self.assertEqual(groups[0]["similar_frames"], expected)
+        self.assertEqual(json.loads(session.path.read_text(encoding="utf-8")), session.document)
+
+    def test_translate_video_text_regroup_in_place_obeys_overwrite(self):
+        from video_audio_translator.cli import build_parser, run
+        session = self.session(drifting_document())
+        original = session.path.read_bytes()
+        parser = build_parser(use_config_defaults=False)
+        base = ["translate-video-text", "--regroup", "--input", str(session.path)]
+        for flags in ([], ["--overwrite", "false"]):
+            with self.subTest(flags=flags), patch("sys.stdin.isatty", return_value=False):
+                with self.assertRaises((ValueError, FileExistsError)):
+                    run(parser.parse_args(base + flags), parser)
+            self.assertEqual(session.path.read_bytes(), original)
+        self.assertEqual(run(parser.parse_args(base + ["--overwrite"]), parser), 0)
+        self.assertIn("similar_frame_groups", json.loads(session.path.read_text(encoding="utf-8"))["processing"]["visual_review"])
+
+    def test_regroup_invalid_parameters_do_not_change_input(self):
+        from video_audio_translator.cli import build_parser, run
+        session = self.session(drifting_document())
+        original = session.path.read_bytes()
+        parser = build_parser(use_config_defaults=False)
+        for flag, value in (("--lookahead-seconds", "0"), ("--minimum-frames", "0"),
+                            ("--parent-position", "0"), ("--position-threshold", "nan"),
+                            ("--count-threshold", "101")):
+            with self.subTest(flag=flag):
+                args = parser.parse_args(["translate-video-text", "--regroup", "--input", str(session.path),
+                                          "--overwrite", flag, value])
+                with self.assertRaises(ValueError):
+                    run(args, parser)
+                self.assertEqual(session.path.read_bytes(), original)
+
     def test_cli_and_config_select_builder_and_shared_interval(self):
         from video_audio_translator.cli import build_parser
         from video_audio_translator.visual_text import settings_from_config
