@@ -117,6 +117,9 @@ class GridReviewTests(unittest.TestCase):
         dialog.position_threshold.set("0")
         dialog.match_position.set(True)
         dialog.match_position_threshold.set("2.5")
+        dialog.family_builder.set("dynamic")
+        dialog.text_source.set("corrected")
+        dialog.lookahead_seconds.set("12.5")
         dialog.mode.set(MODES["matched_disable"])
         # Closing before the asynchronous result arrives applies the latest values.
         dialog.window.tk.call(dialog.window.protocol("WM_DELETE_WINDOW"))
@@ -124,10 +127,22 @@ class GridReviewTests(unittest.TestCase):
         self.assertEqual(viewer.candidates,[])
         self.assertFalse(viewer.selected)
         self.assertEqual(viewer.settings["position_percent"],0)
+        self.assertEqual(viewer.settings["family_builder"],"dynamic")
+        self.assertEqual(viewer.settings["text_source"],"corrected")
+        self.assertEqual(viewer.settings["lookahead_seconds"],12.5)
         self.assertEqual(viewer.matching["position_percent"],2.5)
         self.assertEqual(viewer.mode,"matched_disable")
         saved = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["processing"]["visual_review"]["frame_region_matching"]["position_percent"],2.5)
+        browser_settings = saved["processing"]["visual_review"]["frame_similarity"]
+        self.assertEqual(browser_settings["family_builder"],"dynamic")
+        self.browser.tree.focus(self.source["name"])
+        from video_audio_translator.visual_transfer_ui import TransferDialog
+        reopened = TransferDialog(self.browser)
+        self.assertEqual(reopened.family_builder.get(),"dynamic")
+        self.assertEqual(reopened.text_source.get(),"corrected")
+        self.assertEqual(reopened.lookahead_seconds.get(),"12.5")
+        reopened.window.destroy()
 
     def test_closing_gear_without_filter_changes_preserves_selection(self):
         viewer = self.open()

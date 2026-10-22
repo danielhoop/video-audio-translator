@@ -27,7 +27,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                                  fallback: str, target: str) -> int:
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be greater than zero.")
-    paths = output_paths((args.output or default_output(input_path, fallback, target)).expanduser().resolve())
+    paths = output_paths((args.output or default_output(input_path, fallback, target, document.get("source"))).expanduser().resolve())
     def selected_language(segment):
         return normalize_language(segment.get("language", fallback))
     languages = list(dict.fromkeys(selected_language(segment) for segment in document["segments"]

@@ -231,12 +231,17 @@ def run_diarization(args) -> int:
     if type(stream) is not int or stream < 0:
         raise ValueError("--audio-stream must be a nonnegative integer.")
     setup = prepare_diarization(args)
-    paths = output_paths((args.output or input_path.with_name(input_path.stem + ".diarized.json")).expanduser().resolve())
+    from .artifact_naming import range_stem
+
+    paths = output_paths((args.output or input_path.with_name(range_stem(input_path.stem, source) + ".diarized.json")).expanduser().resolve())
     args.overwrite = check_outputs(paths, input_path, setup["directory"], args.overwrite)
     if media in paths:
         raise ValueError("Diarization output must not replace its source media.")
     audio_metadata = {}
     audio = decode_audio(media, stream, metadata=audio_metadata)
+    if source.get("time_range"):
+        selection = source["time_range"]
+        audio = audio[round(selection["start"] * 16000):round(selection["end"] * 16000)]
     document["source"] = {**source, **audio_metadata, "path": str(media), "audio_stream": stream,
                           "duration_seconds": len(audio) / 16000}
     result = annotate_transcript(document, audio, args, paths[0].parent)

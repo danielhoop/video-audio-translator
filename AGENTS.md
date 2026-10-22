@@ -824,3 +824,14 @@
   preserve support and overwrite protections for legacy sample-/text- files.
   Complete-frame right-click can promote a child or release it
   without confirmation; releasing all children from a parent requires confirmation.
+
+- Family building supports --family-builder static|dynamic on translate-video-text
+  and group-similar-frames. Static preserves minimum-sample lookahead extension;
+  dynamic follows consecutive matching samples until the first mismatch or the
+  hard --lookahead-seconds limit (config default 60). Parent position is unchanged.
+  Copy-similar settings save independent per-JSON static/dynamic copying and a
+  lookahead limit under frame_similarity, also used for automatic parent edits.
+  Chain updated child content using sampled geometry; walk earlier/later children
+  as separate branches from the parent. Keep child_track_matching independent.
+  frame_similarity.text_source selects original OCR (default) or corrected source
+  text for Levenshtein; exact-string rectangle pairing still uses original OCR.

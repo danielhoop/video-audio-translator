@@ -74,7 +74,7 @@ def profile_ocr(function):
                           "python": sys.version, "platform": platform.platform(),
                           "logical_cpus": os.cpu_count(),
                           "settings": {name: getattr(args, name, None) for name in (
-                              "source_language", "secondary_source_language", "preview_seconds",
+                              "source_language", "secondary_source_language", "range_from", "range_to", "sequence_length",
                               "video_translation_interval", "ocr_min_length", "ocr_review_confidence",
                               "ocr_backend_option", "ocr_threads", "resume")},
                           "categories": {name: {"seconds": value[0], "calls": value[1]}

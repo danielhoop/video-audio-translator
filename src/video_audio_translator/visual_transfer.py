@@ -47,6 +47,7 @@ def frame_regions(document, frame, *, tracks_by_id=None):
         observation = next((item for item in track.get("observations", [])
                             if item.get("timestamp") == frame["timestamp"]), None)
         region = copy.deepcopy(track)
+        region["match_frame_name"] = frame["name"]
         region["match_raw_text"] = (observation.get("raw_text", track.get("raw_text", track["text"]))
                                     if observation else track.get("raw_text", track["text"]))
         result.append(region)
@@ -84,6 +85,8 @@ def frames_for_transfer(document):
             readings = [raw_by_time[frame["timestamp"]].get(identifier,
                         tracks[identifier].get("raw_text",tracks[identifier]["text"])) for identifier in frame["track_ids"]]
             frame.update(summarize_frame_text(text for text in readings if text))
+        frame["corrected_text"] = summarize_frame_text(
+            tracks[identifier]["text"] for identifier in frame["track_ids"]).get("raw_text", "")
     return sorted(frames.values(), key=lambda item: (item["timestamp"], item["name"]))
 
 
@@ -195,12 +198,26 @@ def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0
 
 SIMILARITY_DEFAULTS = {"rectangles": True, "text": False, "operator": "And",
                        "position_percent": 3.0, "count_percent": 20.0,
-                       "text_percent": 3.0, "length_percent": 20.0}
+                       "text_percent": 3.0, "length_percent": 20.0,
+                       "family_builder": "static", "text_source": "original",
+                       "lookahead_seconds": 60.0}
 
 
 def validate_similarity_settings(settings):
-    if not isinstance(settings, dict) or set(settings) != set(SIMILARITY_DEFAULTS):
+    if not isinstance(settings, dict) or set(settings) - set(SIMILARITY_DEFAULTS):
         raise ValueError("Invalid frame similarity settings.")
+    # Older documents predate the optional chain and text-source controls.
+    required = set(SIMILARITY_DEFAULTS) - {"family_builder", "text_source", "lookahead_seconds"}
+    if not required <= set(settings):
+        raise ValueError("Invalid frame similarity settings.")
+    settings = dict(SIMILARITY_DEFAULTS, **settings)
+    if settings["family_builder"] not in ("static", "dynamic"):
+        raise ValueError("Choose static or dynamic frame copying.")
+    if settings["text_source"] not in ("original", "corrected"):
+        raise ValueError("Choose original OCR or corrected text.")
+    interval = settings["lookahead_seconds"]
+    if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0:
+        raise ValueError("Lookahead seconds must be finite and positive.")
     for key in ("rectangles", "text"):
         if type(settings[key]) is not bool:
             raise ValueError("Metric selections must be true or false.")
@@ -232,6 +249,25 @@ def frame_similarity_settings(document):
 
 def combined_similar_frames(source, frames, settings):
     settings = validate_similarity_settings(settings)
+    if settings["family_builder"] == "dynamic":
+        static = dict(settings, family_builder="static")
+        matches = []
+        for branch in frame_chain_branches(source, frames):
+            reference = source
+            for candidate in branch:
+                if abs(candidate["timestamp"] - source["timestamp"]) > settings["lookahead_seconds"]:
+                    break
+                found = combined_similar_frames(reference, [candidate], static)
+                if not found:
+                    break
+                matches.extend(found)
+                reference = candidate
+        return sorted(matches, key=lambda frame: (frame["timestamp"], frame["name"]))
+    if settings["text_source"] == "corrected":
+        def corrected(frame):
+            text = frame.get("corrected_text", frame["raw_text"])
+            return dict(frame, raw_text=text, raw_text_length=len(text))
+        source, frames = corrected(source), [corrected(frame) for frame in frames]
     rectangles = ({frame["name"]: frame for frame in similar_rectangle_frames(
         source, frames, settings["position_percent"], settings["count_percent"])} if settings["rectangles"] else {})
     text_candidates = (list(rectangles.values()) if settings["rectangles"] and settings["operator"] == "And" else frames)
@@ -249,6 +285,20 @@ def combined_similar_frames(source, frames, settings):
                      matched_metrics=[key for key, result in (("rectangles",rectangle),("text",reading)) if result is not None])
         matches.append(frame)
     return sorted(matches, key=lambda frame: (frame["timestamp"],frame["name"]))
+
+
+def frame_chain_branches(source, frames):
+    """Walk outwards from a chosen parent, including earlier sampled children."""
+    key = lambda frame: (frame["timestamp"], frame["name"])
+    ordered = sorted((frame for frame in frames if frame["name"] != source["name"]), key=key)
+    return ([frame for frame in reversed(ordered) if key(frame) < key(source)],
+            [frame for frame in ordered if key(frame) > key(source)])
+
+
+def sampled_region_geometry(regions, frame):
+    """Use immutable sample positions when chaining through copied layouts."""
+    boxes = dict(zip(frame["track_ids"], frame.get("rectangles", [])))
+    return [dict(region, bbox=boxes.get(region["id"], region["bbox"])) for region in regions]
 
 
 def center_distance(source, destination):
@@ -338,13 +388,16 @@ def transfer_plan(sources, destinations, mode, matching=None, image_size=None):
             "ambiguous":ambiguous}
 
 
-def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matching=None):
+def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matching=None, *, reference_regions=None):
     """Mutate a transaction's working copy; raw evidence and target timing survive."""
     from .visual_frame_similarity import frame_parent_map
     preserve_style = frame["name"] in frame_parent_map(document)[0]
     destinations = frame_regions(document, frame)
     matching = validate_region_matching(REGION_MATCHING_DEFAULTS if matching is None else matching)
-    plan = transfer_plan(sources, destinations, mode, matching,
+    # Chained layout copying retains sampled geometry for the next comparison;
+    # copied text/review/layout still come from the updated preceding child.
+    match_destinations = sampled_region_geometry(destinations, frame) if reference_regions is not None else destinations
+    plan = transfer_plan(sources if reference_regions is None else reference_regions, match_destinations, mode, matching,
                          (document["source"]["width"],document["source"]["height"]))
     if plan["ambiguous"] and not allow_ambiguous:
         raise ValueError(f"{frame['name']}: ambiguous duplicate text regions require candidate review.")
@@ -419,7 +472,7 @@ def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matchi
             number += 1
         identifier = f"transfer-{number:06d}"
         target = copy.deepcopy(source)
-        for key in ("match_raw_text", "review_crop", "observations", "review_history", "automatic_discard"):
+        for key in ("match_raw_text", "match_frame_name", "review_crop", "observations", "review_history", "automatic_discard"):
             target.pop(key,None)
         target.update(id=identifier, start=start, end=end, raw_text="", review_image=frame.get("image"),
                       review_frame={"timestamp":start,"image":frame.get("image")},

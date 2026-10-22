@@ -9,7 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 from collections import OrderedDict
 
-from .muxing import copy_stream, packets, replacement_track, stream_start
+from .muxing import copy_stream, packets, replacement_track, stream_start, narration_range_start
 from .synthesis import publish, temporary_path
 from .visual_text import validate_picture, readable_colors
 from .visual_progress import VideoProgress
@@ -36,7 +36,8 @@ def resolve_font(args, settings):
 
 def inspect_audio(args, video, audio):
     if len(audio.streams.audio) != 1 or audio.streams.audio[0].codec_context.name != "aac":
-        raise ValueError("--translated-audio must contain exactly one AAC audio track (synthesis M4A output).")
+        argument = "--audio" if getattr(args, "command", None) == "mux" else "--translated-audio"
+        raise ValueError(f"{argument} must contain exactly one AAC audio track (synthesis M4A output).")
     track = replacement_track(args, args.input.expanduser().resolve(), args.translated_audio)
     if video.streams.audio and track >= len(video.streams.audio):
         raise ValueError("--audio-stream exceeds the original audio track count; use list-audio-tracks.")
@@ -283,8 +284,11 @@ def render_video(args, media, destination, document, settings):
     entries, report_tracks = [], []
     dimensions = document["source"]["width"], document["source"]["height"]
     duration = document["source"]["duration"]
-    if args.preview_seconds is not None:
-        duration = min(duration, args.preview_seconds)
+    from .time_range import has_range
+
+    ranged = has_range(args)
+    narration_start = (Fraction(str(narration_range_start(args.translated_audio)))
+                       if args.translated_audio else Fraction(0))
     progress = VideoProgress("Rendering visual text", duration)
     last_elapsed = 0.0
     for track in document["tracks"]:
@@ -357,9 +361,9 @@ def render_video(args, media, destination, document, settings):
             origin = Fraction(str(document["source"]["time_origin"]))
             end = origin + Fraction(str(document["source"]["duration"]))
             if narration and narration.duration is not None:
-                audio_origin = stream_start(selected) if selected else stream_start(source)
+                audio_origin = (stream_start(selected) if selected else stream_start(source)) + narration_start
                 overrun = audio_origin + narration.duration*narration.time_base - end
-                if overrun > Fraction(1, 10) and args.preview_seconds is None:
+                if overrun > Fraction(1, 10) and not ranged:
                     print(f"Warning: narration extends {float(overrun):.1f}s past picture; audio is preserved.", file=sys.stderr)
 
             def video_packets():
@@ -373,7 +377,9 @@ def render_video(args, media, destination, document, settings):
                     if frame.pts is None or frame.time_base is None:
                         raise ValueError("Cannot render video without frame timestamps.")
                     t = float(frame.pts*frame.time_base-origin)
-                    if args.preview_seconds is not None and t >= args.preview_seconds:
+                    if t < -1e-6:
+                        continue
+                    if t >= duration:
                         break
                     active = [entry for entry in active if entry[1] > t]
                     while next_entry < len(entries) and entries[next_entry][0] <= t:
@@ -406,7 +412,9 @@ def render_video(args, media, destination, document, settings):
                         rendered = av.VideoFrame.from_image(image)
                     else:
                         rendered = frame.reformat(format="yuv420p")
-                    rendered.pts, rendered.time_base = frame.pts, frame.time_base
+                    rendered.pts = (round((frame.pts * frame.time_base - origin) / frame.time_base)
+                                    if ranged else frame.pts)
+                    rendered.time_base = frame.time_base
                     rendered.pict_type = 0
                     for packet in encoded.encode(rendered):
                         yield packet.dts*packet.time_base, encoded, packet
@@ -418,17 +426,28 @@ def render_video(args, media, destination, document, settings):
                 for packet in encoded.encode():
                     yield packet.dts*packet.time_base, encoded, packet
 
-            def trim(iterator):
+            def trim(iterator, lower=origin, upper=end):
                 for stamp, target, packet in iterator:
-                    if args.preview_seconds is not None and stamp >= end:
-                        break
-                    yield stamp, target, packet
+                    if not ranged:
+                        yield stamp, target, packet
+                        continue
+                    if stamp < lower:
+                        continue
+                    if ranged and stamp >= upper:
+                        continue
+                    shift = round(origin / packet.time_base)
+                    if packet.pts is not None:
+                        packet.pts -= shift
+                    if packet.dts is not None:
+                        packet.dts -= shift
+                    yield stamp - origin, target, packet
 
             sources = [video_packets()]
             if retained:
                 sources.append(trim(packets(original_audio, retained, mapping)))
             if translated:
-                offset = (stream_start(selected) if selected else stream_start(source)) - stream_start(narration)
+                offset = ((stream_start(selected) if selected else stream_start(source))
+                          + narration_start - stream_start(narration))
                 sources.append(trim(packets(translated, [narration], {narration.index: replacement}, offset)))
             for _, target, packet in heapq.merge(*sources, key=lambda v: v[0]):
                 packet.stream = target
@@ -437,6 +456,7 @@ def render_video(args, media, destination, document, settings):
                 raise ValueError("No video frames were rendered.")
         report_temporary = stage_json(report_path, {
             "schema_version": "1.0", "kind": "visual-render", "source": document["source"],
+            "target_language": args.target_language,
             "video": str(destination), "frames": count, "font": str(args.resolved_visual_font),
             "translated_audio": str(args.translated_audio) if args.translated_audio else None,
             "tracks": report_tracks})

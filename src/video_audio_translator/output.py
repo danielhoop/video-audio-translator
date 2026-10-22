@@ -29,8 +29,32 @@ def json_safe(value):
     return value
 
 
-def default_transcription_output(input_path: Path, language: str) -> Path:
-    return input_path.parent / f"{input_path.stem}_generated" / f"{input_path.stem}.{language}.json"
+_SECOND_FIELDS = {"start", "end", "timestamp", "duration", "time_origin", "source_start", "source_end",
+                  "range_from", "range_to", "sequence_length", "scene_cuts", "timestamps"}
+_CONFIGURATION_FIELDS = {"backend_configuration", "backend_options", "model_settings", "language_settings", "settings"}
+
+
+def millisecond_timestamps(value, field=None):
+    """Format artifact timeline seconds, preserving integers and non-time precision.
+
+    Readers already accept integer seconds from older documents. Raw packet PTS,
+    sample counts, probabilities, model options and recovery identities stay exact.
+    """
+    if isinstance(value, dict):
+        return {key: (item if key in _CONFIGURATION_FIELDS else millisecond_timestamps(item, key))
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [millisecond_timestamps(item, field) for item in value]
+    if (type(value) is float and math.isfinite(value) and isinstance(field, str)
+            and (field in _SECOND_FIELDS or field.endswith("_seconds"))):
+        return round(value, 3)
+    return value
+
+
+def default_transcription_output(input_path: Path, language: str, source=None) -> Path:
+    from .artifact_naming import range_stem
+
+    return input_path.parent / f"{input_path.stem}_generated" / f"{range_stem(input_path.stem, source)}.{language}.json"
 
 
 def output_paths(output: Path) -> tuple[Path, Path]:
@@ -195,7 +219,8 @@ def write_json_output(document: dict, path: Path, overwrite: bool) -> None:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
                                          prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
             temporary = Path(handle.name)
-            json.dump(json_safe(document), handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            json.dump(json_safe(millisecond_timestamps(document)), handle, ensure_ascii=False,
+                      separators=(",", ":"), allow_nan=False)
             handle.write("\n")
         if overwrite:
             os.replace(temporary, path)
@@ -213,7 +238,7 @@ def write_outputs(document: dict, paths: tuple[Path, Path], overwrite: bool,
     if not transcription_details:
         document = without_transcription_details(document)
     contents = (
-        json.dumps(json_safe(document), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
+        json.dumps(json_safe(millisecond_timestamps(document)), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
         subtitles,
     )
     staged = []

@@ -16,7 +16,7 @@ from .backend_registry import backend_class, backend_definition, backend_depende
 from .checkpoints import _CheckpointJournal, file_identity
 from .models import ensure_model, model_config, normalize_language
 from .options import parse_options
-from .output import check_outputs
+from .output import check_outputs, millisecond_timestamps
 from .synthesis import publish, temporary_path
 from .visual_progress import VideoProgress, video_duration
 from .progress import format_progress
@@ -37,7 +37,7 @@ def stage_json(path, document):
     temporary = temporary_path(path)
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(document, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            json.dump(millisecond_timestamps(document), handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -239,6 +239,10 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
     signature = {"version": 1, "media": file_identity(media), "model": adapter.configuration,
                  "files": [file_identity(model_path / f["name"]) for f in model["files"]],
                  "options": options, "runtime": runtime_identity(adapter)}
+    from .time_range import requested_range, has_range
+
+    if has_range(args):
+        signature["time_range"] = list(requested_range(args))
     cache = VisualCache(path.with_suffix(".ocr-cache.jsonl"), signature, args.resume, ocr_cache_signature)
     engine = None
     stats = {"samples": 0, "ocr_calls": 0, "cached_samples": 0, "unchanged_samples": 0, "probes": 0,
@@ -280,20 +284,26 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
             if stream.metadata.get("rotate", "0") not in ("0", "", None):
                 raise ValueError("Rotated video metadata is unsupported; normalize orientation first.")
             nominal_step = 1 / float(stream.average_rate or 25)
-            progress = VideoProgress("Visual OCR", video_duration(stream, container, args.preview_seconds))
+            from .time_range import requested_range, selected_range
+
+            range_start, range_end = requested_range(args)
+            full_duration = video_duration(stream, container)
+            if full_duration is not None:
+                range_start, range_end = selected_range(args, full_duration)
+            progress = VideoProgress("Visual OCR", range_end - range_start if range_end is not None else None)
             # Keep the container timeline for encoding; OCR times are relative to picture start.
             if stream.start_time is not None:
-                origin = float(stream.start_time * stream.time_base)
+                origin = float(stream.start_time * stream.time_base) + range_start
             for frame in measured_frames(container.decode(stream)):
                 if frame.pts is None or frame.time_base is None:
                     raise ValueError("Video frames need presentation timestamps.")
                 stamp = float(frame.pts * frame.time_base)
                 if origin is None:
-                    origin = stamp
+                    origin = stamp + range_start
                 t = stamp - origin
                 if t < -1e-6:
-                    raise ValueError("Video presentation precedes its declared timeline origin.")
-                if args.preview_seconds is not None and t >= args.preview_seconds:
+                    continue
+                if range_end is not None and t >= range_end - range_start:
                     break
                 last_t = t + nominal_step
                 if t + 1e-8 < next_probe and t + 1e-8 < next_sample:
@@ -523,8 +533,10 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                     annotated.thumbnail((1280, 1280))
                     measured("save_context", annotated.save, review_dir / f"f-{stats['samples']:06d}.jpg")
                 progress.update(t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples")
-            if origin is None:
-                raise ValueError("Video contains no decoded frames.")
+            if origin is None or last_t <= 0:
+                raise ValueError("The selected range contains no decoded video frames.")
+            if range_end is not None:
+                last_t = min(last_t, range_end - range_start)
             for track in tracks:
                 track.pop("_reference", None)
                 track.pop("_region_changed", None)
@@ -532,7 +544,12 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
             document = {"schema_version": "1.0", "kind": "visual-text", "stage": "ocr",
                         "source": {**file_identity(media), "width": width, "height": height,
                                    "video_stream": 0, "time_origin": origin, "duration": last_t,
-                                   "preview_seconds": args.preview_seconds},
+                                   "media_duration_seconds": full_duration,
+                                   "range_request": {"start": range_start, "end": requested_range(args)[1]},
+                                   "time_range": {"start": range_start, "end": range_start + last_t,
+                                                  "duration": last_t,
+                                                  "is_partial": range_start > 0 or (full_duration is not None and
+                                                      round(range_start + last_t, 3) < round(full_duration, 3))}},
                         "source_language": args.source_language,
                         "secondary_source_language": args.secondary_source_language,
                         "frame_ocr": {"version": 1, "sort": "casefold_then_original",
@@ -817,6 +834,18 @@ def _translate_track_group(args, document, path, model, model_path):
                 torch.cuda.empty_cache()
 
 
+def visual_output_paths(args, media):
+    from .artifact_naming import requested_source, range_stem
+
+    source = getattr(args, "range_naming_source", None) or requested_source(args, media)
+    stem = range_stem(media.stem, source)
+    folder = media.parent / f"{media.stem}_generated"
+    return tuple(path.expanduser().resolve() for path in (
+        args.ocr_output or folder / f"{stem}.visual.{args.source_language}.json",
+        args.translation_output or folder / f"{stem}.visual.{args.target_language}.json",
+        args.output or folder / f"{stem}.visual.{args.target_language}.mp4"))
+
+
 def run_video_translation(args):
     args.source_language = normalize_language(args.source_language)
     if args.secondary_source_language:
@@ -831,7 +860,10 @@ def run_video_translation(args):
     if not stages:
         print("All visual-text stages skipped.")
         return 0
-    for name in ("video_translation_interval", "preview_seconds"):
+    from .time_range import requested_range, has_range
+
+    requested_range(args)
+    for name in ("video_translation_interval",):
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value <= 0):
             raise ValueError(f"--{name.replace('_', '-')} must be finite and positive.")
@@ -845,6 +877,9 @@ def run_video_translation(args):
     parent_position = getattr(args, "similar_frame_parent_position", None)
     if parent_position is not None and parent_position < 1:
         raise ValueError("--similar-frame-parent-position must be a positive integer.")
+    lookahead_seconds = getattr(args, "lookahead_seconds", None)
+    if lookahead_seconds is not None and (not math.isfinite(lookahead_seconds) or lookahead_seconds <= 0):
+        raise ValueError("--lookahead-seconds must be finite and positive.")
     if args.ocr_review_confidence is not None and (not math.isfinite(args.ocr_review_confidence) or not 0 <= args.ocr_review_confidence <= 1):
         raise ValueError("--ocr-review-confidence must be a finite fraction between 0 and 1.")
     if any(s in stages for s in ("translate", "render")) and not args.target_language:
@@ -858,13 +893,15 @@ def run_video_translation(args):
     media = args.input.expanduser().resolve()
     if not media.is_file():
         raise ValueError(f"Input video not found: {media}")
+    if has_range(args):
+        from .artifact_naming import requested_source
+        from .media import media_duration
+
+        ensure_packages({"av": ("av", "av>=11")}, args.auto_install)
+        args.range_naming_source = requested_source(args, media, media_duration(media, video=True))
     config = read_config(args.config_path)
     settings = settings_from_config(config, ocr_review_confidence=args.ocr_review_confidence)
-    suffix = ".preview" if args.preview_seconds is not None else ""
-    folder = media.parent/f"{media.stem}_generated"
-    ocr_path = (args.ocr_output or folder/f"{media.stem}.visual.{args.source_language}{suffix}.json").expanduser().resolve()
-    translated_path = (args.translation_output or folder/f"{media.stem}.visual.{args.target_language}{suffix}.json").expanduser().resolve()
-    output = (args.output or folder/f"{media.stem}.visual.{args.target_language}{suffix}.mp4").expanduser().resolve()
+    ocr_path, translated_path, output = visual_output_paths(args, media)
     if output.suffix.lower() != ".mp4" or any(p.suffix.lower() != ".json" for p in (ocr_path, translated_path)):
         raise ValueError("Visual output requires .mp4; OCR/translation outputs require .json.")
     if len({ocr_path, translated_path, output}) != 3:
@@ -924,8 +961,20 @@ def run_video_translation(args):
                 raise ValueError("Visual outputs/cache must be outside model directories.")
     args.overwrite = check_outputs(outputs, media, model_path, args.overwrite)
     # Validate reused artifacts and renderer dependencies before expensive inference.
-    if document is not None and document["source"].get("preview_seconds") != args.preview_seconds:
-        raise ValueError("Visual JSON preview range differs; use the same --preview-seconds or a full artifact.")
+    if document is not None:
+        start, end = requested_range(args)
+        saved = document["source"].get("time_range") or {
+            "start": 0, "end": document["source"]["duration"]}
+        full_duration = document["source"].get("media_duration_seconds")
+        if full_duration is not None:
+            from .time_range import selected_range
+
+            start, end = selected_range(args, full_duration)
+        elif end is None and document["source"].get("range_request", {}).get("end") is not None:
+            raise ValueError("Visual JSON contains a bounded range; reuse its --to/--sequence-length.")
+        if (abs(saved["start"] - start) > 1e-6 or
+                (end is not None and abs(saved["end"] - end) > 0.001 + 1e-9)):
+            raise ValueError("Visual JSON range differs; reuse the same --from and --to/--sequence-length.")
     if "render" in stages:
         ensure_packages({"av": ("av", "av>=11"), "Pillow": ("PIL", "Pillow>=11,<13")}, args.auto_install)
         from .visual_render import preflight_render
@@ -937,12 +986,15 @@ def run_video_translation(args):
         document = update_frame_text_lengths(document)
         from .visual_frame_similarity import group_similar_frames
         document = group_similar_frames(
-            document, lookahead_seconds=settings["similar_frame_lookahead_seconds"],
+            document, lookahead_seconds=(lookahead_seconds if lookahead_seconds is not None
+                                         else settings["similar_frame_lookahead_seconds"]),
+            family_builder=getattr(args, "family_builder", None) or settings["family_builder"],
             minimum_frames=settings["similar_frame_minimum_frames"],
             parent_position=(parent_position or settings["similar_frame_parent_position"]),
             position_percent=settings["similar_frame_position_percent"],
             count_percent=settings["similar_frame_count_percent"])
         save_json(ocr_path, document, args.overwrite)
+        args.result_ocr_json = ocr_path
         print(f"Wrote OCR tracks: {ocr_path}")
     if "translate" in stages:
         args.active_command, args.active_device = "translate", args.translation_device
@@ -954,6 +1006,7 @@ def run_video_translation(args):
         from .visual_frame_text import update_frame_text_lengths
         document = update_frame_text_lengths(document)
         save_json(translated_path, document, args.overwrite)
+        args.result_translation_json = translated_path
         # Translation journals are recovery files, not user-facing artifacts.
         # Keep them if inference or publication fails; remove them only after
         # the translated document has been published successfully.
@@ -966,6 +1019,7 @@ def run_video_translation(args):
         document = load_visual(translated_path, media, args.source_language, args.target_language)
         from .visual_render import render_video
         render_video(args, media, output, document, settings)
+        args.result_video = output
         print(f"Wrote translated video: {output}")
     return 0
 
@@ -986,6 +1040,7 @@ def run_group_similar_frames(args):
     document = load_json(source)
     validate_visual(document)
     parameters = {
+        "family_builder": getattr(args, "family_builder", None) or defaults["family_builder"],
         "lookahead_seconds": defaults["similar_frame_lookahead_seconds"] if args.lookahead_seconds is None else args.lookahead_seconds,
         "minimum_frames": defaults["similar_frame_minimum_frames"] if args.minimum_frames is None else args.minimum_frames,
         "parent_position": defaults["similar_frame_parent_position"] if args.parent_position is None else args.parent_position,

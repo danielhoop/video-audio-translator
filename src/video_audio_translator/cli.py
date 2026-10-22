@@ -16,6 +16,7 @@ from .output import OperationCancelled, check_outputs, default_transcription_out
 from .gpu_errors import failure_message, gpu_call, print_cpu_fallback
 from .progress import format_progress
 from .visual_orientation import rotation_argument
+from .time_range import add_range_arguments, requested_range, selected_range, has_range, range_metadata, time_argument
 
 
 def boolean_argument(value: str) -> bool:
@@ -94,9 +95,14 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--source-language", default="de", help="Explicit OCR source language (default: de).")
     visual.add_argument("--secondary-source-language", help="Optional second OCR source language; choose the more plausible dictionary reading per block.")
     visual.add_argument("--target-language", help="Required when translating or rendering.")
-    visual.add_argument("--video-translation-interval", type=float, default=1.0, help="Seconds between OCR samples (default: 1).")
+    visual.add_argument("--video-translation-interval", type=time_argument, default=1.0,
+                        help="Seconds between OCR samples, with . or , milliseconds (e.g. 0.125 or 0,125; default: 1).")
     visual.add_argument("--similar-frame-parent-position", type=int,
                         help="1-based member to choose as parent in each rectangle-similarity group; default from video-translation settings (2).")
+    visual.add_argument("--family-builder", choices=["static", "dynamic"],
+                        help="Compare every sample to the first (static) or chain consecutive matches (dynamic). Default from config: static.")
+    visual.add_argument("--lookahead-seconds", type=float,
+                        help="Family comparison window; a hard maximum for dynamic grouping. Default from config: 60.")
     visual.add_argument("--ocr-backend", help="Registered OCR adapter; default from config.json.")
     visual.add_argument("--ocr-model-path", type=Path)
     visual.add_argument("--ocr-backend-option", action="append", default=[], metavar="KEY=VALUE")
@@ -118,7 +124,6 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--glossary", type=Path, help="JSON object of exact OCR text corrections; values are source-language text.")
     visual.add_argument("--skip", action="append", choices=["ocr", "translate", "render"], default=[], metavar="STAGE")
     visual.add_argument("--stop-after", choices=["ocr", "translate", "render"], default="render")
-    visual.add_argument("--preview-seconds", type=float, help="Process only the first N seconds; use distinct preview outputs.")
     visual.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     visual.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     visual.add_argument("--verbose", action="store_true")
@@ -127,6 +132,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     group_frames.add_argument("--input", type=Path, required=True, help="OCR or translated visual JSON to update.")
     group_frames.add_argument("--output", type=Path, help="Output JSON; defaults to updating --input after overwrite approval.")
     group_frames.add_argument("--lookahead-seconds", type=float, help="Lookahead window; default from video-translation config (60).")
+    group_frames.add_argument("--family-builder", choices=["static", "dynamic"],
+                              help="Family algorithm; dynamic stops at the first mismatch or lookahead limit. Default from config: static.")
     group_frames.add_argument("--minimum-frames", type=int, help="Minimum following frames to compare; default from config (60).")
     group_frames.add_argument("--parent-position", type=int, help="1-based member of each similar group to choose as parent; default from config (2).")
     group_frames.add_argument("--position-threshold", type=float, help="Rectangle corner threshold percent; default from config (3).")
@@ -167,9 +174,12 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     tracks.add_argument("--input", type=Path, required=True)
     tracks.add_argument("--verbose", action="store_true")
     add_dependency_arguments(tracks)
-    mux = commands.add_parser("mux", help="Copy original video and replace the selected audio track with AAC narration.")
+    mux = commands.add_parser("mux", help="Replace audio with AAC narration; optionally render prepared translated visual text.")
     mux.add_argument("--input", type=Path, required=True, help="Original video file.")
     mux.add_argument("--audio", type=Path, required=True, help="Synthesized AAC/M4A narration.")
+    mux.add_argument("--with-text", type=Path,
+                     help="Render an existing translated visual JSON while replacing audio; no OCR or translation.")
+    mux.add_argument("--font", type=Path, help="Font for --with-text; default from visual rendering configuration.")
     mux.add_argument("--output", type=Path, help="MP4 path; default: <audio-folder>/<video-stem>.<language>.mp4")
     mux.add_argument("--language", default="en", help="Narration language (default: en).")
     mux.add_argument("--audio-stream", type=int,
@@ -300,10 +310,13 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                           help="Run prepare-speech with this target-language map, then synthesize its JSON (inherits synthesize default).")
     pipeline.add_argument("--speech-output", type=Path, help="Optional narration M4A/base path.")
     pipeline.add_argument("--video-output", type=Path, help="Translated MP4 path; default: beside narration.")
+    pipeline.add_argument("--translate-visual-text", choices=["no", "extract", "extract-and-integrate"], default="no",
+                          help="Visual text: no (default), extract and translate text for review, or extract-and-integrate "
+                               "to extract, translate and render text before final narration muxing.")
     pipeline.add_argument("--skip", action="append", default=[],
-                          choices=["validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "mux"], metavar="STAGE",
+                          choices=["validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "translate-video-text", "mux"], metavar="STAGE",
                           help="Skip a pipeline stage; repeat for multiple stages. "
-                               "Choices: validate-config, transcribe, translate, prepare-speech, synthesize, mux. "
+                               "Choices: validate-config, transcribe, translate, prepare-speech, synthesize, translate-video-text, mux. "
                                "Later stages use existing artifacts at configured/default paths.")
     pipeline.add_argument("--synth-model", help="Configured synthesis model; default selected by target language in config.json.")
     pipeline.add_argument("--voice", help="Comma-separated synthesis voices, cycled by speaker number (English default: liam).")
@@ -347,6 +360,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--verbose", action="store_true")
     add_dependency_arguments(pipeline)
     for child in commands.choices.values():
+        if child.prog.split()[-1] in ("run", "transcribe", "translate", "synthesize", "mux", "translate-video-text"):
+            add_range_arguments(child)
         for action in child._actions:
             if action.dest == "overwrite":
                 action.help = ("Existing outputs: omit to ask interactively; bare flag or true replaces; "
@@ -362,6 +377,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if hasattr(args, "range_from"):
+        requested_range(args)
     if args.command == "review-video-text":
         from .visual_review import run_visual_review
 
@@ -451,7 +468,19 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not math.isfinite(args.language_confidence_threshold) or not 0 <= args.language_confidence_threshold <= 1:
         raise ValueError("--language-confidence-threshold must be a finite fraction between 0 and 1.")
     detected_output = args.output is None and args.language == "auto"
-    output = args.output or default_transcription_output(input_path, args.language)
+    from .media import decode_audio
+
+    audio, audio_metadata = None, {}
+    if has_range(args):
+        print(f"Decoding audio stream {args.audio_stream}: {input_path}", file=sys.stderr, flush=True)
+        audio = decode_audio(input_path, args.audio_stream, metadata=audio_metadata)
+        full_duration = len(audio) / 16000
+        range_start, range_end = selected_range(args, full_duration)
+        audio_metadata.update(media_duration_seconds=full_duration,
+                              time_range=range_metadata(range_start, range_end, full_duration=full_duration))
+        audio = audio[round(range_start * 16000):round(range_end * 16000)]
+    naming_source = {"path": str(input_path), **audio_metadata}
+    output = args.output or default_transcription_output(input_path, args.language, naming_source)
     paths = output_paths(output.expanduser().resolve())
     # The .auto path supplies a stable recovery journal, not the final filename.
     if detected_output:
@@ -487,6 +516,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     }
     if args.multilingual_source:
         signature["multilingual_source"] = True
+    if has_range(args):
+        signature["time_range"] = list(requested_range(args))
     checkpoint = TranscriptionCheckpoint(checkpoint_path, signature, resume=args.resume)
 
     def transcription_info(info: dict) -> None:
@@ -498,7 +529,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             language = normalize_language(info["language"])
             if language == "auto":
                 raise ValueError("The transcription model did not return a detected language.")
-            paths = output_paths(default_transcription_output(input_path, language))
+            paths = output_paths(default_transcription_output(input_path, language, naming_source))
             args.overwrite = check_outputs(paths, input_path, model_path, args.overwrite)
 
     if checkpoint.info.get("language"):
@@ -509,9 +540,10 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
               "and retranscribing the saved tail for context.", file=sys.stderr, flush=True)
 
     started = time.monotonic()
-    print(f"Decoding audio stream {args.audio_stream}: {input_path}", file=sys.stderr, flush=True)
-    audio_metadata = {}
-    audio = decode_audio(input_path, args.audio_stream, metadata=audio_metadata)
+    if audio is None:
+        print(f"Decoding audio stream {args.audio_stream}: {input_path}", file=sys.stderr, flush=True)
+        audio = decode_audio(input_path, args.audio_stream, metadata=audio_metadata)
+        audio_metadata["media_duration_seconds"] = len(audio) / 16000
     print(f"Transcribing {len(audio) / 16000:.1f}s with {backend.name} "
           f"on {backend.device} ({backend.compute_type}).", file=sys.stderr, flush=True)
     last_report = 0.0
@@ -635,6 +667,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from .dependencies import ensure_dependencies
 
+        if hasattr(args, "range_from"):
+            requested_range(args)
+
         if getattr(args, "list_backends", False):
             from .backend_registry import read_config
 
@@ -674,8 +709,11 @@ def main(argv: list[str] | None = None) -> int:
                     else getattr(args, "translation_backend", None) if active == "translate" and args.command == "translate-video-text"
                     else getattr(args, "translation_backend", None) if active == "translate" and args.command == "run"
                     else getattr(args, "resolved_model", {}).get("backend") or getattr(args, "backend", None))
+        packages = operation_packages(active, selected, getattr(args, "config_path", None))
+        if active == "mux" and getattr(args, "with_text", None) is not None:
+            packages.update(operation_packages("translate-video-text", config_path=getattr(args, "config_path", None)))
         command = format_command([sys.executable, "-m", "pip", "install",
-                                  *(item[1] for item in operation_packages(active, selected, getattr(args, "config_path", None)).values())])
+                                  *(item[1] for item in packages.values())])
         print(f"Dependency could not be loaded: {failure_message(args, error)}.\nRepair dependencies with:\n{command}", file=sys.stderr)
         print_cpu_fallback(args, error)
         if args.verbose:

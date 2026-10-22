@@ -1,7 +1,8 @@
-"""Copy video and AAC packets into a translated MP4 without re-encoding."""
+"""Assemble translated MP4s, with optional prepared visual text rendering."""
 
 import heapq
 import json
+import math
 import sys
 import time
 from fractions import Fraction
@@ -14,7 +15,7 @@ from .visual_progress import VideoProgress
 
 
 def video_output_path(video: Path, audio_folder: Path, language: str,
-                      output: Path | None = None) -> Path:
+                      output: Path | None = None, source=None) -> Path:
     if output is not None:
         output = output.expanduser().resolve()
         if not output.suffix:
@@ -22,7 +23,9 @@ def video_output_path(video: Path, audio_folder: Path, language: str,
         if output.suffix.lower() != ".mp4":
             raise ValueError("Video output must have an .mp4 suffix (or no suffix).")
         return output
-    return audio_folder / f"{video.stem}.{normalize_language(language)}.mp4"
+    from .artifact_naming import range_stem
+
+    return audio_folder / f"{range_stem(video.stem, source)}.{normalize_language(language)}.mp4"
 
 
 def check_video_output(output: Path, inputs: list[Path], overwrite: bool | None) -> bool | None:
@@ -97,6 +100,17 @@ def packets(container, streams, mapping, offset=Fraction(0)):
         yield stamp * time_base, target, packet
 
 
+def narration_range_start(audio_path):
+    report_path = audio_path.with_suffix(".json")
+    if not report_path.is_file():
+        return 0.0
+    report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+    value = ((report.get("source") or {}).get("time_range") or {}).get("start", 0.0)
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"Invalid narration range offset in {report_path}.")
+    return float(value)
+
+
 def run_mux(args) -> int:
     import av
 
@@ -109,8 +123,25 @@ def run_mux(args) -> int:
             raise ValueError(f"Input file not found: {path}")
     if video_path == audio_path:
         raise ValueError("The original video and replacement audio must be different files.")
+    from .time_range import has_range
+
+    if has_range(args) and (args.output is None or getattr(args, "default_output", False)):
+        from .artifact_naming import requested_source
+        from .media import media_duration
+
+        original = getattr(args, "original_video_path", video_path)
+        source = requested_source(args, original, media_duration(original, video=True))
+        output_path = video_output_path(original, audio_path.parent, language, source=source)
+    if getattr(args, "with_text", None) is not None:
+        from .text_mux import run_text_mux
+
+        return run_text_mux(args, video_path, audio_path, output_path, language)
     audio_stream = replacement_track(args, video_path, audio_path)
     args.overwrite = check_video_output(output_path, [video_path, audio_path], args.overwrite)
+    from .time_range import has_range
+
+    if has_range(args):
+        return run_ranged_mux(args, video_path, audio_path, output_path, audio_stream)
     temporary = temporary_path(output_path)
     try:
         with av.open(str(video_path)) as video, av.open(str(audio_path)) as audio:
@@ -120,6 +151,7 @@ def run_mux(args) -> int:
             if len(audio.streams.audio) != 1 or audio.streams.audio[0].codec_context.name != "aac":
                 raise ValueError("Replacement audio must contain exactly one AAC track, such as synthesis M4A output.")
             narration = audio.streams.audio[0]
+            narration_start = Fraction(str(narration_range_start(audio_path)))
             selected = None
             if video.streams.audio:
                 if audio_stream >= len(video.streams.audio):
@@ -134,7 +166,7 @@ def run_mux(args) -> int:
             video_ends = [stream_start(stream) + stream.duration * stream.time_base
                           for stream in videos if stream.duration is not None and stream.time_base is not None]
             if video_ends and narration.duration is not None and narration.time_base is not None:
-                overrun = origin + narration.duration * narration.time_base - max(video_ends)
+                overrun = origin + narration_start + narration.duration * narration.time_base - max(video_ends)
                 if overrun > 0.1:
                     print(f"Warning: narration extends {float(overrun):.1f}s past the picture. "
                           "All audio is preserved; the video is not extended.", file=sys.stderr, flush=True)
@@ -165,7 +197,7 @@ def run_mux(args) -> int:
                 merged = heapq.merge(
                     packets(video, retained, original_mapping),
                     packets(audio, [narration], {narration.index: replacement},
-                            origin - stream_start(narration)),
+                            origin + narration_start - stream_start(narration)),
                     key=lambda item: item[0],
                 )
                 progress_origin = min([origin] + [stream_start(stream) for stream in retained])
@@ -196,3 +228,50 @@ def run_mux(args) -> int:
     args.result_video = output_path
     print(f"Wrote translated video:\n{output_path}")
     return 0
+
+
+def run_ranged_mux(args, video_path, audio_path, output_path, audio_stream):
+    import argparse
+    import av
+    from .media_cut import cut_media
+    from .time_range import selected_range
+
+    with av.open(str(video_path)) as video:
+        videos = list(video.streams.video)
+        if not videos:
+            raise ValueError("The input has no video stream.")
+        if video.streams.audio and audio_stream >= len(video.streams.audio):
+            raise ValueError("Invalid --audio-stream for mux; use list-audio-tracks.")
+        origin = stream_start(video.streams.audio[audio_stream]) if video.streams.audio else stream_start(videos[0])
+        ends = [stream_start(s) + s.duration * s.time_base for s in videos if s.duration is not None]
+        if not ends:
+            raise ValueError("Cannot determine video duration for range selection.")
+        duration = float(max(ends) - origin)
+        preselected = getattr(args, "preselected_video", False)
+        start, end = selected_range(args, duration + args.range_from if preselected else duration)
+    recorded_start = narration_range_start(audio_path)
+    audio_start = start - recorded_start
+    if audio_start < -0.001:
+        raise ValueError("Narration starts after the requested video range; select matching narration.")
+    cut_video = video_path if preselected else temporary_path(output_path)
+    cut_audio = temporary_path(output_path)
+    try:
+        print(f"Encoding selected media range {start:g}–{end:g}s.", file=sys.stderr, flush=True)
+        if not preselected:
+            cut_media(video_path, cut_video, start, end, origin=float(origin))
+        with av.open(str(audio_path)) as audio:
+            audio_origin = float(stream_start(audio.streams.audio[0]))
+        cut_media(audio_path, cut_audio, max(0, audio_start), end - recorded_start,
+                  origin=audio_origin, audio_only=True)
+        selected = argparse.Namespace(**vars(args))
+        selected.input, selected.audio, selected.output = cut_video, cut_audio, output_path
+        selected.default_output = False
+        selected.range_from, selected.range_to, selected.sequence_length = 0.0, None, None
+        selected.audio_stream = audio_stream
+        status = run_mux(selected)
+        args.result_video = selected.result_video
+        return status
+    finally:
+        if not preselected:
+            cut_video.unlink(missing_ok=True)
+        cut_audio.unlink(missing_ok=True)

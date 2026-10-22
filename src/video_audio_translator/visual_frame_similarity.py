@@ -4,7 +4,8 @@ import math
 
 
 def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
-                         parent_position=2, position_percent=3.0, count_percent=20.0):
+                         parent_position=2, position_percent=3.0, count_percent=20.0,
+                         family_builder="static"):
     """Greedily group following rectangle-matching samples into disjoint groups."""
     values = (lookahead_seconds, position_percent, count_percent)
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
@@ -15,6 +16,8 @@ def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
         raise ValueError("Minimum comparison frames must be a positive integer.")
     if type(parent_position) is not int or parent_position < 1:
         raise ValueError("Parent position must be a positive integer.")
+    if family_builder not in ("static", "dynamic"):
+        raise ValueError("Family builder must be static or dynamic.")
 
     from .visual_transfer import frames_for_transfer, similar_rectangle_frames
 
@@ -28,9 +31,17 @@ def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
         within_window = [frame for frame in following
                          if frame["timestamp"] - source["timestamp"] <= lookahead_seconds]
         candidates = within_window
-        if len(candidates) < minimum_frames:
+        if family_builder == "static" and len(candidates) < minimum_frames:
             candidates = following[:minimum_frames]
-        matches = similar_rectangle_frames(source, candidates, position_percent, count_percent)
+        if family_builder == "dynamic":
+            matches, reference = [], source
+            for candidate in candidates:
+                if not similar_rectangle_frames(reference, [candidate], position_percent, count_percent):
+                    break
+                matches.append(candidate)
+                reference = candidate
+        else:
+            matches = similar_rectangle_frames(source, candidates, position_percent, count_percent)
         members = [source, *matches]
         if len(members) < 2:
             continue
@@ -42,6 +53,7 @@ def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
                        "child_frames": children,
                        "similar_frames": [frame["name"] for frame in members],
                        "settings": {"lookahead_seconds": float(lookahead_seconds),
+                                    "family_builder": family_builder,
                                     "minimum_frames": minimum_frames,
                                     "parent_position": parent_position,
                                     "position_percent": float(position_percent),

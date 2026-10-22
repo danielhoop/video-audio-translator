@@ -94,6 +94,9 @@ class TransferDialog:
         self.count_threshold = tk.StringVar(value=f"{self.initial_settings['count_percent']:g}")
         self.text_threshold = tk.StringVar(value=f"{self.initial_settings['text_percent']:g}")
         self.length_threshold = tk.StringVar(value=f"{self.initial_settings['length_percent']:g}")
+        self.family_builder = tk.StringVar(value=self.initial_settings["family_builder"])
+        self.text_source = tk.StringVar(value=self.initial_settings["text_source"])
+        self.lookahead_seconds = tk.StringVar(value=f"{self.initial_settings['lookahead_seconds']:g}")
         self.metric_entries = {}
         for row,label,enabled,fields in (
                 (0,"Rectangles",self.rectangles_enabled,((self.position_threshold,"% position"),(self.count_threshold,"% count tolerance"))),
@@ -110,6 +113,14 @@ class TransferDialog:
         self.operator_box.grid(row=1,column=0,sticky="w",pady=4)
         ttk.Checkbutton(line,text="Hide children",variable=self.hide_children).grid(
             row=3,column=0,sticky="w",pady=(8,0))
+        ttk.Label(line,text="Comparison text").grid(row=3,column=1,sticky="w")
+        ttk.Combobox(line,textvariable=self.text_source,values=("original","corrected"),state="readonly",width=12).grid(row=3,column=2)
+        ttk.Label(line,text="Family / copy algorithm").grid(row=4,column=0,sticky="w")
+        ttk.Combobox(line,textvariable=self.family_builder,values=("static","dynamic"),state="readonly",width=12).grid(row=4,column=1)
+        ttk.Entry(line,textvariable=self.lookahead_seconds,width=8).grid(row=4,column=2)
+        ttk.Label(line,text="seconds maximum (dynamic)").grid(row=4,column=3,columnspan=2,sticky="w")
+        ttk.Label(line,text="Dynamic: compare adjacent frames and copy through each child. Also applies to automatic parent edits.",
+                  wraplength=850).grid(row=5,column=0,columnspan=5,sticky="w",pady=4)
         info = ttk.Label(line,text="ⓘ",font=("TkDefaultFont",14),cursor="hand2",takefocus=True)
         info.grid(row=0,column=5,rowspan=3,padx=12)
         tooltip(info, "Enable either or both metrics. And requires both enabled metrics to pass; Or accepts either. "
@@ -119,7 +130,7 @@ class TransferDialog:
                      "to source count, inclusive of tolerance. Required source matches = 100% minus count tolerance.\n\n"
                      "Text: Levenshtein distance ÷ mean character count × 100, inclusive of distance threshold. "
                      "Length difference is relative to source length and must be strictly below the length tolerance; "
-                     "identical lengths always pass. Uses original raw OCR.\n\n"+LAYOUT_NOTE)
+                     "identical lengths always pass. Choose original OCR or current corrected source text.\n\n"+LAYOUT_NOTE)
         matching_controls = ttk.LabelFrame(self.window,text="Match individual rectangles for transfer",padding=10)
         matching_controls.grid(row=2,column=0,sticky="ew",padx=10,pady=6)
         self.initial_matching = dict(grid_review.matching) if grid_review else region_matching_settings(self.session.document)
@@ -169,7 +180,8 @@ class TransferDialog:
         self.matches = None
         for variable in (self.rectangles_enabled,self.text_enabled,self.operator,self.position_threshold,
                          self.count_threshold,self.text_threshold,self.length_threshold,self.match_exact_text,
-                         self.match_position,self.match_operator,self.match_position_threshold):
+                         self.match_position,self.match_operator,self.match_position_threshold,
+                         self.family_builder,self.text_source,self.lookahead_seconds):
             variable.trace_add("write",lambda *args:self.changed())
         self.hide_children.trace_add("write",self.hide_children_changed)
         self.window.bind("<Destroy>",self.destroyed,add="+")
@@ -210,6 +222,8 @@ class TransferDialog:
         settings = dict(self.initial_settings, rectangles=self.rectangles_enabled.get(),
                         text=self.text_enabled.get(), operator=self.operator.get())
         try:
+            settings.update(family_builder=self.family_builder.get(),text_source=self.text_source.get(),
+                            lookahead_seconds=float(self.lookahead_seconds.get().replace(",",".")))
             for enabled,fields in (
                     (settings["rectangles"],(("position_percent",self.position_threshold),("count_percent",self.count_threshold))),
                     (settings["text"],(("text_percent",self.text_threshold),("length_percent",self.length_threshold)))):

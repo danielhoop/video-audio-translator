@@ -168,7 +168,8 @@ class ReviewSession:
         from .visual_frame_similarity import frame_parent_map
         from .visual_transfer import (LAYOUT_FIELDS, TEXT_FIELDS, frame_regions,
                                       frames_for_transfer, transfer_plan,
-                                      child_track_matching_settings)
+                                      child_track_matching_settings, frame_similarity_settings,
+                                      frame_chain_branches, sampled_region_geometry)
 
         identifiers = set(identifiers)
         if not identifiers:
@@ -205,6 +206,7 @@ class ReviewSession:
         frames = {frame["name"]: frame for frame in frames_for_transfer(self.document)}
         pairs = {}
         matching = child_track_matching_settings(self.document)
+        similarity = frame_similarity_settings(self.document)
         size = (self.document["source"]["width"], self.document["source"]["height"])
         for parent_name, child_names in parents.items():
             if parent_name not in candidate_parents:
@@ -216,19 +218,32 @@ class ReviewSession:
             sources = [region for region in source_regions if region["id"] in identifiers]
             if not sources:
                 continue
-            for child_name in child_names:
-                destination = frames.get(child_name)
-                if destination is None:
-                    continue
-                target_regions = frame_regions(self.document, destination, tracks_by_id=tracks_by_id)
-                # Parent-to-child propagation must use only explicit threshold
-                # matches. replace_layout also pairs every unmatched remainder by
-                # proximity, which is appropriate for frame copy but unsafe here.
-                plan = transfer_plan(source_regions, target_regions, "matched_keep", matching, size)
-                for source_index, target_index in plan["pairs"]:
-                    source, target = source_regions[source_index], target_regions[target_index]
-                    if source["id"] in identifiers:
-                        pairs.setdefault(target["id"], source["id"])
+            dynamic = similarity["family_builder"] == "dynamic"
+            children = [frames[name] for name in child_names if name in frames]
+            branches = frame_chain_branches(parent, children) if dynamic else [children]
+            for branch in branches:
+                reference_regions = source_regions
+                roots = {region["id"]: region["id"] for region in sources}
+                for destination in branch:
+                    if dynamic and abs(destination["timestamp"] - parent["timestamp"]) > similarity["lookahead_seconds"]:
+                        break
+                    target_regions = frame_regions(self.document, destination, tracks_by_id=tracks_by_id)
+                    if dynamic:
+                        target_regions = sampled_region_geometry(target_regions, destination)
+                    # Match sampled child geometry before copying parent layout.
+                    plan = transfer_plan(reference_regions, target_regions, "matched_keep", matching, size)
+                    next_roots = {}
+                    for source_index, target_index in plan["pairs"]:
+                        source, target = reference_regions[source_index], target_regions[target_index]
+                        root = roots.get(source["id"])
+                        if root is not None:
+                            if target["id"] != root:
+                                pairs.setdefault(target["id"], root)
+                            next_roots[target["id"]] = root
+                    if dynamic:
+                        if not next_roots:
+                            break
+                        reference_regions, roots = target_regions, next_roots
         if not pairs:
             return []
         previous = [(identifier, copy.deepcopy(tracks_by_id[identifier])) for identifier in pairs]
@@ -632,16 +647,37 @@ class ReviewSession:
     @staticmethod
     def prepare_frame_transfer(original, sources, frames, mode, allow_ambiguous=False, matching=None):
         """Build and validate a detached transaction without touching GUI/session state."""
-        from .visual_transfer import apply_transfer
+        from .visual_transfer import (apply_transfer, frame_similarity_settings, frame_regions,
+                                      frame_chain_branches, frames_for_transfer, sampled_region_geometry)
         from .video_translation import validate_visual
         working = dict(original, tracks=copy.deepcopy(original["tracks"]))
         working.pop("frame_text_lengths", None)
         previous = {}
-        for frame in frames:
-            changes, _ = apply_transfer(working, sources, frame, mode, allow_ambiguous, matching)
-            for identifier, saved in changes:
-                if identifier not in previous:
-                    previous[identifier] = saved
+        settings = frame_similarity_settings(original)
+        dynamic = settings["family_builder"] == "dynamic"
+        source_ids = {region["id"] for region in sources}
+        source_name = next((region.get("match_frame_name") for region in sources
+                            if region.get("match_frame_name")), None)
+        origin = next((frame for frame in frames_for_transfer(original)
+                       if (frame["name"] == source_name if source_name else
+                           set(frame["track_ids"]) == source_ids)), None) if dynamic else None
+        if dynamic and origin is None:
+            raise ValueError("The source frame changed. Reopen the copy dialog.")
+        branches = frame_chain_branches(origin, frames) if dynamic else [frames]
+        for branch in branches:
+            reference_sources = sources
+            reference_geometry = sources
+            for frame in branch:
+                if dynamic and abs(frame["timestamp"] - origin["timestamp"]) > settings["lookahead_seconds"]:
+                    break
+                changes, _ = apply_transfer(working, reference_sources, frame, mode, allow_ambiguous, matching,
+                                            reference_regions=reference_geometry if dynamic else None)
+                for identifier, saved in changes:
+                    if identifier not in previous:
+                        previous[identifier] = saved
+                if dynamic:
+                    reference_sources = frame_regions(working, frame)
+                    reference_geometry = sampled_region_geometry(frame_regions(original, frame), frame)
         if previous:
             validate_visual(working)
         return working, previous
@@ -1449,6 +1485,9 @@ class ReviewWindow:
                     "--input", media, "--source-language", source, "--target-language", target,
                     "--skip", "ocr", "--ocr-output", path, "--translation-output", "NEW-TARGET.visual.json",
                     "--overwrite"]
+        selection = document.get("source", {}).get("time_range")
+        if selection:
+            arguments.extend(["--from", str(selection["start"]), "--to", str(selection["end"])])
         command = ("& " + subprocess.list2cmdline(arguments)) if os.name == "nt" else shlex.join(arguments)
         self.text_dialog("Start translation", "Save your review first. Run this command from the repository root; choose a NEW output JSON path different from your reviewed input. It translates and renders the video.\n\n" + command +
             "\n\nFor another language, change --target-language and the output JSON filename. A translated JSON can be your reviewed source: translation always uses corrected SOURCE text and its language, never the previous translation. Matching cache entries are reused.\n\nTo render saved translation edits without translating again, use --skip ocr --skip translate --translation-output YOUR-TRANSLATED.json with the matching target language.\n\nAdd --translated-audio PATH to replace the narration during rendering. Rerunning OCR rebuilds detections and replaces review decisions; keep --skip ocr to preserve them. For a fresh translation of one source label, use Translate again beside Translated; it reuses the backend/settings recorded in this JSON. OCR confidence filtering here only changes which rows are shown.")

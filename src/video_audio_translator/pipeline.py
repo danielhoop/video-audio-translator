@@ -11,7 +11,7 @@ from .output import check_outputs, default_transcription_output, output_paths
 from .progress import format_progress
 
 
-STAGES = ("validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "mux")
+STAGES = ("validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "translate-video-text", "mux")
 
 
 def require_artifact(path: Path, skipped: str, consumer: str, option: str) -> None:
@@ -22,6 +22,10 @@ def require_artifact(path: Path, skipped: str, consumer: str, option: str) -> No
 
 
 def run_pipeline(args, parser) -> int:
+    from .time_range import requested_range, has_range
+    from .artifact_naming import requested_source, range_stem
+
+    requested_range(args)
     from .cli import run
     from .media import inspect_media
     from .muxing import check_video_output, video_output_path
@@ -54,6 +58,13 @@ def run_pipeline(args, parser) -> int:
 
     skipped = set(args.skip)
     enabled = set(STAGES) - skipped
+    visual_mode = getattr(args, "translate_visual_text", "no")
+    if visual_mode == "no":
+        enabled.discard("translate-video-text")
+    if (visual_mode == "extract-and-integrate" and "translate-video-text" in enabled
+            and ("mux" not in enabled or args.max_segments is not None)):
+        print("Mux is disabled: the video will receive translated visual text and retain original audio. "
+              "Translated narration will not be attached.", file=sys.stderr, flush=True)
     if args.pronunciation_map is None:
         enabled.discard("prepare-speech")
     if "validate-config" in enabled:
@@ -82,6 +93,19 @@ def run_pipeline(args, parser) -> int:
     preparation = parser.parse_args(["prepare-speech"])
     stages = {"transcribe": transcription, "translate": translation, "prepare-speech": preparation,
               "synthesize": synthesis}
+    if visual_mode != "no":
+        visual = parser.parse_args(["translate-video-text", "--input", str(input_path)])
+        visual.target_language = target
+        visual.source_language = source
+        visual.stop_after = "translate" if visual_mode == "extract" else "render"
+        visual.skip = []
+        visual.translated_audio = None  # Narration is added by the final mux stage.
+        visual.audio_stream = None
+        if args.device is not None or run_override("translation-device"):
+            visual.translation_device = args.translation_device
+        for key in ("range_from", "range_to", "sequence_length"):
+            setattr(visual, key, getattr(args, key))
+        stages["translate-video-text"] = visual
     common = ("config_path", "auto_install", "pause_on_error", "overwrite", "verbose", "invocation")
     for stage in stages.values():
         for key in common:
@@ -90,12 +114,12 @@ def run_pipeline(args, parser) -> int:
         stage.list_backends = stage.list_backend_options = False
 
     transcript_path = output_paths((args.transcription_output or
-                                   default_transcription_output(input_path, source)
+                                   default_transcription_output(input_path, source, requested_source(args, input_path))
                                    ).expanduser().resolve())[0]
     needs_source_transcript = ("translate" in enabled or args.diarize
                                or (args.output is None and (bool(enabled & {"synthesize", "prepare-speech"})
                                    or ("mux" in enabled and args.speech_output is None))))
-    if (source == "auto" and args.transcription_output is None
+    if (args.transcription_output is None
             and "transcribe" not in enabled and needs_source_transcript):
         # Find completed source transcripts without guessing which language won.
         candidates = []
@@ -103,7 +127,7 @@ def run_pipeline(args, parser) -> int:
             prefix = input_path.stem + "."
             if not candidate.name.startswith(prefix):
                 continue
-            tag = candidate.name[len(prefix):-len(".json")]
+            tag = candidate.stem.rsplit(".", 1)[-1]
             if tag != "auto" and not (tag.isalpha() and 2 <= len(tag) <= 3):
                 continue
             try:
@@ -111,6 +135,10 @@ def run_pipeline(args, parser) -> int:
                 if "original_transcription" in document:
                     continue
                 metadata = document.get("source") or {}
+                expected = default_transcription_output(input_path, tag, requested_source(
+                    args, input_path, metadata.get("media_duration_seconds")))
+                if candidate.name != expected.name or (source != "auto" and document["language"] != source):
+                    continue
                 original = metadata.get("path")
                 if (original and Path(original).expanduser().resolve() == input_path
                         and (not explicit_audio_stream or metadata.get("audio_stream", 0) == args.audio_stream)
@@ -136,6 +164,12 @@ def run_pipeline(args, parser) -> int:
             raise ValueError("--multilingual-source with --skip transcribe requires an already language-tagged "
                              "transcript. Select one with --transcription-output or keep transcribe enabled.")
     transcription.input = input_path
+    for key in ("range_from", "range_to", "sequence_length"):
+        setattr(transcription, key, getattr(args, key))
+    # These stages consume the selected, rebased transcript. Never select twice,
+    # including when standalone defaults contain a range.
+    for stage in (translation, synthesis):
+        stage.range_from, stage.range_to, stage.sequence_length = 0.0, None, None
     transcription.backend = args.transcription_backend
     translation.backend = args.translation_backend
     # Preserve an omitted output so transcribe can use the detected language.
@@ -176,11 +210,14 @@ def run_pipeline(args, parser) -> int:
         if args.output is not None:
             return output_paths(args.output.expanduser().resolve())[0]
         language = source
+        metadata = None
         # Do not use stale metadata from a transcript about to be regenerated.
         if (needs_translation_name and transcript_path.is_file()
                 and ("transcribe" not in enabled or after_transcription)):
-            language = load_transcript(transcript_path)["language"]
-        return default_output(transcript_path, language, target)
+            document = load_transcript(transcript_path)
+            language = document["language"]
+            metadata = document.get("source")
+        return default_output(transcript_path, language, target, metadata)
 
     translation.input = transcript_path
     translation.output = translated_path()
@@ -206,6 +243,7 @@ def run_pipeline(args, parser) -> int:
 
     synthesis.input = translation.output
     synthesis.output = args.speech_output
+    synthesis.default_output = args.speech_output is None
     synthesis.model_path = args.synthesis_model_path
     # A pipeline map is consumed exclusively by prepare-speech, never synthesis.
     synthesis.pronunciation_map = None
@@ -253,16 +291,35 @@ def run_pipeline(args, parser) -> int:
             print(f"Synthesis: {synthesis_config['name']} — backend {synthesis_config['backend']} — "
                   f"language {target}", file=sys.stderr, flush=True)
 
+    def check_visual_plan(language):
+        ocr_model = model_config("ocr", args.config_path, backend=visual.ocr_backend)
+        if language != "auto" and language not in ocr_model.get("languages", []):
+            raise ValueError(f"Selected OCR model does not declare support for {language}.")
+        visual_translation = parser.parse_args(["translate"])
+        visual_translation.backend = visual.translation_backend
+        visual_translation.config_path = args.config_path
+        visual_translation.model_path = visual.translation_model_path
+        check_translation_plan(visual_translation, language, target, None)
+
+    if "translate-video-text" in enabled:
+        visual_source = source
+        if source == "auto" and "transcribe" not in enabled:
+            require_artifact(transcript_path, "transcribe", "translate-video-text", "--transcription-output")
+            visual_source = load_transcript(transcript_path)["language"]
+        check_visual_plan(visual_source)
+
     # All known language/model choices are checked before even media dependency
     # setup. Source auto-detection and new multilingual tags are checked again
     # immediately after transcription, before translation model setup/inference.
     media = None
-    if enabled & {"transcribe", "mux"}:
+    if enabled & {"transcribe", "mux", "translate-video-text"}:
         media_check = parser.parse_args(["list-audio-tracks", "--input", str(input_path)])
         media_check.auto_install = (args.auto_install if run_override("auto-install") else
                                     stage_default("transcribe" if "transcribe" in enabled else "mux", "auto-install"))
         ensure_dependencies(media_check)
         media = inspect_media(input_path)
+        if "translate-video-text" in enabled and not media["has_video"]:
+            raise ValueError("--translate-visual-text requires video input.")
         if "transcribe" in enabled and not 0 <= args.audio_stream < len(media["audio_tracks"]):
             raise ValueError(f"Input has {len(media['audio_tracks'])} audio tracks; choose a zero-based "
                              "--audio-stream using list-audio-tracks.")
@@ -274,6 +331,39 @@ def run_pipeline(args, parser) -> int:
             print("Preview synthesis: skipping mux. Omit --max-segments for the full video.", file=sys.stderr)
     if args.video_output is not None and "mux" not in enabled and run_override("video-output"):
         raise ValueError("--video-output requires an enabled mux stage, a video input and no --max-segments.")
+    if visual_mode != "no":
+        from .video_translation import visual_output_paths
+
+        if media is not None and media.get("video_duration_seconds") is not None:
+            visual.range_naming_source = requested_source(args, input_path, media["video_duration_seconds"])
+        visual_paths = visual_output_paths(visual, input_path)
+        if "translate-video-text" in enabled:
+            outputs = visual_paths[:2] if visual_mode == "extract" else (*visual_paths, visual_paths[2].with_suffix(".render.json"))
+            visual.overwrite = check_outputs(outputs, input_path, None, visual.overwrite)
+        elif visual_mode == "extract-and-integrate" and "mux" in enabled:
+            require_artifact(visual_paths[2], "translate-video-text", "mux", "defaults.translate-video-text.output")
+            import json
+            from .checkpoints import file_identity
+
+            report_path = visual_paths[2].with_suffix(".render.json")
+            require_artifact(report_path, "translate-video-text", "mux", "defaults.translate-video-text.output")
+            report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+            saved_source = report.get("source") or {}
+            if (report.get("kind") != "visual-render" or
+                    any(saved_source.get(key) != value for key, value in file_identity(input_path).items()) or
+                    report.get("target_language", target) != target):
+                raise ValueError("Reused visual video does not match the original media/target language; rerun translate-video-text.")
+            start, end = requested_range(args)
+            saved_range = saved_source.get("time_range") or {"start": 0, "end": saved_source["duration"]}
+            full_duration = saved_source.get("media_duration_seconds")
+            if full_duration is not None:
+                from .time_range import selected_range
+
+                start, end = selected_range(args, full_duration)
+            if (abs(start - saved_range["start"]) > 1e-6 or
+                    (end is not None and abs(end - saved_range["end"]) > 0.001 + 1e-9) or
+                    (end is None and saved_source.get("range_request", {}).get("end") is not None)):
+                raise ValueError("Reused visual video range differs; select matching --from and --to/--sequence-length.")
     if not enabled:
         print("No applicable pipeline stages remain.")
         return 0
@@ -282,11 +372,21 @@ def run_pipeline(args, parser) -> int:
         # Explicit existing M4A needs no synthesis model/voice configuration.
         return synthesis_paths(translation.output, args.speech_output,
                                synthesis_config["name"] if synthesis_config else "unused",
-                               voice or "unused", args.max_segments is not None)[0]
+                               voice or "unused", args.max_segments is not None, speech_source())[0]
+
+    def speech_source():
+        from .time_range import segment_preview
+
+        if translation.output.is_file() and ("translate" not in enabled or hasattr(translation, "result_json")):
+            return segment_preview(load_transcript(translation.output), args.max_segments).get("source")
+        if transcript_path.is_file() and ("transcribe" not in enabled or hasattr(transcription, "result_json")):
+            return segment_preview(load_transcript(transcript_path), args.max_segments).get("source")
+        return requested_source(args, input_path)
 
     # Custom filenames plus pending language detection cannot always be resolved
     # before transcription. Defer checks for that case until its artifact exists.
-    pending_name = ("transcribe" in enabled and source == "auto" and args.output is None)
+    pending_range = "transcribe" in enabled and args.transcription_output is None and has_range(args)
+    pending_name = ("transcribe" in enabled and source == "auto" and args.output is None) or pending_range
 
     def require_translation():
         consumer = "prepare-speech" if "prepare-speech" in enabled else "synthesize"
@@ -319,24 +419,35 @@ def run_pipeline(args, parser) -> int:
         for key in common:
             if key in ("config_path", "invocation") or run_override(key.replace("_", "-")):
                 setattr(mux, key, getattr(args, key))
-        mux.output = video_output_path(input_path, speech_path().parent, target, args.video_output)
+        mux.output = video_output_path(input_path, speech_path().parent, target, args.video_output,
+                                      requested_source(args, input_path, media.get("video_duration_seconds") if media else None))
+        mux.default_output = args.video_output is None
+        mux.original_video_path = input_path
         mux.language = target
+        for key in ("range_from", "range_to", "sequence_length"):
+            setattr(mux, key, getattr(args, key))
         # With no override, mux recovers the track from the synthesis JSON,
         # including when reusing narration produced by an earlier invocation.
         mux.audio_stream = args.audio_stream if explicit_audio_stream else mux.audio_stream
         stages["mux"] = mux
+        if visual_mode == "extract-and-integrate" and getattr(mux, "with_text", None) is not None:
+            raise ValueError("Visual integration is already enabled in run; remove defaults.mux.with-text "
+                             "to avoid rendering the same text twice.")
+        if visual_mode == "extract-and-integrate" and mux.output == visual_paths[2]:
+            raise ValueError("Final mux output must differ from the intermediate visual video; change --video-output or defaults.translate-video-text.output.")
         if "synthesize" not in enabled and not (pending_name and args.speech_output is None):
             require_artifact(speech_path(), "synthesize", "mux", "--speech-output")
 
     # Confirm known output collisions before any pipeline inference. Automatic
     # language detection with custom transcript names can defer some checks;
     # the corresponding standalone stage checks the resolved paths before writing.
-    if "transcribe" in enabled and (source != "auto" or args.transcription_output is not None):
+    if ("transcribe" in enabled and (source != "auto" or args.transcription_output is not None)
+            and (not pending_range or args.transcription_output is not None)):
         transcription.overwrite = check_outputs(output_paths(transcript_path), input_path,
                                                 transcription.model_path.expanduser().resolve(),
                                                 transcription.overwrite)
-    names_known = not pending_name or args.transcription_output is None
-    if "translate" in enabled and names_known:
+    names_known = (not pending_name or args.transcription_output is None) and not pending_range
+    if "translate" in enabled and (names_known or args.output is not None):
         translation.overwrite = check_outputs(output_paths(translation.output), transcript_path,
                                               translation.model_path.expanduser().resolve()
                                               if translation.model_path else None, translation.overwrite)
@@ -345,12 +456,29 @@ def run_pipeline(args, parser) -> int:
             raise ValueError("Speech preparation must not replace the pronunciation map.")
     if "synthesize" in enabled and (names_known or args.speech_output is not None):
         narration_paths = synthesis_paths(translation.output, args.speech_output,
-                                         synthesis_config["name"], voice, args.max_segments is not None)
+                                         synthesis_config["name"], voice, args.max_segments is not None, speech_source())
         synthesis.overwrite = check_outputs(narration_paths, translation.output,
                                            (args.synthesis_model_path or Path(synthesis_config["directory"])).expanduser().resolve(),
                                            synthesis.overwrite)
-    if "mux" in enabled:
+    if "mux" in enabled and (args.video_output is not None or not has_range(args)
+                              or (media and media.get("video_duration_seconds") is not None)):
         mux.overwrite = check_video_output(mux.output, [input_path, speech_path()], mux.overwrite)
+
+    def protect_visual_outputs():
+        if "translate-video-text" not in enabled:
+            return
+        protected = {input_path, transcript_path, *output_paths(translation.output)}
+        if "synthesize" in enabled or "mux" in enabled:
+            narration = speech_path()
+            protected.update((narration, narration.with_suffix(".json")))
+        if "mux" in enabled:
+            protected.add(mux.output)
+        conflicts = protected.intersection(outputs)
+        if conflicts:
+            raise ValueError("Visual outputs must differ from other pipeline artifacts: " +
+                             ", ".join(str(path) for path in sorted(conflicts)))
+
+    protect_visual_outputs()
 
     # Prepare only enabled runtimes before writing any artifacts, so a setup
     # restart cannot make completed inference repeat or collide with its outputs.
@@ -380,7 +508,7 @@ def run_pipeline(args, parser) -> int:
             synthesis.input = translation.output
             synthesis.output = synthesis_paths(translation.output, args.speech_output,
                                                synthesis_config["name"], voice,
-                                               args.max_segments is not None)[0]
+                                               args.max_segments is not None, speech_source())[0]
             if uses_prepared:
                 require_prepared()
             elif "translate" not in enabled:
@@ -390,6 +518,19 @@ def run_pipeline(args, parser) -> int:
             mux.audio = synthesis.result_audio if hasattr(synthesis, "result_audio") else speech_path()
             if "synthesize" not in enabled:
                 require_artifact(mux.audio, "synthesize", name, "--speech-output")
+            if visual_mode == "extract-and-integrate":
+                from .muxing import replacement_track
+
+                mux.audio_stream = replacement_track(mux, input_path, mux.audio)
+                mux.input = getattr(visual, "result_video", visual_paths[2])
+                mux.preselected_video = True
+                # The narration report refers to the original video, while this
+                # input is its rendered derivative. Keep the selected track explicit.
+        elif name == "translate-video-text":
+            if source == "auto":
+                require_artifact(transcript_path, "transcribe", name, "--transcription-output")
+                stage.source_language = load_transcript(transcript_path)["language"]
+            protect_visual_outputs()
         args.active_command = name
         args.active_device = getattr(stage, "device", "cpu")
         print(format_progress((number-1)*100/len(enabled), time.monotonic()-pipeline_started,
@@ -402,12 +543,19 @@ def run_pipeline(args, parser) -> int:
             translation.input = transcript_path
             if "translate" in enabled and (source == "auto" or args.multilingual_source):
                 check_translation_plan(translation, source, target, load_transcript(transcript_path))
+            if "translate-video-text" in enabled and source == "auto":
+                check_visual_plan(load_transcript(transcript_path)["language"])
         if hasattr(stage, "result_json"):
             args.result_json = stage.result_json
         if name == "synthesize":
             args.result_audio = synthesis.result_audio
         elif name == "mux":
             args.result_video = mux.result_video
+        elif name == "translate-video-text" and hasattr(stage, "result_video"):
+            args.result_video = stage.result_video
+            if "mux" not in enabled:
+                print("Mux skipped: the rendered video retains original audio; "
+                      "translated narration has not been attached.", file=sys.stderr, flush=True)
 
     print(format_progress(100, time.monotonic()-pipeline_started, "Pipeline", "Complete"), file=sys.stderr, flush=True)
     for label, attribute in (("Translated video", "result_video"), ("Narration", "result_audio"),

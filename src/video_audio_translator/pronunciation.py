@@ -103,7 +103,9 @@ def run_prepare_speech(args) -> int:
     }
     temporary = temporary_path(output)
     try:
-        temporary.write_text(json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
+        from .output import millisecond_timestamps
+
+        temporary.write_text(json.dumps(millisecond_timestamps(document), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
                              encoding="utf-8")
         publish(temporary, output, args.overwrite)
     finally:

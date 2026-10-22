@@ -3,6 +3,21 @@
 from pathlib import Path
 
 
+def media_duration(path: Path, *, video=False, audio_stream=0):
+    import av
+    from .visual_progress import video_duration
+
+    with av.open(str(path)) as container:
+        streams = container.streams.video if video else container.streams.audio
+        index = 0 if video else audio_stream
+        if not 0 <= index < len(streams):
+            raise ValueError("The selected media stream is unavailable.")
+        duration = video_duration(streams[index], container)
+    if duration is None:
+        raise ValueError("Cannot determine input duration for range filenames.")
+    return duration
+
+
 def inspect_media(path: Path) -> dict:
     """Report zero-based audio indices separately from container stream indices."""
     import av
@@ -18,7 +33,11 @@ def inspect_media(path: Path) -> dict:
                            "title": stream.metadata.get("title", ""),
                            "channels": len(stream.codec_context.layout.channels),
                            "bit_rate_bps": stream.codec_context.bit_rate})
-        return {"has_video": bool(container.streams.video), "audio_tracks": tracks}
+        from .visual_progress import video_duration
+
+        return {"has_video": bool(container.streams.video), "audio_tracks": tracks,
+                "video_duration_seconds": video_duration(container.streams.video[0], container)
+                if container.streams.video else None}
 
 
 def list_audio_tracks(path: Path) -> None:

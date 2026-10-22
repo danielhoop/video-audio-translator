@@ -22,11 +22,14 @@ DEFAULTS = {
     "similar_frame_lookahead_seconds": 60.0, "similar_frame_minimum_frames": 60,
     "similar_frame_parent_position": 2, "similar_frame_position_percent": 3.0,
     "similar_frame_count_percent": 20.0,
+    "family_builder": "static",
 }
 
 
 def settings_from_config(config, *, ocr_review_confidence=None):
     settings = {**DEFAULTS, **config.get("video-translation", {})}
+    if settings["family_builder"] not in ("static", "dynamic"):
+        raise ValueError("video-translation.family_builder must be static or dynamic.")
     if ocr_review_confidence is not None:
         settings["ocr_review_confidence"] = ocr_review_confidence
     for key, value in settings.items():

@@ -228,10 +228,12 @@ def synthesis_options(backend_class: type, raw_options: list[str]) -> dict:
 
 
 def synthesis_paths(input_path: Path, output: Path | None, model: str, voice: str,
-                    preview: bool) -> tuple[Path, Path]:
+                    preview: bool, source=None) -> tuple[Path, Path]:
     if output is None:
+        from .artifact_naming import range_stem
+
         suffix = ".preview" if preview else ""
-        output = input_path.parent / f"{input_path.stem}.voices{suffix}"
+        output = input_path.parent / f"{range_stem(input_path.stem, source)}.voices{suffix}"
     else:
         output = output.expanduser().resolve()
     stem = re.sub(r"\.(m4a|wav|json)$", "", output.name, flags=re.IGNORECASE)
@@ -316,6 +318,10 @@ def run_synthesis(args) -> int:
         return 0
     input_path = args.input.expanduser().resolve()
     document = load_transcript(input_path)
+    from .time_range import select_document, segment_preview
+
+    document = select_document(document, args)
+    document = segment_preview(document, args.max_segments)
     bit_rate, bit_rate_source = narration_bit_rate(document, args.audio_bitrate)
     config, backend_class, voice, language_settings = resolve_synthesis(args, document["language"])
     map_path = getattr(args, "pronunciation_map", None)
@@ -343,7 +349,8 @@ def run_synthesis(args) -> int:
     args.resolved_model = config
     args.model_path = args.model_path or Path(config["directory"])
     model_path = args.model_path.expanduser().resolve()
-    paths = synthesis_paths(input_path, args.output, config["name"], voice, args.max_segments is not None)
+    paths = synthesis_paths(input_path, None if getattr(args, "default_output", False) else args.output,
+                            config["name"], voice, args.max_segments is not None, document.get("source"))
     args.overwrite = check_outputs(paths, input_path, model_path, args.overwrite)
     segments = document["segments"][:args.max_segments]
     passages = group_passages(segments)
@@ -566,7 +573,9 @@ def run_synthesis(args) -> int:
                   "duration_seconds": position / sample_rate, "audio_path": str(paths[0]),
                   "processing": signature, "segments": records}
         temporary_json = temporary_path(paths[1])
-        temporary_json.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
+        from .output import millisecond_timestamps
+
+        temporary_json.write_text(json.dumps(millisecond_timestamps(report), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
                                   encoding="utf-8")
         publish(temporary_audio, paths[0], args.overwrite)
         publish(temporary_json, paths[1], args.overwrite)

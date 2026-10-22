@@ -25,6 +25,8 @@
     "mux": {
       "input": null,
       "audio": null,
+      "with-text": null,
+      "font": null,
       "output": null,
       "language": "en",
       "audio-stream": null,
@@ -32,7 +34,10 @@
       "verbose": false,
       "auto-install": null,
       "pause-on-error": "auto",
-      "config": null
+      "config": null,
+      "from": 0,
+      "to": null,
+      "sequence-length": null
     },
     "check-gpu": {
       "device-index": 0,
@@ -67,7 +72,10 @@
       "verbose": false,
       "auto-install": null,
       "pause-on-error": "auto",
-      "give-transcription-details": false
+      "give-transcription-details": false,
+      "from": 0,
+      "to": null,
+      "sequence-length": null
     },
     "translate": {
       "backend": null,
@@ -86,7 +94,10 @@
       "overwrite": null,
       "verbose": false,
       "auto-install": null,
-      "pause-on-error": "auto"
+      "pause-on-error": "auto",
+      "from": 0,
+      "to": null,
+      "sequence-length": null
     },
     "synthesize": {
       "list-backends": false,
@@ -113,7 +124,10 @@
       "overwrite": null,
       "verbose": false,
       "auto-install": null,
-      "pause-on-error": "auto"
+      "pause-on-error": "auto",
+      "from": 0,
+      "to": null,
+      "sequence-length": null
     },
     "prepare-speech": {
       "input": null,
@@ -144,7 +158,11 @@
       "translation-backend-option": null,
       "synthesis-backend-option": null,
       "device": null,
-      "transcription-device": null
+      "transcription-device": null,
+      "from": 0,
+      "to": null,
+      "sequence-length": null,
+      "translate-visual-text": "no"
     },
     "sync-srt-to-json": {
       "input": null,
@@ -199,7 +217,6 @@
       "glossary": null,
       "skip": [],
       "stop-after": "render",
-      "preview-seconds": null,
       "resume": true,
       "overwrite": null,
       "verbose": false,
@@ -207,7 +224,10 @@
       "pause-on-error": "auto",
       "config": null,
       "translated-audio": null,
-      "audio-stream": null
+      "audio-stream": null,
+      "from": 0,
+      "to": null,
+      "sequence-length": null
     }
   },
   "backends": {
@@ -942,6 +962,7 @@
     "retry_ocr_scale": 2.0,
     "max_ocr_retries_per_sample": 3,
     "max_geometry_drift": 2.0,
+    "family_builder": "static",
     "similar_frame_lookahead_seconds": 60.0,
     "similar_frame_minimum_frames": 60,
     "similar_frame_parent_position": 2,

@@ -128,6 +128,8 @@ def missing_packages(packages: dict) -> list[str]:
 def ensure_dependencies(args) -> None:
     selected = getattr(args, "resolved_model", {}).get("backend") or getattr(args, "backend", None)
     packages = operation_packages(args.command, selected, getattr(args, "config_path", None))
+    if args.command == "mux" and getattr(args, "with_text", None) is not None:
+        packages = {**packages, **operation_packages("translate-video-text", config_path=getattr(args, "config_path", None))}
     if args.command == "transcribe" and getattr(args, "multilingual_source", False) and not args.list_backend_options:
         packages = {**packages, "lingua-language-detector": ("lingua", "lingua-language-detector==2.1.1")}
     missing = missing_packages(packages)

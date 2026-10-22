@@ -41,6 +41,17 @@ def command_parsers(parser):
 
 
 def default_value(action, raw, key: str, command: str, config: dict):
+    if key in ("from", "to", "sequence-length", "video-translation-interval"):
+        from .time_range import time_argument
+
+        if raw is None and key in ("to", "sequence-length"):
+            return None
+        if type(raw) is bool or raw is None:
+            raise ValueError("Expected seconds or HH:MM:SS.")
+        value = time_argument(raw)
+        if key in ("sequence-length", "video-translation-interval") and value <= 0:
+            raise ValueError("Duration must be positive.")
+        return value
     if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction)):
         if type(raw) is not bool:
             raise ValueError("Expected a boolean.")
@@ -102,7 +113,7 @@ def default_value(action, raw, key: str, command: str, config: dict):
         raise ValueError("Speed must be in [0.5, 2].")
     if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length") and value < 0:
         raise ValueError("Expected a nonnegative number.")
-    if key in ("max-segments", "batch-size", "video-translation-interval", "preview-seconds", "ocr-threads") and value <= 0:
+    if key in ("max-segments", "batch-size", "video-translation-interval", "ocr-threads") and value <= 0:
         raise ValueError("Expected a positive integer.")
     backend_tasks = {"backend": command, "ocr-backend": "ocr", "transcription-backend": "transcribe", "translation-backend": "translate"}
     if key in backend_tasks and value not in config.get("backends", {}).get(backend_tasks[key], {}):

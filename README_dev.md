@@ -29,12 +29,78 @@ Keep downloaded weights, user media, generated outputs, `.venv/`, and `.tmp/`
 out of version control. Existing exclusions cover `models/`, `media/`, and
 `transcripts/`. Preserve user artifacts; do not commit unless requested.
 
+## Time ranges and optional pipeline visual text
+
+`artifact_naming.py` inserts effective ranges after the original media stem in
+default artifact names (`documentary.100,123-120.en.json`). Nonzero milliseconds
+use three comma-separated digits; whole seconds omit the fraction. Source metadata
+preserves original `path`, full `media_duration_seconds`, selected `duration_seconds`
+and absolute `time_range` start/end/duration with `is_partial` when known. This
+distinguishes an oversized full-input request from a partial extraction. Nested
+selections replace existing markers and compose original-media offsets. Explicit
+output names are not changed. Visual intermediates use this range instead of the
+old generic `.preview` marker; segment-count narration previews retain `.preview`
+after `.voices` and also record their effective range.
+
+Transcription decodes ranged input before resolving default paths, so final files
+and recovery journals use the actual audio end. Pipeline names depending on that
+duration are confirmed by their owning stages once resolved. Skipped transcription
+discovers the matching language/range using saved full-duration metadata. Completed
+transcripts retain their source range through translation and synthesis. No existing
+files or clip identities are migrated.
+
+`time_range.py` parses seconds/HH:MM:SS, validates mutually exclusive end/duration
+controls and rebases selected artifacts. `source.time_range` stores original-media
+start/end/duration; nested selections compose offsets. Transcription signatures
+include ranges, and standalone diarization crops original audio using this metadata.
+Translation/synthesis preserve complete intersecting segment text and IDs while
+clipping/rebasing timestamps; word alignment is cleared at clipped boundaries and
+rebased for fully included segments.
+Clip identities remain compatible because range selection does not alter speech identity.
+
+Time inputs, including the visual OCR sampling interval, accept `.` or `,`
+fractional separators and resolve to milliseconds. Artifact writers normalize
+numeric timeline seconds (including nested words, observations and timing reports)
+to three decimal places through `output.millisecond_timestamps`. Integers in legacy
+JSON remain whole seconds. PTS, sample counts, non-time metrics, backend configuration
+and internal recovery/cache signatures retain their original precision.
+
+`media_cut.py` makes accurate PyAV cuts using libx264/AAC; ordinary muxing retains
+packet copying. Ranged muxing reads the narration report offset, cuts source video
+and matching narration, stages temporary media, then atomically publishes the mux.
+Visual OCR and rendering use a selected local timeline and preserve frame PTS for review.
+Full-length visual rendering preserves the container timeline. Visual range identity
+and original media duration are persisted and checked before reusing artifacts.
+
+`run --translate-visual-text` accepts `no`, `extract`, `extract-and-integrate`.
+Both enabled modes extract and translate into the run target language. The latter
+renders a separate intermediate MP4 before final muxing. `preselected_video` avoids
+cropping that video twice; narration offsets still refer to original source media.
+Pipeline ranges belong to defaults.run and override transcription/visual/mux ranges;
+translation/synthesis ranges are explicitly cleared, including standalone defaults.
+Other visual configuration comes from defaults.translate-video-text. The old
+--preview-seconds CLI/default is replaced by --sequence-length.
+
+`mux --with-text PATH` delegates to `text_mux.py`. It validates a completed translated
+visual JSON against media identity and mux language, checks requested coverage, and
+clips/rebases a copy of its tracks for subrange rendering. Original review decisions
+and files are retained. It uses `visual_render.preflight_render`/`render_video` with
+the mux narration as translated_audio; no inference adapters or model setup run.
+Pillow is added to mux dependencies only when with-text is selected. The MP4 and
+adjacent render report are protected against all inputs and use existing atomic
+publication/overwrite behavior. Plain mux remains a packet-copy path for full inputs.
+The existing translate-video-text --translated-audio interface is retained.
+Pipeline visual integration rejects a simultaneous defaults.mux.with-text selection
+to prevent rendering twice.
+
 ## Architecture
 
 | Module | Responsibility |
 | --- | --- |
 | `cli.py`, `__main__.py` | Argument parsing, command dispatch, error/pause handling. Heavy imports are deferred. |
 | `pipeline.py` | Stage orchestration, runtime preflight, artifact selection, repeatable `--skip`. |
+| `artifact_naming.py` | Default filenames with effective original-media ranges and comma-separated milliseconds. |
+| `text_mux.py` | Assemble saved visual translations and narration through the shared renderer, with media/language/range checks. |
 | `models.py`, `config.json` | Model resolution, language-pair mapping, download consent, local file checks. |
 | `dependencies.py`, `runtime_setup.py`, `gpu.py` | Operation-specific packages, native runtime probes, GPU setup and process restart. |
 | `media.py` | Audio track inspection, PyAV decoding, mono 16 kHz resampling, source metadata. |
@@ -1442,6 +1508,27 @@ corner difference, 20% rectangle-count tolerance and the second matching sample
 as parent. The group is stored in `processing.visual_review.similar_frame_groups`
 and copied to translated JSON. `group-similar-frames` rebuilds these groups on an
 existing JSON with command-line overrides.
+
+`--family-builder` on both OCR and regrouping selects `static` (default) or
+`dynamic`, backed by `video-translation.family_builder`. Dynamic grouping compares
+consecutive samples, advances its reference after each match and stops at the
+first mismatch. `lookahead_seconds` is a hard cap from the first member in dynamic
+mode; the static minimum-sample extension remains unchanged. Each saved group's
+settings record its builder.
+
+`processing.visual_review.frame_similarity` also stores `family_builder`,
+`lookahead_seconds` and `text_source` (`original`/`corrected`); missing keys in older
+documents receive static/60/original defaults. The copy dialog saves these with
+its existing similarity settings. Dynamic similarity searches outwards from the
+selected reference. Batch copying advances through updated destination content,
+using sampled geometry for region matching even after layout copying. Automatic
+parent propagation follows adjacent child-region correspondences with the
+independent `child_track_matching` settings; only changed parent regions propagate.
+Earlier and later children form separate branches from the parent. Detached
+transactions, background saves and one-batch undo retain their existing behavior.
+`frames_for_transfer` exposes a current `corrected_text` aggregate beside immutable
+raw OCR summaries. Levenshtein uses the selected aggregate; exact-string region
+pairing continues to use original OCR.
 
 The review UIs hide child-only samples by default. Parent edits copy review/text/
 layout fields to geometrically paired child regions in the same undoable save;

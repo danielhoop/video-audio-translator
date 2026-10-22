@@ -66,7 +66,10 @@ class SimilarityTests(unittest.TestCase):
         data = fixture()
         before = frames_for_transfer(data)
         data["tracks"][0]["text"] = "An extensive manually corrected reading"
-        self.assertEqual(frames_for_transfer(data),before)
+        after = frames_for_transfer(data)
+        self.assertNotEqual(after[0]["corrected_text"], before[0]["corrected_text"])
+        self.assertEqual([{k: v for k, v in frame.items() if k != "corrected_text"} for frame in after],
+                         [{k: v for k, v in frame.items() if k != "corrected_text"} for frame in before])
 
     def test_precomputed_summaries_include_samples_without_a_saved_image(self):
         data = fixture()

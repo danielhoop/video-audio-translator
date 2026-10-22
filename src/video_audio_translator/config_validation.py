@@ -57,6 +57,15 @@ def validate_defaults(config: dict) -> None:
         if effective(command, "auto-speedup") and effective(command, timing) != "aligned":
             raise ValueError(f"defaults.{command}.auto-speedup requires aligned timing.")
     secondary = effective("translate-video-text","secondary-source-language")
+    from .time_range import requested_range, time_argument
+
+    for command in ("run", "transcribe", "translate", "synthesize", "mux", "translate-video-text"):
+        values = [effective(command, key) for key in ("from", "to", "sequence-length")]
+        values = [time_argument(value) if value is not None else None for value in values]
+        try:
+            requested_range(argparse.Namespace(range_from=values[0], range_to=values[1], sequence_length=values[2]))
+        except ValueError as error:
+            raise ValueError(f"defaults.{command}: {error}") from error
     if secondary is not None and normalize_language(secondary) == normalize_language(effective("translate-video-text","source-language")):
         raise ValueError("defaults.translate-video-text.secondary-source-language must differ from source-language.")
     from .pronunciation import load_pronunciation_map

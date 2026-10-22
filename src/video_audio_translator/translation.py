@@ -56,8 +56,11 @@ def load_transcript(path: Path) -> dict:
     return document
 
 
-def default_output(input_path: Path, source_language: str, target_language: str) -> Path:
+def default_output(input_path: Path, source_language: str, target_language: str, source=None) -> Path:
+    from .artifact_naming import range_stem
+
     stem = re.sub(r"\." + re.escape(source_language) + r"$", "", input_path.stem, flags=re.IGNORECASE)
+    stem = range_stem(stem, source)
     if source_language == target_language:
         return input_path.parent / f"{stem}.translated.{target_language}.json"
     return input_path.parent / f"{stem}.{target_language}.json"
@@ -158,6 +161,9 @@ def run_translation(args) -> int:
         raise ValueError("--target-language is required. Specify an output language, for example --target-language en.")
     input_path = args.input.expanduser().resolve()
     document = load_transcript(input_path)
+    from .time_range import select_document
+
+    document = select_document(document, args)
     from .models import model_config, normalize_language
 
     source_language = normalize_language(document["language"])
@@ -174,7 +180,7 @@ def run_translation(args) -> int:
     if args.model_path is None:
         args.model_path = Path(args.resolved_model["directory"])
     model_path = args.model_path.expanduser().resolve()
-    paths = output_paths((args.output or default_output(input_path, source_language, target_language)).expanduser().resolve())
+    paths = output_paths((args.output or default_output(input_path, source_language, target_language, document.get("source"))).expanduser().resolve())
     args.overwrite = check_outputs(paths, input_path, model_path, args.overwrite)
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be greater than zero.")
