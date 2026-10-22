@@ -1348,6 +1348,18 @@ explicit `reviewed: true` accepts the operator's corrections. Moving text,
 complex backgrounds, low estimated contrast and angled source lettering are
 informational notes that do not block rendering.
 
+Rendering defaults to `text_background_sampling: "grouped"` under
+`video-translation`. `--text-background-sampling single|grouped` overrides this
+for `translate-video-text` and `mux --with-text`. On each frame, connected
+overlaps of active rendered source bounding boxes share one style, estimated
+from all their polygon corners on the unmodified frame. Sampling pools corner
+colors before taking the channel-wise median, including the existing group-wide
+inside fallback when outside samples disagree. Isolated ordinary tracks retain
+their saved style; transferred regions retain per-frame sampling in both modes.
+Review previews use the same helper and configuration. Groups are rebuilt each
+frame; there is no temporal color smoothing. Render reports record the selected
+mode as `text_background_sampling`.
+
 Color estimation samples deterministic patches outside four polygon corners,
 offset according to text height, clamps to frame bounds, quantizes colors and
 compares per-patch modes/variation. Disagreement triggers inside fallback.

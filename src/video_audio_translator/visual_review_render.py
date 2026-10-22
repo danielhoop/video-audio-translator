@@ -62,7 +62,7 @@ class FinalTextPreview:
             self._start()
 
     def _render(self, image, tracks, dimensions, settings, frame_name, timestamp):
-        from .visual_render import resolve_font, make_patch, track_render_reason, check_patch_overlap, frame_sampled_track
+        from .visual_render import resolve_font, make_patch, track_render_reason, check_patch_overlap, frame_sampled_tracks
         from .visual_review import frame_references
 
         font = resolve_font(SimpleNamespace(font=None), settings)
@@ -70,16 +70,12 @@ class FinalTextPreview:
         # Construct text in export coordinates, then scale only the overlay to
         # the saved sample. Leave all original pixels outside patches intact.
         skipped = []
-        pixels = None
-        if any(track.get("sample_background") for track in tracks):
-            import numpy as np
-            pixels = np.asarray(image)
-        for track in tracks:
-            active = (track["start"] <= timestamp < track["end"] if timestamp is not None else
-                      frame_name in frame_references(track))
-            if not active or track_render_reason(track):
-                continue
-            track = frame_sampled_track(track, image, dimensions, settings, pixels=pixels)
+        active_tracks = [track for track in tracks if not track_render_reason(track) and (
+            track["start"] <= timestamp < track["end"] if timestamp is not None else
+            frame_name in frame_references(track))]
+        sampled_tracks = frame_sampled_tracks(active_tracks, image, dimensions, settings)
+        for original in active_tracks:
+            track = sampled_tracks[original["id"]]
             keys = ("id", "translated_text", "bbox", "rotation", "line_count", "style")
             key = json.dumps([dimensions, font, settings, {k: track.get(k) for k in keys}], sort_keys=True)
             try:

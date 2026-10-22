@@ -121,6 +121,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--translation-device", choices=["cpu", "cuda"], default="cpu")
     visual.add_argument("--batch-size", type=int, default=4)
     visual.add_argument("--font", type=Path, help="TrueType/OpenType font; choose one covering the target alphabet.")
+    visual.add_argument("--text-background-sampling", choices=["single", "grouped"],
+                        help="Sample overlapping text backgrounds together per frame (grouped) or independently (single); default: grouped.")
     visual.add_argument("--glossary", type=Path, help="JSON object of exact OCR text corrections; values are source-language text.")
     visual.add_argument("--skip", action="append", choices=["ocr", "translate", "render"], default=[], metavar="STAGE")
     visual.add_argument("--stop-after", choices=["ocr", "translate", "render"], default="render")
@@ -180,6 +182,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     mux.add_argument("--with-text", type=Path,
                      help="Render an existing translated visual JSON while replacing audio; no OCR or translation.")
     mux.add_argument("--font", type=Path, help="Font for --with-text; default from visual rendering configuration.")
+    mux.add_argument("--text-background-sampling", choices=["single", "grouped"],
+                     help="Background sampling for --with-text: single or grouped per frame (default: grouped).")
     mux.add_argument("--output", type=Path, help="MP4 path; default: <audio-folder>/<video-stem>.<language>.mp4")
     mux.add_argument("--language", default="en", help="Narration language (default: en).")
     mux.add_argument("--audio-stream", type=int,

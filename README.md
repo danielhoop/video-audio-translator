@@ -801,6 +801,7 @@ This assembly step performs no OCR, translation or speech synthesis.
 | `--audio PATH` | Replacement AAC audio in M4A, normally produced by `synthesize`. | Required |
 | `--with-text PATH` | Prepared translated visual JSON to render while replacing audio. Must match the input video and `--language`. Writes an adjacent `.render.json` report. | None |
 | `--font PATH` | Font for visual text when using `--with-text`. | Visual rendering configuration, then system font |
+| `--text-background-sampling single\|grouped` | Sample overlapping rendered text backgrounds together on each frame, or independently with `single`. Used with `--with-text`. | `grouped` |
 | `--output PATH` | Final MP4 path. | `<audio-folder>/<original-video-stem>.<language>.mp4` |
 | `--language CODE` | Narration language, used for the audio track tag and default filename. | `en` |
 | `--config PATH` | Application configuration JSON. | Packaged `config.json` |
@@ -898,6 +899,7 @@ distribution alongside one already used for synthesis.
 | `--translation-device cpu\|cuda` | Text translation hardware. | `cpu` |
 | `--batch-size N` | Maximum translation batch size. | `4` |
 | `--font PATH` | Font with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
+| `--text-background-sampling single\|grouped` | Share one median background across all corners of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
 | `--glossary PATH` | UTF-8 JSON object mapping exact recognized blocks to accepted source-language corrections. | None |
 | `--skip STAGE` | Reuse saved artifacts; repeat for `ocr`, `translate`, `render`. Skipped backends are not initialized. | None |
 | `--stop-after STAGE` | Stop after `ocr`, `translate`, or `render`. | `render` |

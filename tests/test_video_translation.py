@@ -415,6 +415,31 @@ class MediaTests(unittest.TestCase):
         report = json.loads(destination.with_suffix(".render.json").read_text())
         self.assertEqual(report["tracks"][0]["background_sampling"], "per-frame")
 
+    def test_grouped_renderer_samples_only_simultaneous_overlaps(self):
+        from video_audio_translator.visual_render import preflight_render, render_video
+        self.create_media(audio_tracks=0)
+        document = self.document()
+        track = document["tracks"][0]
+        track.update(end=4)
+        track["style"]["background"] = [255, 0, 0]
+        other = copy.deepcopy(track)
+        other.update(id="overlapping", start=2, end=3)
+        document["tracks"].append(other)
+        preflight_render(self.args, self.media, DEFAULTS)
+        for mode in ("grouped", "single"):
+            self.args.text_background_sampling = mode
+            destination = self.root / f"{mode}.mp4"
+            render_video(self.args, self.media, destination, document, DEFAULTS)
+            with av.open(str(destination)) as container:
+                images = [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
+            for index in (10, 90):
+                self.assertGreater(int(images[index][57, 31, 0]), 220)
+                self.assertLess(int(images[index][57, 31, 1]), 30)
+            expected = [25, 25, 25] if mode == "grouped" else [255, 0, 0]
+            self.assertTrue(np.all(np.abs(images[60][57, 31].astype(int) - expected) < 35))
+            report = json.loads(destination.with_suffix(".render.json").read_text())
+            self.assertEqual(report["text_background_sampling"], mode)
+
     def test_render_only_does_not_initialize_ocr_or_translation(self):
         self.create_media(audio_tracks=0)
         document = self.document()

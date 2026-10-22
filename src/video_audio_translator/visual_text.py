@@ -23,6 +23,7 @@ DEFAULTS = {
     "similar_frame_parent_position": 2, "similar_frame_position_percent": 3.0,
     "similar_frame_count_percent": 20.0,
     "family_builder": "static",
+    "text_background_sampling": "grouped",
 }
 
 
@@ -30,6 +31,8 @@ def settings_from_config(config, *, ocr_review_confidence=None):
     settings = {**DEFAULTS, **config.get("video-translation", {})}
     if settings["family_builder"] not in ("static", "dynamic"):
         raise ValueError("video-translation.family_builder must be static or dynamic.")
+    if settings["text_background_sampling"] not in ("single", "grouped"):
+        raise ValueError("video-translation.text_background_sampling must be single or grouped.")
     if ocr_review_confidence is not None:
         settings["ocr_review_confidence"] = ocr_review_confidence
     for key, value in settings.items():
@@ -251,35 +254,39 @@ def readable_colors(background, palette, minimum):
     return list(background), list(foreground), contrast(background, foreground), fallback
 
 
-def estimate_background(image, polygon, settings, *, pixels=None):
+def estimate_background(image, polygon, settings, *, pixels=None, polygons=None):
     """Deterministic patches outside polygon corners, then inside if inconsistent."""
     import numpy as np
 
     if pixels is None:
         pixels = np.asarray(image.convert("RGB"))
-    points = np.array(polygon, dtype=float)
-    center = points.mean(axis=0)
-    height = max(1, (np.linalg.norm(points[3]-points[0]) + np.linalg.norm(points[2]-points[1]))/2)
-    offset = max(2, height * settings["background_offset"])
-    radius = max(1, round(height * settings["background_patch"] / 2))
+    regions = []
+    for region in polygons if polygons is not None else [polygon]:
+        points = np.array(region, dtype=float)
+        center = points.mean(axis=0)
+        height = max(1, (np.linalg.norm(points[3]-points[0]) + np.linalg.norm(points[2]-points[1]))/2)
+        offset = max(2, height * settings["background_offset"])
+        radius = max(1, round(height * settings["background_patch"] / 2))
+        regions.append((points, center, offset, radius))
 
     def patches(direction):
         results = []
-        for point in points:
-            vector = point - center
-            vector /= max(1, np.linalg.norm(vector))
-            # Whole patch is outside, rather than straddling the polygon corner.
-            x, y = np.rint(point + direction * vector * (offset + radius)).astype(int)
-            x0, x1 = max(0, x-radius), min(image.width, x+radius+1)
-            y0, y1 = max(0, y-radius), min(image.height, y+radius+1)
-            if x0 >= x1 or y0 >= y1:
-                continue
-            patch = pixels[y0:y1, x0:x1].reshape(-1, 3)
-            patch = patch[np.linspace(0, len(patch)-1, min(25, len(patch)), dtype=int)]
-            bins = patch.astype(int) // settings["color_bin_size"]
-            dominant = Counter(map(tuple, bins)).most_common(1)[0][0]
-            selected = patch[np.all(bins == dominant, axis=1)]
-            results.append((np.median(selected, axis=0), len(selected)/len(patch)))
+        for points, center, offset, radius in regions:
+            for point in points:
+                vector = point - center
+                vector /= max(1, np.linalg.norm(vector))
+                # Whole patch is outside, rather than straddling the polygon corner.
+                x, y = np.rint(point + direction * vector * (offset + radius)).astype(int)
+                x0, x1 = max(0, x-radius), min(image.width, x+radius+1)
+                y0, y1 = max(0, y-radius), min(image.height, y+radius+1)
+                if x0 >= x1 or y0 >= y1:
+                    continue
+                patch = pixels[y0:y1, x0:x1].reshape(-1, 3)
+                patch = patch[np.linspace(0, len(patch)-1, min(25, len(patch)), dtype=int)]
+                bins = patch.astype(int) // settings["color_bin_size"]
+                dominant = Counter(map(tuple, bins)).most_common(1)[0][0]
+                selected = patch[np.all(bins == dominant, axis=1)]
+                results.append((np.median(selected, axis=0), len(selected)/len(patch)))
         return results
 
     def summarize(results):

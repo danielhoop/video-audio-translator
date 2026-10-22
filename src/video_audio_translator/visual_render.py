@@ -220,6 +220,46 @@ def frame_sampled_track(track, image, dimensions, settings, *, pixels=None):
     return dict(track, style=style)
 
 
+def frame_sampled_tracks(tracks, image, dimensions, settings, *, pixels=None):
+    """Share corner estimates within connected overlaps on this original frame.
+
+    Callers supply only the tracks actually rendered on the current frame.
+    Ordinary isolated tracks retain their saved style; transferred tracks keep
+    their existing per-frame sampling even in single mode.
+    """
+    from .visual_text import estimate_background
+
+    grouped = settings.get("text_background_sampling", "grouped") == "grouped"
+    groups = []
+    for track in tracks:
+        box = track["bbox"]
+        touching = [group for group in groups if any(
+            min(box[2], other["bbox"][2]) > max(box[0], other["bbox"][0]) and
+            min(box[3], other["bbox"][3]) > max(box[1], other["bbox"][1])
+            for other in group)] if grouped else []
+        merged = [track]
+        for group in touching:
+            merged.extend(group)
+            groups.remove(group)
+        groups.append(merged)
+    if pixels is None and any(len(group) > 1 or group[0].get("sample_background") for group in groups):
+        import numpy as np
+        # All estimates use original pixels, before callers draw any overlays.
+        pixels = np.asarray(image.convert("RGB"))
+    sampled = {}
+    sx, sy = image.width / dimensions[0], image.height / dimensions[1]
+    for group in groups:
+        if len(group) == 1:
+            track = group[0]
+            sampled[track["id"]] = frame_sampled_track(track, image, dimensions, settings, pixels=pixels)
+            continue
+        polygons = [[[x * sx, y * sy] for x, y in track["polygon"]] for track in group]
+        style = estimate_background(image, polygons[0], settings, pixels=pixels, polygons=polygons)
+        for track in group:
+            sampled[track["id"]] = dict(track, style=style)
+    return sampled
+
+
 def track_render_reason(track):
     """Why a track must retain its original pixels, shared with review previews."""
     if not track["enabled"]:
@@ -279,6 +319,10 @@ def patch_render_intervals(track, layout, tracks):
 def render_video(args, media, destination, document, settings):
     import av
     from .video_translation import stage_json
+
+    settings = dict(settings)
+    mode = getattr(args, "text_background_sampling", None) or settings.get("text_background_sampling", "grouped")
+    settings["text_background_sampling"] = mode
 
     report_path = destination.with_suffix(".render.json")
     entries, report_tracks = [], []
@@ -369,7 +413,7 @@ def render_video(args, media, destination, document, settings):
             def video_packets():
                 nonlocal count, last_elapsed
                 next_entry, active = 0, []
-                dynamic_tracks = {track["id"]: track for track in document["tracks"] if track.get("sample_background")}
+                render_tracks = {track["id"]: track for track in document["tracks"]}
                 dynamic_patches = OrderedDict()
                 dynamic_bytes = 0
                 for frame in video.decode(source):
@@ -389,14 +433,11 @@ def render_video(args, media, destination, document, settings):
                         next_entry += 1
                     if active:
                         image = frame.to_image()
-                        pixels = None
-                        if any(entry[4] in dynamic_tracks for entry in active):
-                            import numpy as np
-                            # Sample once from the original frame, before any overlays.
-                            pixels = np.asarray(image)
+                        sampled_tracks = frame_sampled_tracks(
+                            [render_tracks[entry[4]] for entry in active], image, dimensions, settings)
                         for _, _, patch, position, identifier in active:
-                            if identifier in dynamic_tracks:
-                                sampled = frame_sampled_track(dynamic_tracks[identifier], image, dimensions, settings, pixels=pixels)
+                            sampled = sampled_tracks[identifier]
+                            if sampled is not render_tracks[identifier]:
                                 style = sampled["style"]
                                 key = (identifier, tuple(style["background"]), tuple(style["foreground"]))
                                 if key not in dynamic_patches:
@@ -457,6 +498,7 @@ def render_video(args, media, destination, document, settings):
         report_temporary = stage_json(report_path, {
             "schema_version": "1.0", "kind": "visual-render", "source": document["source"],
             "target_language": args.target_language,
+            "text_background_sampling": mode,
             "video": str(destination), "frames": count, "font": str(args.resolved_visual_font),
             "translated_audio": str(args.translated_audio) if args.translated_audio else None,
             "tracks": report_tracks})

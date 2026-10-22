@@ -71,6 +71,18 @@ class PreviewRenderTests(unittest.TestCase):
         image, _ = self.render([self.data["tracks"][0]], timestamp=2)
         self.assertEqual(image.tobytes(), self.image.tobytes())
 
+    def test_overlapping_preview_shares_background_only_while_both_are_active(self):
+        track = dict(self.data["tracks"][0], end=3)
+        other = dict(track, id="overlap", start=1, end=2)
+        for timestamp, expected in ((0, (0, 0, 0)), (1, (255, 255, 255)), (2, (0, 0, 0))):
+            image, note = self.render([track, other], timestamp=timestamp)
+            self.assertNotIn("Unrendered", note)
+            self.assertEqual(image.getpixel((10, 20)), expected)
+        # Excluded regions must not change an otherwise isolated track's color.
+        other["enabled"] = False
+        image, _ = self.render([track, other], timestamp=1)
+        self.assertEqual(image.getpixel((10, 20)), (0, 0, 0))
+
     def test_retained_outdated_translation_is_rendered_without_clearing_its_flag(self):
         track = dict(self.data["tracks"][0], translation_outdated=True, translation_status="needs-translation")
         expected, _ = self.render([self.data["tracks"][0]])
