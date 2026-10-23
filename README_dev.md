@@ -29,6 +29,77 @@ Keep downloaded weights, user media, generated outputs, `.venv/`, and `.tmp/`
 out of version control. Existing exclusions cover `models/`, `media/`, and
 `transcripts/`. Preserve user artifacts; do not commit unless requested.
 
+## Separate desktop launcher
+
+Root `start_gui.bat` and `start_gui.sh` locate Python 3.11–3.13 or reuse the local
+environment and invoke the standard-library-only `start_gui.py` bootstrap. It
+creates `.venv` if needed, re-enters that interpreter, checks Tk, and checks
+installed distribution versions against pyproject base/build/non-GPU extra
+requirements. Missing requirements and their transitive dependencies are installed
+with the environment's pip; the project is registered editable without dependency
+resolution/build isolation after build tools are present. An editable install
+pointing at another checkout is repaired. Complete environments launch offline
+without pip calls. The bootstrap forwards GUI arguments and fixes cwd to the
+project root, without activating a shell environment. Native GPU runtimes/models
+retain normal operation-specific setup. `test_start_gui.py` verifies setup failure,
+missing-package installation, environment reuse and the offline launch path using
+mocks, without installing packages or starting inference.
+
+`python -m video_audio_translator.gui` and the `video-audio-translator-gui`
+GUI script launch a separate Tk application. The existing CLI entry points and
+visual review implementation are unchanged. `review-video-text` is handed to
+the existing CLI, which opens the existing review GUI in the child process.
+
+`gui_commands.py` reads argparse actions from `cli.build_parser`, including
+validated configuration defaults. It centralizes argparse introspection, wizard
+page ownership, literal argv construction, and shell-specific display quoting.
+Blank fields omit flags to preserve defaults and pipeline inheritance. Repeated
+fields use one value per line; explicit append values replace configured lists
+through the CLI's existing invocation-aware default handling. The preview is
+for copying only; execution always uses a list of argv with `shell=False`.
+Validation parses arguments without inference, dependency setup or downloads;
+the CLI remains authoritative for semantic/runtime checks.
+
+`gui_discovery.py` scans in a worker, excluding environments/models/cache trees,
+directory symlinks and symlink files. Each scan is capped at 12,000 visited files;
+JSON classification reads at most 32 MiB per file. Source/translated transcript,
+visual-text and narration-report metadata distinguish otherwise similar JSONs.
+Oversized/invalid/unknown JSON is omitted from suggestions but can be selected
+manually. Ranking uses the chosen file, source metadata, generated-folder naming,
+and target language. Only input fields may receive automatic suggestions; output
+and reused-artifact fields require explicit selection. A scan generation ID and
+cancellation event discard obsolete results. Tk widgets are updated on Tk's thread.
+
+`gui_process.py` runs the active environment's Python with unbuffered UTF-8 output,
+stdin disconnected, and stdout/stderr merged. A bounded event queue transfers
+output to Tk. Optional logs are exclusively created and flushed while streaming;
+an existing path fails before spawning a child. Windows uses a hidden child and
+`taskkill /T` for cancellation (including runtime-setup restart children); POSIX
+uses a new process group, TERM followed by KILL if needed. GUI close waits for
+active jobs to stop. Output windows bound visible history to about 15,000 lines;
+the disk log retains full output. Installation/overwrite consent is expressed
+through the existing explicit CLI options, since a pipe is not an interactive
+terminal. GUI-only help needs no model setup.
+
+Launcher checks, including all forms and wizard navigation with a withdrawn Tk
+root, run with `python -m unittest discover -s tests -p test_gui.py -v`. Tests also
+exercise actual CLI configuration validation, merged output/logging, cancellation,
+configuration inheritance and the existing review-GUI command handoff. They do
+not perform speech inference or manipulate a user's existing review session.
+
+`gui_history.py` stores started GUI calls under per-user LocalAppData on Windows
+or XDG state on Linux (default `~/.local/state`). A lock serializes appends to
+plain command-history text and a JSONL companion containing exact argv, UTC start
+time and cwd. Files use owner-only creation modes on POSIX. Newlines are escaped
+in the readable text; JSONL preserves their exact values. History is written only
+after successful process creation; history I/O failures warn without aborting the
+operation. The list shows the latest 1,000 entries and tolerates invalid/truncated
+records. Loading reconstructs explicit form values from argv without executing
+shell strings, reusing the recorded cwd/config and current interpreter. It
+restores BooleanOptionalAction values, repeats and wizard skips; log paths are
+not reused, and loading suppresses automatic input replacement. Current CLI/config
+defaults remain authoritative for flags omitted in the original call.
+
 ## Time ranges and optional pipeline visual text
 
 `artifact_naming.py` inserts effective ranges after the original media stem in

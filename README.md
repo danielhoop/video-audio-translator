@@ -8,6 +8,96 @@ audio contains narration only; music and ambience mixed into the replaced track
 are not recreated. Other original audio tracks are preserved in the final video.
 For architecture and contributor information, see [README_dev.md](README_dev.md).
 
+## Desktop GUI
+
+**Easy start:** on Windows, double-click **`start_gui.bat`** in the main project
+folder. On Linux/macOS, run **`start_gui.sh`** in a terminal (file managers may offer
+**Run in Terminal**). These launchers create/reuse `.venv`, install missing Python
+libraries, and open the separate GUI. No environment activation is needed. First
+setup needs Internet access and can download large speech/translation libraries;
+later launches skip pip when the installation is complete. Python 3.11–3.13 with
+Tk and venv support must already be installed. Setup errors remain visible.
+
+The launchers install the project's non-GPU optional libraries, including visual
+review, translation and all configured speech-engine families. Models and
+device-specific CUDA runtime setup still use the CLI's existing operation setup;
+select `--auto-install=true` in the GUI when needed. System packages such as Tk,
+Python itself and GPU drivers are not installed by pip. Linux users may need
+their distribution's `python3-tk` and `python3-venv` packages.
+
+You can also start the GUI from an activated environment with:
+
+```powershell
+python -m video_audio_translator.gui
+```
+
+After installing the package, you can also use `video-audio-translator-gui`
+(reinstall with `python -m pip install -e .` to register this new entry point).
+Tk is included with standard Windows Python installations; Linux distributions
+may require their Python Tk package. The launcher adds no third-party dependencies.
+
+Choose a **file** or **folder**, then **Run complete translation pipeline** or an
+individual subcommand. All other commands appear in CLI order. A folder is a
+search scope: each launch processes one selected input, rather than a batch.
+Search includes subfolders and skips model, environment, Git and clip-cache
+directories. Suggestions identify transcript/translation JSON, visual-text JSON,
+subtitles and narration, prioritizing related source metadata and names such as
+`<stem>_generated/<stem>.<language>.json` and `<stem>.<language>.voices.m4a`.
+Use the editable input dropdown, **Suggestions…**, or **Browse…** to choose a file.
+Outputs are not filled with existing artifacts automatically.
+
+The pipeline wizard visits general settings and each pipeline stage. **Skip this
+step** generates the matching `--skip` argument. When reusing completed stages,
+choose existing source JSON in **Transcription output**, target JSON in
+**Output**, or narration in **Speech output** using **Suggestions…**. Optional
+speech preparation needs a pronunciation map; visual-text processing needs
+`extract` or `extract-and-integrate`. The CLI still applies its automatic skips
+for audio-only inputs and previews. The **review-video-text** command opens the
+existing visual review GUI; all review/editing actions take place in that window.
+
+Blank parameter fields inherit CLI/configuration defaults, shown below each
+field. Repeated parameters accept **one value per line**, without shell quoting.
+The execution context selects the working directory (used for relative model and
+argument paths) and optional configuration. If you change `--config` within a
+form, click **Reload config defaults** to refresh the displayed default hints.
+The exact command updates while editing and remains visible on the final review
+page. **Copy command** produces a PowerShell command on Windows and a POSIX shell
+command elsewhere; run it from the displayed working directory.
+
+**Start command** invokes the CLI as a child process and opens an additional
+window with its merged output, completion/exit status, **Copy output**, and
+**Stop command**. Optionally choose a **new log filename** on the review page to
+record the complete CLI output; existing logs are protected. The live window
+retains a bounded recent history. The GUI runs the CLI noninteractively: explicitly
+set `--auto-install=true` to authorize missing dependencies/model downloads and
+`--overwrite=true` to replace outputs. Without those settings, the CLI may stop
+with instructions instead of asking terminal questions. Stopping a command keeps
+already completed files and resumable caches; incomplete final outputs follow
+the CLI's existing staged-publication rules.
+
+**Command history…** lists previously started operations, newest first. Select a
+call and choose **Load settings** (or double-click it) to restore its command,
+parameters, skipped stages, configuration path and working directory into an
+editable form/wizard. It does not execute until you review and start it. The CLI
+runs with the current environment's Python; blank fields still inherit the current
+configuration defaults. Log destinations are not reused automatically.
+
+History is stored outside your media/project folders, in
+`%LOCALAPPDATA%\VideoAudioTranslator` on Windows (falling back to `%APPDATA%`),
+or `$XDG_STATE_HOME/video-audio-translator` on Linux, defaulting to
+`~/.local/state/video-audio-translator`. `command-history.txt` stores one CLI
+command per line; `command-history.jsonl` retains exact arguments and execution
+context for loading. These files stay local and include supplied paths and option
+values. The history window shows their location. Inference failures still leave
+the started call in history; failures to start a process do not.
+
+To start with a search scope or a different execution context:
+
+```powershell
+python -m video_audio_translator.gui "media/documentary.mp4"
+python -m video_audio_translator.gui "media" --config "src/video_audio_translator/config.json" --working-directory "."
+```
+
 ## Current default models
 
 | Purpose | Current default |

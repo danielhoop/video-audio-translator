@@ -30,6 +30,9 @@ gpu = [
 [project.scripts]
 video-audio-translator = "video_audio_translator.cli:main"
 
+[project.gui-scripts]
+video-audio-translator-gui = "video_audio_translator.gui:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
