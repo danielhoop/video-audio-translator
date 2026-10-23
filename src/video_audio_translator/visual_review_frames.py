@@ -1,0 +1,77 @@
+"""Save selected review pictures after OCR family membership is known."""
+
+from .visual_profiling import measured
+
+
+def review_frame_mode(document):
+    """Older documents retain disk-first review behavior."""
+    return document.get("processing", {}).get("ocr_save_review_frames", "all")
+
+
+def review_frame_path(session, frame):
+    """Look up referenced JPEGs only when the recorded policy is all."""
+    from pathlib import Path
+
+    if review_frame_mode(session.document) != "all" or not frame.get("image"):
+        return None
+    candidates = [session.review_directory / frame["name"]]
+    path = Path(frame["image"])
+    candidates.extend((path, session.path.parent / path))
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def load_frame_thumbnail(session, frame):
+    """Load saved or source-video pictures off Tk's thread."""
+    from .visual_transfer_ui import frame_image
+
+    image = frame_image(session, frame)
+    image.thumbnail((90, 55))
+    return image
+
+
+def save_parent_review_frames(document, media, directory):
+    """Decode parents and ungrouped samples without writing child pictures."""
+    import av
+    from PIL import ImageDraw
+
+    groups = document.get("processing", {}).get("visual_review", {}).get("similar_frame_groups", [])
+    children = {name for group in groups for name in group.get("child_frames", [])}
+    records = document.get("frame_ocr", {}).get("frames", [])
+    selected = {record["pts"]: record for record in records if record["id"] + ".jpg" not in children}
+    if not selected:
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    regions = {}
+    for track in document["tracks"]:
+        for observation in track.get("observations", []):
+            if observation.get("pts") in selected:
+                regions.setdefault(observation["pts"], []).append((track, observation))
+    paths = {}
+    with av.open(str(media)) as container:
+        for frame in container.decode(container.streams.video[0]):
+            record = selected.get(frame.pts)
+            if record is None:
+                continue
+            image = measured("frame_to_image", frame.to_image)
+            draw = ImageDraw.Draw(image)
+            for track, observation in regions.get(frame.pts, []):
+                box = observation.get("bbox", track["bbox"])
+                color = "gray" if track.get("automatic_discard") else "red" if track["review_reasons"] else "lime"
+                draw.rectangle(box, outline=color, width=2)
+                draw.text((box[0], max(0, box[1]-14)), track["id"], fill="red")
+            image.thumbnail((1280, 1280))
+            path = directory / (record["id"] + ".jpg")
+            measured("save_context", image.save, path)
+            paths[frame.pts] = str(path)
+            if len(paths) == len(selected):
+                break
+    if len(paths) != len(selected):
+        raise ValueError("Could not decode all selected parent review frames from the source video.")
+    for record in records:
+        record["image"] = paths.get(record["pts"])
+    for track in document["tracks"]:
+        initial = track.get("review_frame", {})
+        initial["image"] = paths.get(initial.get("pts"))
+        track["review_image"] = initial["image"]
+        for observation in track.get("observations", []):
+            observation["sample_image"] = paths.get(observation.get("pts"))

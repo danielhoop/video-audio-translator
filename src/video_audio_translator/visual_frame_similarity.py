@@ -5,7 +5,7 @@ import math
 
 def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
                          parent_position=2, position_percent=3.0, count_percent=20.0,
-                         family_builder="static", range_from=0.0, range_to=None,
+                         family_builder="dynamic", range_from=0.0, range_to=None,
                          sequence_length=None):
     """Greedily group following rectangle-matching samples into disjoint groups."""
     values = (lookahead_seconds, position_percent, count_percent)

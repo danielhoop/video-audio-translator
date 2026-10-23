@@ -17,7 +17,7 @@ class ReviewTranslations:
         completed = 0
         for track in document["tracks"]:
             request = track.get("_translation_request")
-            if not request:
+            if not request or track.get("copy_backup", False):
                 tracks.append(track)
                 continue
             completed += 1

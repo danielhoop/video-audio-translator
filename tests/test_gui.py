@@ -11,13 +11,37 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from video_audio_translator.gui_commands import (PIPELINE_STEPS, actions, command_arguments,
-    display_command, parsers, pipeline_page, process_command, validate_arguments, values_from_arguments)
+    display_command, parsers, path_role, pipeline_page, process_command, validate_arguments, values_from_arguments)
 from video_audio_translator.gui_discovery import classify, discover, suggestions
 from video_audio_translator.gui_history import history_directory, read_history, record_call
 from video_audio_translator.gui_process import CommandProcess
 
 
 class CommandTests(unittest.TestCase):
+    def test_cmd_display_uses_double_quotes_and_no_powershell_prefix(self):
+        argv = ["C:/Program Files/Python/python.exe", "--input=O'Brien & Grüezi.mp4", "--from=1006"]
+        self.assertEqual(display_command(argv, shell="cmd"),
+                         '\"C:/Program Files/Python/python.exe\" \"--input=O\'Brien & Grüezi.mp4\" \"--from=1006\"')
+        self.assertTrue(display_command(argv, shell="powershell").startswith("& '"))
+
+    def test_mirror_dependencies_are_explained_before_launch(self):
+        for option in ("--mirror-attributes", "--mirror-added-deleted-regions"):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "For normal video processing, clear"):
+                validate_arguments(["translate-video-text", "--input=movie.mp4", option])
+        with self.assertRaisesRegex(ValueError, "also requires --mirror-attributes"):
+            validate_arguments(["translate-video-text", "--input=source.json", "--output=destination.json",
+                                "--mirror-back", "--mirror-added-deleted-regions"])
+        namespace = validate_arguments(["translate-video-text", "--input=source.json", "--output=destination.json",
+                                        "--mirror-back", "--mirror-attributes", "--mirror-added-deleted-regions"])
+        self.assertTrue(namespace.mirror_added_deleted_regions)
+
+    def test_output_fields_never_discover_existing_files(self):
+        for command, parser in parsers().items():
+            for action in actions(parser):
+                if action.type is Path and (action.dest == "output" or action.dest.endswith("_output")):
+                    with self.subTest(command=command, field=action.dest):
+                        self.assertIsNone(path_role(command, action))
+
     def test_literal_repeated_values_boolean_aliases_and_unicode(self):
         parser = parsers()["transcribe"]
         values = {"input": "C:/O'Brien/My video & text.mp4", "language": "de", "vad": "false",
@@ -76,6 +100,18 @@ class CommandTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_large_visual_json_is_discovered_without_filename_timestamp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "movie.visual.de.json"
+            with path.open("w", encoding="utf-8") as handle:
+                json.dump({"kind": "visual-text", "stage": "ocr", "tracks": []}, handle)
+                # Real visual review files can exceed the former 32 MiB cutoff.
+                for _ in range(33):
+                    handle.write(" " * (1024 * 1024))
+            inventory = discover(root)
+            self.assertEqual([item.path for item in suggestions(inventory, "visual", root)], [path])
+
     def test_classification_ranking_nested_generated_folder_and_exclusions(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -205,7 +241,216 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.collect(runner, timeout=25)[-1], ("exit", 0))
 
 
+class SettingsTests(unittest.TestCase):
+    def test_default_project_folder_saved_selection_and_explicit_override(self):
+        from video_audio_translator.gui_settings import working_directory, save_working_directory
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            state = base / "state"
+            media = base / "media"
+            self.assertEqual(working_directory(base=base, directory=state), base)
+            media.mkdir()
+            self.assertEqual(working_directory(base=base, directory=state), base)
+            selected = base / "Grüezi & files"
+            selected.mkdir()
+            save_working_directory(selected, directory=state)
+            self.assertEqual(working_directory(base=base, directory=state), selected)
+            self.assertEqual(working_directory(media, base=base, directory=state), media)
+            save_working_directory(base / "unfinished-edit", directory=state)
+            self.assertEqual(working_directory(base=base, directory=state), selected)
+            selected.rmdir()
+            self.assertEqual(working_directory(base=base, directory=state), base)
+            (state / "gui-settings.json").write_text("invalid JSON", encoding="utf-8")
+            self.assertEqual(working_directory(base=base, directory=state), base)
+
+    def test_working_directory_requires_only_venv_for_advisory_check(self):
+        from video_audio_translator.gui_settings import working_directory_warning
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            message = working_directory_warning(root)
+            for name in ("probably", ".venv", "models", "src", "config.json"):
+                self.assertIn(name, message)
+            (root / ".venv").mkdir()
+            self.assertEqual(working_directory_warning(root), "")
+
+
 class TkSmokeTests(unittest.TestCase):
+    def test_scrolling_over_dropdowns_does_not_change_command(self):
+        import tkinter as tk
+        from video_audio_translator.gui import Launcher
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+        root.withdraw()
+        app = None
+        try:
+            app = Launcher(root, SimpleNamespace(path=None, config=None, working_directory=Path.cwd()))
+            app.open_command("translate-video-text")
+            form = app.forms[-1]
+            form.variables["input"].set("documentary.mp4")
+            form.fields["input"][1].configure(values=("documentary.mp4", "unwanted.mp4"))
+            root.update_idletasks()
+            before = form.arguments()
+            for name in ("mirror_added_deleted_regions", "input", "translation_device"):
+                widget = form.fields[name][1]
+                for event, kwargs in (("<MouseWheel>", {"delta": -120}),
+                                      ("<MouseWheel>", {"delta": 120}),
+                                      ("<Button-4>", {}), ("<Button-5>", {})):
+                    widget.event_generate(event, **kwargs)
+                    root.update_idletasks()
+                    self.assertEqual(form.arguments(), before)
+            form.close()
+        finally:
+            if app:
+                app.close()
+            else:
+                root.destroy()
+
+    def test_tooltip_heading_does_not_inflate_height_before_mapping(self):
+        import tkinter as tk
+        from tkinter import font
+        from video_audio_translator.gui_help import COMMAND_TITLES
+        from video_audio_translator.gui_widgets import HoverHelp
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+        tooltip = None
+        try:
+            button = tk.Button(root, text="Info")
+            button.pack()
+            root.update_idletasks()
+            tooltip = HoverHelp(button, COMMAND_TITLES["sync-srt-to-json"], "A short explanation.")
+            tooltip.show()
+            root.update_idletasks()
+            popup = tooltip.popup
+            self.assertLess(popup.winfo_height(), 60 + 10 * font.nametofont("TkDefaultFont").metrics("linespace"))
+            self.assertLessEqual(popup.winfo_rooty() + popup.winfo_height(),
+                                 root.winfo_vrooty() + root.winfo_vrootheight())
+        finally:
+            if tooltip:
+                tooltip.hide()
+            root.destroy()
+
+    def setUp(self):
+        persistence = patch("video_audio_translator.gui_settings.save_working_directory")
+        self.saved_cwd = persistence.start()
+        self.addCleanup(persistence.stop)
+        from video_audio_translator.gui_discovery import Inventory
+        discovery = patch("video_audio_translator.gui.discover", return_value=Inventory((), 0, False, 0))
+        discovery.start()
+        self.addCleanup(discovery.stop)
+
+    def test_source_defaults_to_media_and_wrong_working_directory_warns(self):
+        import tkinter as tk
+        from video_audio_translator.gui import Launcher
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+        root.withdraw()
+        app = None
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                media = base / "media"
+                media.mkdir()
+                app = Launcher(root, SimpleNamespace(path=None, config=None, working_directory=base))
+                self.assertEqual(Path(app.cwd.get()), base)
+                self.assertEqual(Path(app.selection.get()), media)
+                self.assertIn("probably the wrong", app.cwd_warning["text"])
+                with patch("tkinter.filedialog.askopenfilename", return_value="") as chooser:
+                    app.choose_file()
+                    self.assertEqual(chooser.call_args.kwargs["initialdir"], str(media))
+                (base / ".venv").mkdir()
+                app.update_cwd_warning()
+                self.assertEqual(app.cwd_warning["text"], "")
+        finally:
+            if app:
+                app.close()
+            else:
+                root.destroy()
+
+    def test_selectable_status_tracks_variables_and_cleans_up_trace(self):
+        import tkinter as tk
+        from video_audio_translator.gui_widgets import SelectableLabel
+        root = tk.Tk()
+        try:
+            value = tk.StringVar(value="Loading")
+            label = SelectableLabel(root, textvariable=value, background="#ffff00", padding=2)
+            label.pack(fill="x")
+            value.set("Saved source and translation")
+            self.assertEqual(label.cget("text"), value.get())
+            label.tag_add("sel", "1.0", "1.5")
+            label.configure(wraplength=200)
+            label.copy()
+            self.assertEqual(root.clipboard_get(), "Saved")
+            label.destroy()
+            self.assertFalse(value.trace_info())
+            value.set("No destroyed-widget callback")
+        finally:
+            root.destroy()
+
+    def test_selectable_labels_copy_without_allowing_edits_and_resize(self):
+        import tkinter as tk
+        from video_audio_translator.gui_widgets import SelectableLabel, copyable_control
+        from tkinter import ttk
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+        try:
+            root.geometry("240x300")
+            text = "Select and copy this description, including Unicode: Grüezi. " * 3
+            label = SelectableLabel(root, text=text, wraplength=220)
+            label.pack(fill="x")
+            root.update()
+            self.assertGreater(int(label["height"]), 1)
+            self.assertGreaterEqual(label.winfo_height(), label._font.metrics("linespace") * int(label["height"]))
+            label.tag_add("sel", "1.0", "1.6")
+            label.event_generate("<<Copy>>")
+            self.assertEqual(root.clipboard_get(), "Select")
+            label.insert("1.0", "Forbidden edit")
+            self.assertEqual(label.get("1.0", "end-1c"), text)
+            label.configure(text="Updated status")
+            label.select_all()
+            label.copy()
+            self.assertEqual(root.clipboard_get(), "Updated status")
+            self.assertEqual(label["text"], "Updated status")
+            invoked = []
+            button = copyable_control(ttk.Button(root, text="Start command", command=lambda: invoked.append(True)))
+            button.invoke()
+            self.assertEqual(invoked, [True])
+        finally:
+            root.destroy()
+
+    def test_scroll_page_stays_at_top_when_resized_to_fit_contents(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from video_audio_translator.gui import ScrollPage
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+        try:
+            root.geometry("300x80")
+            page = ScrollPage(root)
+            page.frame.pack(fill="both", expand=True)
+            for index in range(8):
+                ttk.Label(page.body, text=f"Command {index}").pack()
+            root.update()
+            page.canvas.yview_moveto(1)
+            self.assertGreater(page.canvas.yview()[0], 0)
+            root.geometry("300x400")
+            root.update()
+            for delta in (-120, 120, 120, -120):
+                page.wheel(SimpleNamespace(delta=delta))
+            self.assertEqual(page.canvas.yview(), (0.0, 1.0))
+            self.assertEqual(page.canvas.canvasy(0), 0)
+        finally:
+            root.destroy()
+
     def test_actual_cli_from_form_output_log_history_and_reload(self):
         import tkinter as tk
         from video_audio_translator.gui import Launcher
@@ -262,9 +507,35 @@ class TkSmokeTests(unittest.TestCase):
         try:
             app = Launcher(root, SimpleNamespace(path=None, config=None, working_directory=Path.cwd()))
             for command in app.command_parsers:
+                from video_audio_translator.gui_help import COMMAND_HELP
+                self.assertIn(command, COMMAND_HELP)
+                tooltip = app.command_tooltips[command]
+                tooltip.show()
+                self.assertTrue(tooltip.popup.overrideredirect())
+                self.assertEqual(tooltip.text, COMMAND_HELP[command])
+                root.update_idletasks()
+                tooltip.hide()
                 app.open_command(command)
                 form = app.forms[-1]
                 form.window.withdraw()
+                original_arguments = form.arguments()
+                form.command_shell = "powershell"
+                form.toggle_command_shell()
+                self.assertEqual(form.command_shell, "cmd")
+                self.assertEqual(form.preview.get("1.0", "end-1c"), form.formatted_command())
+                self.assertFalse(form.formatted_command().startswith("& "))
+                form.copy()
+                self.assertEqual(root.clipboard_get(), form.formatted_command())
+                form.toggle_command_shell()
+                self.assertEqual(form.command_shell, "powershell")
+                self.assertTrue(form.formatted_command().startswith("& "))
+                self.assertEqual(form.arguments(), original_arguments)
+                if command in {"translate-video-text", "mux", "run"}:
+                    self.assertIn("hide_text_for_review", form.fields)
+                    form.variables["hide_text_for_review"].set("true")
+                    self.assertIn("--hide-text-for-review=true", form.arguments())
+                    form.variables["hide_text_for_review"].set("false")
+                    self.assertIn("--hide-text-for-review=false", form.arguments())
                 for _ in range(len(form.page_order) - 1):
                     form.next()
                 self.assertEqual(form.page_order[form.index], "review")

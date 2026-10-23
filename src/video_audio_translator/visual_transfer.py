@@ -37,6 +37,24 @@ def basename(path):
     return str(path).replace("\\", "/").rsplit("/", 1)[-1]
 
 
+def frame_with_active_tracks(document, frame):
+    """Full-layout copies must cover what preview/export actually render.
+
+    Observed sample membership may lag a track's start (or lack a JPEG).
+    Keep observed regions, including rejected ones, and add timeline members.
+    """
+    from .visual_timeline import active_at
+    timestamp = frame["timestamp"]
+    tracks = {track["id"]: track for track in document["tracks"]}
+    identifiers = [identifier for identifier in frame["track_ids"] if active_at(tracks[identifier], timestamp)]
+    present = set(identifiers)
+    for track in document["tracks"]:
+        if track["id"] not in present and active_at(track, timestamp):
+            identifiers.append(track["id"])
+            present.add(track["id"])
+    return dict(frame, track_ids=identifiers)
+
+
 def frame_regions(document, frame, *, tracks_by_id=None):
     tracks = tracks_by_id if tracks_by_id is not None else {track["id"]: track for track in document["tracks"]}
     result = []
@@ -71,7 +89,6 @@ def frames_for_transfer(document):
         entry = frames.setdefault(name, {"name":name, "track_ids":[]})
         entry.update(stored)
         entry["name"] = name
-        entry["track_ids"] = by_time.get(entry["timestamp"], entry["track_ids"])
     for frame in frames.values():
         # Use each sample's observed geometry, including disabled OCR regions.
         frame["rectangles"] = []
@@ -82,8 +99,9 @@ def frames_for_transfer(document):
                                 if item.get("timestamp") == frame["timestamp"]), {})
             frame["rectangles"].append(observation.get("bbox", track["bbox"]))
         if "raw_text" not in frame:
+            observed_ids = by_time.get(frame["timestamp"], frame["track_ids"])
             readings = [raw_by_time[frame["timestamp"]].get(identifier,
-                        tracks[identifier].get("raw_text",tracks[identifier]["text"])) for identifier in frame["track_ids"]]
+                        tracks[identifier].get("raw_text",tracks[identifier]["text"])) for identifier in observed_ids]
             frame.update(summarize_frame_text(text for text in readings if text))
         frame["corrected_text"] = summarize_frame_text(
             tracks[identifier]["text"] for identifier in frame["track_ids"]).get("raw_text", "")
@@ -146,6 +164,16 @@ def similar_frames(source, frames, threshold, length_tolerance=20.0):
     return sorted(matches, key=lambda item: (item["timestamp"], item["name"]))
 
 
+def rectangle_position_difference(box, target):
+    """Mean of eight corner-axis differences for frame-normalized bboxes.
+
+    Each bbox edge coordinate occurs at two corners, so averaging its four
+    coordinate differences is exactly the same as averaging all eight values.
+    Inputs are percentages of their respective frame width/height.
+    """
+    return sum(abs(a-b) for a,b in zip(box, target))/4
+
+
 def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0):
     """Compare normalized corners, with one-to-one rectangle correspondence."""
     for value in (threshold, count_threshold):
@@ -169,12 +197,12 @@ def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0
         other = normalized(frame)
         if not other or abs(len(boxes)-len(other)) / len(boxes) * 100 > count_threshold + 1e-9:
             continue
-        differences = [[tuple(abs(a-b) for a,b in zip(box,target)) for target in other] for box in boxes]
+        differences = [[rectangle_position_difference(box,target) for target in other] for box in boxes]
         if len(boxes) == len(other) == 1:
-            distance = sum(differences[0][0])/4
+            distance = differences[0][0]
             matched = int(distance < threshold)
         else:
-            edges = [[j for j,delta in enumerate(row) if max(delta) < threshold] for row in differences]
+            edges = [[j for j,delta in enumerate(row) if delta < threshold] for row in differences]
             assigned = {}
 
             def match(i, visited):
@@ -188,7 +216,7 @@ def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0
                 return False
 
             matched = sum(match(i, set()) for i in range(len(boxes)))
-            distance = (sum(sum(differences[i][j])/4 for j,i in assigned.items()) / matched
+            distance = (sum(differences[i][j] for j,i in assigned.items()) / matched
                         if matched else 100.0)
         if matched / len(boxes) * 100 + 1e-9 >= 100-count_threshold:
             result.append(dict(frame, distance_percent=distance, matched_rectangles=matched,
@@ -199,7 +227,7 @@ def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0
 SIMILARITY_DEFAULTS = {"rectangles": True, "text": False, "operator": "And",
                        "position_percent": 3.0, "count_percent": 20.0,
                        "text_percent": 3.0, "length_percent": 20.0,
-                       "family_builder": "static", "text_source": "original",
+                       "family_builder": "dynamic", "text_source": "original",
                        "lookahead_seconds": 60.0}
 
 
@@ -245,6 +273,22 @@ def frame_similarity_settings(document):
         return validate_similarity_settings(stored.get("frame_similarity", settings))
     except ValueError:
         return settings
+
+
+def family_propagation_settings(document, parent_name):
+    """Automatic edits follow the method saved when this family was built."""
+    result = frame_similarity_settings(document)
+    groups = document.get("processing", {}).get("visual_review", {}).get("similar_frame_groups", [])
+    group = next((group for group in groups if group.get("parent_frame") == parent_name), {})
+    saved = group.get("settings", {})
+    if not isinstance(saved, dict):
+        return result
+    if saved.get("family_builder") in ("static", "dynamic"):
+        result["family_builder"] = saved["family_builder"]
+    interval = saved.get("lookahead_seconds")
+    if type(interval) in (int, float) and math.isfinite(interval) and interval > 0:
+        result["lookahead_seconds"] = interval
+    return result
 
 
 def combined_similar_frames(source, frames, settings):
@@ -356,9 +400,10 @@ def transfer_plan(sources, destinations, mode, matching=None, image_size=None):
         if matching["exact_text"]:
             criteria.append(source["match_raw_text"] == destination["match_raw_text"])
         if matching["position"]:
-            differences = [abs(a-b)/image_size[index % 2]*100
-                           for index,(a,b) in enumerate(zip(source["bbox"],destination["bbox"]))]
-            criteria.append(max(differences) <= matching["position_percent"] + 1e-9)
+            boxes = [[value/image_size[index % 2]*100 for index,value in enumerate(region["bbox"])]
+                     for region in (source,destination)]
+            difference = rectangle_position_difference(*boxes)
+            criteria.append(difference <= matching["position_percent"] + 1e-9)
         return all(criteria) if matching["operator"] == "And" else any(criteria)
 
     pairs, used_source, used_destination, ambiguous = [], set(), set(), False

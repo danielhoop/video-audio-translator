@@ -229,6 +229,34 @@ class FamilySelectionWindowTests(unittest.TestCase):
         self.browser.tree.selection_set(name(1))
         self.browser.tree.focus(name(1))
 
+    def test_modifier_clicks_preview_child_without_changing_parent_or_range_anchor(self):
+        browser = self.browser
+        browser.hide_similar.set(False)
+        browser.refresh()
+        browser.tree.selection_set(name(1))
+        browser.tree.focus(name(1))
+        browser.start_family_selection()
+        browser.window.update()
+
+        def click(index, state):
+            browser.tree.see(name(index))
+            browser.window.update()
+            x, y, width, height = browser.tree.bbox(name(index))
+            browser.tree.event_generate("<ButtonPress-1>", x=x + 20, y=y + height // 2, state=state)
+            browser.tree.event_generate("<ButtonRelease-1>", x=x + 20, y=y + height // 2, state=state)
+            browser.window.update()
+            self.assertIn(name(index), browser.caption.cget("text"))
+            self.assertEqual(browser.family_parent, (self.owner.session, name(1)))
+            self.assertEqual(browser.tree.focus(), name(1))
+
+        click(5, 0x0004)  # Ctrl adds a child while retaining the range anchor.
+        self.assertEqual(set(browser.tree.selection()), {name(1), name(5)})
+        browser.tree.selection_set(name(1))
+        click(3, 0x0001)
+        self.assertEqual(set(browser.tree.selection()), {name(i) for i in (1, 2, 3)})
+        click(4, 0x0001)
+        self.assertEqual(set(browser.tree.selection()), {name(i) for i in (1, 2, 3, 4)})
+
     def test_parent_stays_highlighted_buttons_are_adjacent_and_declaration_merges_children(self):
         browser = self.browser
         browser.frame_menu.invoke("Select children for parent")
@@ -250,13 +278,17 @@ class FamilySelectionWindowTests(unittest.TestCase):
         self.assertFalse(browser.cancel_family_button.winfo_manager())
         self.assertEqual(browser.tree.focus(), name(1))
 
-    def test_regroup_button_is_bottom_left_and_hidden_only_during_copy_mode(self):
+    def test_regroup_button_is_bottom_left_and_hidden_during_copy_and_family_selection(self):
         browser = self.browser
         self.assertEqual(browser.regroup_button.winfo_manager(), "pack")
         self.assertEqual(browser.regroup_button.pack_info()["side"], "left")
         browser.start_copy_mode()
         self.assertFalse(browser.regroup_button.winfo_manager())
         browser.cancel_copy_mode()
+        self.assertEqual(browser.regroup_button.winfo_manager(), "pack")
+        browser.start_family_selection()
+        self.assertFalse(browser.regroup_button.winfo_manager())
+        browser.cancel_family_selection()
         self.assertEqual(browser.regroup_button.winfo_manager(), "pack")
 
     def test_cancel_and_switching_modes_do_not_save_anything(self):
@@ -292,6 +324,43 @@ class FamilySelectionWindowTests(unittest.TestCase):
         self.assertEqual(browser.declare_children_button.winfo_manager(), "pack")
         self.assertEqual(browser.frame_menu.entrycget("Set as parent within family", "label"),
                          "Set as parent within family")
+
+    def test_family_context_menu_declares_selected_children_using_button_action(self):
+        browser = self.browser
+        browser.start_family_selection()
+        selected = (name(3), name(6))
+        browser.tree.selection_set(selected)
+        with patch.object(browser.tree, "identify_row", return_value=name(3)), \
+                patch.object(browser.family_menu, "tk_popup") as family_popup, \
+                patch.object(browser.frame_menu, "tk_popup") as normal_popup:
+            self.assertEqual(browser.context_menu(SimpleNamespace(y=0, x_root=10, y_root=20)), "break")
+        family_popup.assert_called_once_with(10, 20)
+        normal_popup.assert_not_called()
+        self.assertEqual(browser.family_menu.index("end"), 1)
+        self.assertEqual([browser.family_menu.entrycget(i, "label") for i in range(2)],
+                         ["Declare children", "Cancel family selection"])
+        self.assertEqual(set(browser.tree.selection()), set(selected))
+        browser.family_menu.invoke("Declare children")
+        self.assertIsNone(browser.family_parent)
+        children, _ = frame_parent_map(self.owner.session.document)
+        self.assertEqual(children[name(3)], name(1))
+        self.assertEqual(children[name(6)], name(1))
+        self.assertEqual(len(self.owner.session.undo_stack), 1)
+
+    def test_family_context_menu_cancel_keeps_document_and_restores_normal_menu(self):
+        browser = self.browser
+        before = self.path.read_bytes()
+        browser.start_family_selection()
+        browser.family_menu.invoke("Cancel family selection")
+        self.assertIsNone(browser.family_parent)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(browser.declare_children_button.winfo_manager())
+        with patch.object(browser.tree, "identify_row", return_value=name(1)), \
+                patch.object(browser.family_menu, "tk_popup") as family_popup, \
+                patch.object(browser.frame_menu, "tk_popup") as normal_popup:
+            browser.context_menu(SimpleNamespace(y=0, x_root=10, y_root=20))
+        normal_popup.assert_called_once_with(10, 20)
+        family_popup.assert_not_called()
 
     def test_context_menu_updates_family_actions_after_new_command_is_inserted(self):
         browser = self.browser

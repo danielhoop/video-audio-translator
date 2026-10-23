@@ -99,7 +99,7 @@ and test common words, inflections, compounds and expected OCR errors.
 | `vi` | [`vi/vi_VN`](https://github.com/LibreOffice/dictionaries/blob/31bc2a1104a1cd175f900902f994c76dea35c763/vi/vi_VN.aff) | Candidate; not enabled or tested |
 
 For languages such as Tibetan, Lao and Thai, dictionary availability alone is
-insufficient: the current whitespace tokenizer needs language-specific assessment
+insufficient: the current whitespace/punctuation tokenizer needs language-specific assessment
 before enabling coverage. Hungarian and other complex dictionaries also need
 directive-compatibility checks against Spylls. Do not promise uniform accuracy
 from a file-format match.

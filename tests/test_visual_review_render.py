@@ -62,14 +62,35 @@ class PreviewRenderTests(unittest.TestCase):
     def test_excluded_pending_and_wrong_time_keep_original_pixels(self):
         for change in ({"enabled": False},
                        {"_translation_request": "pending"}, {"translated_text": ""},
-                       {"translation_status": "already-target-language"},
-                       {"reviewed": False, "review_reasons": ["low-confidence"]}):
+                       {"translation_status": "already-target-language"}):
             with self.subTest(change=change):
                 track = dict(self.data["tracks"][0], **change)
                 image, _ = self.render([track])
                 self.assertEqual(image.tobytes(), self.image.tobytes())
         image, _ = self.render([self.data["tracks"][0]], timestamp=2)
         self.assertEqual(image.tobytes(), self.image.tobytes())
+
+    def test_explicit_display_spans_render_outside_original_times_and_preserve_gaps(self):
+        track = dict(self.data["tracks"][0], display_spans=[
+            {"start": 0, "end": 0.5}, {"start": 1.5, "end": 2}])
+        first, _ = self.render([track], timestamp=0.25)
+        last, _ = self.render([track], timestamp=1.75)
+        gap, _ = self.render([track], timestamp=1)
+        self.assertEqual(first.tobytes(), last.tobytes())
+        self.assertNotEqual(first.tobytes(), self.image.tobytes())
+        self.assertEqual(gap.tobytes(), self.image.tobytes())
+
+    def test_unreviewed_text_renders_by_default_but_can_be_hidden(self):
+        from video_audio_translator.visual_render import track_render_reason
+        track = dict(self.data["tracks"][0], reviewed=False,
+                     review_reasons=["low-confidence", "low-dictionary-coverage"])
+        original = copy.deepcopy(track)
+        self.assertIsNone(track_render_reason(track))
+        self.assertIn("low-confidence", track_render_reason(track, hide_text_for_review=True))
+        image, _ = self.render([track])
+        self.assertNotEqual(image.tobytes(), self.image.tobytes())
+        self.assertEqual(track, original)
+        self.assertIsNone(track_render_reason(dict(track, reviewed=True), hide_text_for_review=True))
 
     def test_overlapping_preview_shares_background_only_while_both_are_active(self):
         track = dict(self.data["tracks"][0], end=3)

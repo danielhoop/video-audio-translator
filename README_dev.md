@@ -31,6 +31,25 @@ out of version control. Existing exclusions cover `models/`, `media/`, and
 
 ## Separate desktop launcher
 
+`gui_settings.py` resolves the startup working directory in this order: explicit
+bootstrap argument, existing saved directory, startup cwd. Source dialogs use
+the current source's folder, otherwise working-directory `media/` if present,
+otherwise working directory. The main screen shows an advisory warning if the
+working directory lacks a `.venv` subfolder; `models`/`src` are explanatory hints,
+not additional mandatory checks.
+Valid choices are persisted after a short edit debounce and on close, using an
+atomic replacement of `gui-settings.json` in the per-user history directory.
+Invalid/incomplete edits preserve the last valid selection. Corrupt/missing
+settings or missing saved folders use the normal default. Persistence failures
+are reported in the main-screen status without preventing GUI use.
+
+`gui_widgets.py` provides read-only Text widgets styled as selectable labels,
+including dynamic text updates and wrapping/height adjustment. Section and
+argument group captions use the same widgets. Mouse selection, native copy,
+Ctrl/Command+A and context menus expose text without editing it. Buttons and
+checkboxes retain their ttk behavior with an added copy-caption context menu.
+Tk widget imports remain deferred until GUI widget creation.
+
 Root `start_gui.bat` and `start_gui.sh` locate Python 3.11–3.13 or reuse the local
 environment and invoke the standard-library-only `start_gui.py` bootstrap. It
 creates `.venv` if needed, re-enters that interpreter, checks Tk, and checks
@@ -99,6 +118,34 @@ shell strings, reusing the recorded cwd/config and current interpreter. It
 restores BooleanOptionalAction values, repeats and wizard skips; log paths are
 not reused, and loading suppresses automatic input replacement. Current CLI/config
 defaults remain authoritative for flags omitted in the original call.
+
+## Visual translation pivots and reverse synchronization
+
+`visual_pivot.select_translation_source` resolves `--source-language` against
+the primary source and translated target metadata before translation planning.
+Selecting the target promotes `translated_text` to `text` and updates per-track
+language plus top-level source metadata. `ocr_source_language` retains the raw
+OCR language; raw_text, observations and frame_ocr are never rewritten. Missing
+or stale enabled targets fail before inference. Excluded untranslated tracks
+retain their original language as secondary source evidence. Model planning
+does not request translation pairs solely for disabled tracks.
+
+`--mirror-back` dispatches before normal media/model setup. Both JSONs must pass
+visual validation and have identical source identity/range metadata and one
+shared language. Stable track IDs map existing tracks. By default only shared
+text is mirrored; destination track order/membership, inclusion/review flags,
+layout and processing.visual_review remain intact. Unmatched IDs abort before
+overwrite approval/publication unless `--mirror-added-deleted-regions` is enabled.
+`--mirror-attributes` requires `--mirror-back`
+and additionally syncs technical attributes and processing.visual_review.
+`--mirror-added-deleted-regions` requires both preceding flags; only then does
+the input's track list define additions/deletions. New source-to-target regions require raw OCR in the
+destination source language. Existing destination OCR and other-language text
+stay intact in both modes. Dictionary metrics for changed text are invalidated; current frame
+lengths are rebuilt. Output uses tri-state overwrite confirmation, a destination
+fingerprint recheck and staged atomic JSON publication. The command alias
+`translate-visual-text` shares canonical defaults; the GUI uses the canonical
+name and parser-generated fields.
 
 ## Time ranges and optional pipeline visual text
 
@@ -983,6 +1030,22 @@ estimates; brief text or subtle changes can be missed. The probe does not elimin
 decoding cost. Geometry drift produces a new fixed-position interval at sample
 time, holding the previous box until then; no optical flow is performed.
 
+Full-frame OCR review export is controlled by `--ocr-save-review-frames`
+(`defaults.translate-video-text.ocr-save-review-frames`, default `all`). `all`
+retains one annotated JPEG per actual OCR event. `none` skips full-frame image
+copies/annotations/writes. `parent` defers JPEG export until families are built,
+then decodes the source a second time and writes only parents and ungrouped
+samples, including unchanged samples selected as parents. Text crops, OCR cache
+identity, sampled geometry, frame IDs and text evidence remain independent.
+`processing.ocr_save_review_frames` records the policy and is retained through
+translation. Review thumbnails and previews read this metadata: `all` checks a
+referenced JPEG before falling back to source video; `parent`/`none` use source
+video by default. A missing mode defaults to `all`; a null image reference skips
+disk lookup regardless of mode. Omitted image references are null.
+Existing review files are not deleted. Modern documents do not guess
+context images from crop modification times. Review falls back to source-video
+context, or a visible unavailable-image message while retaining text controls.
+
 `progress.format_progress` gives console progress a shared prefix:
 `PPP% | elapsed SSSSs | ETA SSSSs`, followed by the stage and its own counters.
 Fields reserve three percentage digits and four second digits, right-aligned;
@@ -1028,7 +1091,9 @@ compound lookup; this bounds input length, not the library's worst-case complexi
 
 Assess the prepared source OCR after auto-concatenation, before crop retry. Exact
 glossary entries and automatically discarded short blocks bypass coverage. Split
-on whitespace, strip Unicode outer punctuation/symbols, retain internal corruption,
+on whitespace, Unicode punctuation and `+|=÷×`, preserving internal apostrophes
+(`'`, `’`, `ʼ`) between Unicode letters/marks and embedded `@#%`. Normalize NFC
+before splitting and strip Unicode outer punctuation/symbols; retain other internal corruption,
 exclude tokens without letters, and count each remaining token once. Strictly
 greater numeric fraction skips coverage; strictly lower word coverage flags
 `low-dictionary-coverage`. Save assessed text, dictionary/revision, counts, unknown
@@ -1279,14 +1344,15 @@ hint and a command guide using the opened JSON as the skipped OCR input.
 `frame_references` indexes review_image/review_frame plus observations.sample_image,
 deduplicating each track per filename. `frame_index` aggregates tracks across all
 saved observations without filtering their review state. `FrameReviewWindow` shares
-the main session, uses independent filters, and lazily loads only viewport thumbnails
+the main session, uses independent filters, and lazily loads viewport thumbnails
+plus a buffer of 15 displayed rows above and below
 from the existing sample directory (including moved-directory overrides). Frame
 batch rejection deduplicates track IDs and calls the existing atomic decide_many
 path; the main refresh updates both windows, including after undo. Reopening a JSON
 closes the old frame browser. Missing images leave rows/counts available and show
 an unavailable-image message rather than triggering extraction or inference.
 
-Optional **Show final text** previews in both review windows use
+Optional **Render text** previews in both review windows use
 `visual_review_render.FinalTextPreview`. A single background worker per window
 keeps only the latest pending request; generation checks discard stale results
 after navigation, checkbox changes or window closure. Export and preview share
@@ -1302,7 +1368,35 @@ and JSON are untouched. Rendering uses current application render settings and
 saved track values, preserves sample scaling, and makes enlarged previews use the
 same composited image. Cached annotated sample outlines may remain visible.
 
-Both windows share the owner's BooleanVars for Show final text and Hide children.
+Both windows share the owner's BooleanVars for Render text and Hide children.
+`ReviewPreviewLayout` sizes preview rows from native image dimensions and the
+available pane width, capped at 1:1 pixels. It reserves the editors' requested
+minimum height, shrinks pictures proportionally when space is short, and assigns
+remaining vertical space to the editor container. The right pane uses a single
+vertical pack stack; the last container expands to the bottom padding independently
+of the left pane's action/status/loading footer. Translation hints belong above
+the editor headers and collapse when empty, with no reserved rows below the editors. Missing-picture placeholders use a
+compact height. Content, pane resize and detail-toggle updates recalculate sizes
+on Tk's idle queue; editor contents remain untouched.
+
+Review information uses the shared `SelectableLabel` read-only Text widget for
+mouse selection, keyboard copying and context menus. Variable-backed status
+labels update through Tcl variable traces, removed on destruction. Width/wrap
+updates preserve a selection when the text is unchanged. Clickable labels and
+button captions retain their existing actions and offer a copy-caption menu.
+
+The text-review action buttons, navigation, footer and activity status belong
+to the same left-pane container as the text table. Navigation occupies the left
+of the first action row. `HorizontalActionGroup` right-aligns Reject/Save/Accept
+in one horizontal row and confines overflow to a local canvas/scrollbar, keeping
+Accept initially visible at the right. Flags and Undo/Discard use the next row.
+ The right
+pane's Hide details / Show details button toggles its track metadata without
+refreshing editors or discarding drafts. `processing.visual_review.show_details`
+persists this boolean per JSON (default true for older files), using the ordered
+save queue and view-preference preservation on undo. Hidden metadata stays hidden
+during navigation. A failed immediate save restores the previous toggle state.
+
 Checkbox commands save both booleans under `processing.visual_review.show_final_text`
 and `.hide_children` through `ReviewSession.save_view_settings`, then refresh the
 affected previews/tables. Session installation restores saved values with current
@@ -1414,8 +1508,18 @@ confidence, style, review evidence, `enabled` and `reviewed`; translations add
 `translated_text`. Saved JSON is validated before reuse and against the media's
 path/stat identity. Editing `text` requires rerunning translation; editing
 `translated_text` requires only rendering. Manual geometric edits must keep bbox
-and polygon consistent. OCR review flags normally preserve the original region;
-explicit `reviewed: true` accepts the operator's corrections. Moving text,
+and polygon consistent. Translation/export now include enabled, unreviewed text
+by default without clearing review evidence or changing acceptance decisions.
+`--hide-text-for-review [true|false]` (default false) on `translate-video-text`
+restores the former low-confidence/ambiguity translation gate and blocking-review
+overlay gate; `mux --with-text` supports the overlay gate too. The main GUI
+discovers these boolean fields from the CLI; `run` shows it on its visual-text page
+and inherits the standalone visual default through `RUN_DEFAULT_SOURCES`.
+Explicit run overrides also reach text-enabled mux; otherwise mux retains its own
+configured policy. Render reports store `hide_text_for_review`. Review previews
+follow the inclusive default. Disabled regions, pending/missing translations and
+already-target-language tracks retain their original pixels in either mode.
+Explicit `reviewed: true` accepts the operator's corrections. Moving text,
 complex backgrounds, low estimated contrast and angled source lettering are
 informational notes that do not block rendering.
 
@@ -1522,9 +1626,11 @@ The transfer dialog defaults to normalized rectangle geometry; the text metric
 is independently selectable. Show similar frames uses the saved combined settings.
 `frames_for_transfer` attaches per-sample observed bboxes (track bbox fallback),
 including disabled regions, and source image dimensions. Rectangle count differs
-by at most 20% of source count by default. A single pair uses mean absolute corner
-difference; multiple pairs require all normalized coordinate differences strictly
-below the position threshold (default 3 percentage points). A bipartite matching
+by at most 20% of source count by default. Every rectangle pair uses the mean of
+eight absolute corner-axis differences (four x/frame-width and four y/frame-height,
+expressed as percentages), strictly below the position threshold (default 3).
+For axis-aligned bboxes this equals the mean of the four normalized edge-coordinate
+differences, since each edge coordinate occurs twice among the corners. A bipartite matching
 prevents reuse of one destination rectangle and handles ordering/ambiguous
 neighbors. At least 100 minus count-tolerance percent of source rectangles must
 match. `frame_rectangle_threshold_percent` and
@@ -1617,8 +1723,8 @@ commits only groups and `processing.visual_review.regroup_settings` through the
 existing save queue. The processing undo entry restores groups and settings in
 one operation; normal save failure and external-file protections remain active.
 
-`--family-builder` on both OCR and regrouping selects `static` (default) or
-`dynamic`, backed by `video-translation.family_builder`. Dynamic grouping compares
+`--family-builder` on both OCR and regrouping selects `dynamic` (default) or
+`static`, backed by `video-translation.family_builder`. Dynamic grouping compares
 consecutive samples, advances its reference after each match and stops at the
 first mismatch. `lookahead_seconds` is a hard cap from the first member in dynamic
 mode; the static minimum-sample extension remains unchanged. Each saved group's
@@ -1626,12 +1732,20 @@ settings record its builder.
 
 `processing.visual_review.frame_similarity` also stores `family_builder`,
 `lookahead_seconds` and `text_source` (`original`/`corrected`); missing keys in older
-documents receive static/60/original defaults. The copy dialog saves these with
+documents receive dynamic/60/original defaults. Explicit saved settings retain
+their selected algorithm. The copy dialog saves these with
 its existing similarity settings. Dynamic similarity searches outwards from the
 selected reference. Batch copying advances through updated destination content,
 using sampled geometry for region matching even after layout copying. Automatic
 parent propagation follows adjacent child-region correspondences with the
 independent `child_track_matching` settings; only changed parent regions propagate.
+Automatic propagation resolves `family_builder` and `lookahead_seconds` from the
+matching `similar_frame_groups[].settings`, with `frame_similarity` as the legacy
+fallback. This keeps each family's saved detection method independent of later
+copy-search preferences. The parent's initial reference and subsequent child
+references use sampled geometry; copied parent layout is never the next position
+reference. Parent sample discovery also uses frame IDs/timestamps when JPEGs are
+absent.
 Earlier and later children form separate branches from the parent. Detached
 transactions, background saves and one-batch undo retain their existing behavior.
 `frames_for_transfer` exposes a current `corrected_text` aggregate beside immutable
@@ -1664,8 +1778,8 @@ transaction. Cancel leaves both unchanged. The visible action is Apply to simila
 frames (review in the next step); the direct-apply button remains unmounted.
 
 `transfer_plan` filters eligible pairs by the chosen exact/position methods.
-Position uses all four bbox coordinates, normalized by document width/height,
-and an inclusive tolerance (zero allows identical bboxes). Eligible pairs retain
+Position uses the same mean of eight corner-axis differences, normalized by
+document width/height, and an inclusive tolerance (zero allows identical bboxes). Eligible pairs retain
 existing one-to-one proximity ordering, shared-track priority and ambiguity
 checks. Full layout replacement still pairs remaining regions by proximity,
 adds missing regions and disables extra destination regions. Matched modes retain
@@ -1706,7 +1820,33 @@ without changing the action's target, No resets the editors, Cancel stops the
 action. A successful save updates the editor baseline to avoid repeated prompts;
 close waits for the queued save as usual.
 
+Text selected-copy mode records its source and filter signature before saving,
+so both full refreshes and incremental decision pruning preserve visible rows.
+Explicit filter actions rebuild the list and establish the next frozen signature;
+background saves with the same signature leave it unchanged. Save & apply to
+selected uses the current editor, independent of any stale context-menu target.
+Success, cancellation and document switches clear the mode. Cancellation preserves
+unsaved editor drafts, deferring the refresh until navigation/save when necessary.
+
 FrameReviewWindow's selected-frame copy mode freezes the focused source regions
+and uses shared gapped display spans for `replace_layout`. Optional per-track
+`display_spans` arrays contain ordered `{start, end}` intervals; absent arrays use
+the original `[start, end)` lifetime. `visual_timeline.prepare_hard_copy` unions
+source display spans with selected frame windows and subtracts those windows from
+every other track, preserving unselected gaps and appearances. Original start/end,
+text and OCR evidence remain intact. Fully suppressed tracks have `enabled: false`,
+`copy_backup: true`, and an empty span array; `copy_backup_state` retains their
+prior inclusion and display spans. Backups are excluded from review lists, matching,
+dictionary assessment, translation requests and rendering. Partial suppression
+leaves the track live outside destination windows. No new element IDs are created.
+The source's inclusion choices, layout and sampling choice are authoritative.
+One existing transaction/undo entry contains all source and destination changes.
+Validation checks span ordering, finiteness and video bounds. Preview and export
+both use the same intervals, including gaps; export reports list effective spans.
+`frame_index` uses a timeline event sweep to make ordinary frame search,
+selected-frame filtering and rendering agree. Cache signatures include spans.
+
+For the matching modes, selected-frame copying freezes the focused source regions
 and rectangle matching settings, then applies the chosen `MODES` transfer mode to
 the selected destinations, excluding the source. Its mode dropdown appears beside
 Cancel copy only during copy mode. `processing.visual_review.frame_transfer_mode`
@@ -1718,6 +1858,13 @@ The selected dropdown is disabled during asynchronous transfers. It reuses the e
 ordered save queue and batch undo. Copy controls remain available after errors
 for retry; successful application or Cancel clears the session-only mode.
 Fully accepted frames use the same light green row background as okay text rows.
+Frame-list thumbnails use the same saved-JPEG/source-video fallback as the large
+preview, including child samples without exported pictures. A single background
+worker loads visible rows first, then up to 15 displayed siblings above and below,
+alternating nearest neighbors. Tk publishes completed images and retains them in
+that buffer. Each poll requeues waiting work in current viewport priority order;
+requests and cached images outside the buffer are discarded. Table refreshes and
+window destruction cancel pending requests and discard stale results.
 During copy mode, the frozen source instead uses a yellow row background and a
 `[COPY SOURCE]` suffix, retaining its identity through selection and refresh.
 
@@ -1735,9 +1882,9 @@ runs `propagate_parent_edits` scoped to that parent and all its children using
 `child_track_matching`; matching tracks receive text/translation, inclusion/review
 and Done fields plus geometry. Child sampled style is retained independently of
 the parent, including background, foreground and background-estimation metadata.
-Full-layout transfers into existing grouped-child tracks retain their stored styles too;
-both operations enable per-picture sampling for rendering. Full-layout copying also
-enables it on new regions and shared tracks. Unmatched tracks retain their attributes.
+Automatic propagation retains child styles and enables per-picture sampling.
+Explicit full-layout transfers instead use the authoritative source elements and
+their source rendering fields, including the source's sampling choice.
 Metadata and original child track snapshots share one undo entry and publication.
 Only touched tracks are detached, even with synchronous saves, so failures restore
 both grouping and track attributes. Propagation reuses a track index across children.
@@ -1757,6 +1904,14 @@ completion merges evidence and reports changed track IDs; unchanged saves skip t
 refresh. New unresolved evidence, filter/search changes, undo and other views retain
 the full filtering path. The unresolved-ID set is initialized by full refresh and
 updated when resolved rows are removed.
+
+Frame review refreshes reconcile existing Treeview rows instead of deleting and
+reinserting every frame. Unchanged rows retain selection and thumbnails; only
+changed values/tags reach Tk. Cache frame membership using the session's timeline
+signature, invalidating it when display spans or frame inventory change. Main-table
+sorting evaluates only the selected sort key, and family filtering computes track
+families only when that filter is active. Save completion with unchanged evidence
+skips table refreshes, including coverage-cell updates while an editor is dirty.
 
 The main text context menu's Text -> similar text(s) opens TextSimilarityReview.
 visual_text_similarity adapts track strings and one track bbox per item to the
@@ -1803,3 +1958,54 @@ The reference signature is checked before Apply even if that row was not selecte
 Header and context menu name the action. The right-list title is Copy targets;
 the Apply button reads Copy to selected and save for both actions. Hidden
 accepted rows are excluded from both choices and application in either mode.
+
+Translation attention filters are offered only when a visual document declares
+source and target languages. Missing translation matches included non-target
+regions without nonblank target text; Outdated translation matches the same
+eligible regions with `translation_outdated`. Review acceptance does not exempt
+a region, while ordinary table search/confidence/family filters still apply.
+Switching to source-only JSON resets either unavailable filter to Needs review.
+Visual translation copies target-language `text` literally to `translated_text`
+before review/inclusion filtering, records `already-target-language`, clears old
+target review metadata, and preserves inclusion/review flags. No model is used
+for these copies, and rendering retains the original target-language picture.
+
+Review windows bind Escape on key press at the toplevel so focused editors and
+tables can cancel temporary modes. Main review cancels pending text copy; frame
+review prioritizes frame copy, family selection, similar-only search and family
+view, using existing cancellation paths. Handlers consume the event without
+closing either window or saving drafts. Already-submitted frame transfers keep
+their completion handling; Escape does not interrupt publication.
+
+`processing.visual_review.render_language` stores the optional language selected
+for review previews. It must occur in the document's primary/secondary/target
+language catalog and survives decision/family undo alongside other view choices.
+Both preview windows share the variable; source-only JSON hides the selector.
+Target previews use existing export rules. Source-language previews project the
+matching track's corrected `text` into an isolated render snapshot, ignoring
+pending target translation/status while preserving inclusion and timing. Cache
+identity includes selected text and request generations discard stale results.
+Save confirmation checks Done before the existing single decision publication;
+failed immediate saves restore the UI checkbox and normal undo restores the data.
+
+Per-frame textbox movement is shared by export and preview through
+`visual_overlap.compose_patches`. It consumes patches only after the existing
+`frame_sampled_tracks` sampler has used original pixels/geometry. Freeze rankings
+for both axes from the original rendered boxes. Rounds of two vertical passes then
+two horizontal passes rebuild connected components of current overlaps assigned
+to that axis (intersection height < width means vertical; ties horizontal).
+Within each component, frozen order determines which lower/right box is pushed
+past preceding intersecting boxes. Frame-edge overflow shifts the whole component
+back; excessive component span uniformly scales patch pixels, positions and font
+size together. Below-minimum-size plans restore their related group to original
+positions. Repeat rounds while overlaps remain and geometry changes; stop on a
+repeated geometry state (rounded to nine decimals) or eight passes per axis.
+This revisits collisions introduced by later movements, including across axes.
+Residual overlaps in layouts that cannot settle are reported without fallback.
+Composition first erases every moved patch's original region using its sampled
+background, then pastes all patches. Cached patch images/layouts and JSON geometry
+are untouched. Export caches up to 64 geometry plans and records layout changes
+under `overlap_layouts` in the render report (start time, per-axis pass counts,
+placements/scales, fallback reasons and remaining overlap ID pairs). Review notes
+surface original-position fallbacks and residual overlaps. The legacy
+`BLOCK_OVERLAPPING_TEXT` blocker remains disabled by default.

@@ -101,6 +101,7 @@ def run_pipeline(args, parser) -> int:
         visual.skip = []
         visual.translated_audio = None  # Narration is added by the final mux stage.
         visual.audio_stream = None
+        visual.hide_text_for_review = args.hide_text_for_review
         if args.device is not None or run_override("translation-device"):
             visual.translation_device = args.translation_device
         for key in ("range_from", "range_to", "sequence_length"):
@@ -424,6 +425,8 @@ def run_pipeline(args, parser) -> int:
         mux.default_output = args.video_output is None
         mux.original_video_path = input_path
         mux.language = target
+        if run_override("hide-text-for-review"):
+            mux.hide_text_for_review = args.hide_text_for_review
         for key in ("range_from", "range_to", "sequence_length"):
             setattr(mux, key, getattr(args, key))
         # With no override, mux recovers the track from the synthesis JSON,

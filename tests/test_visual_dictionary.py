@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from video_audio_translator.backend_registry import read_config
-from video_audio_translator.visual_dictionary import DictionaryReview, dictionary_settings
+from video_audio_translator.visual_dictionary import DictionaryReview, dictionary_settings, dictionary_words
 from video_audio_translator.visual_review import needs_review
 
 
@@ -35,6 +35,34 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(self.review.assess('123a', 'de')['coverage_percent'], 0)
         self.assertEqual(self.review.assess('123 45', 'de')['status'], 'numeric-text')
         self.assertEqual(self.review.assess('12 + 3', 'de')['status'], 'no-words')
+
+    def test_punctuation_separates_words_before_dictionary_lookup(self):
+        for separator in (' ', '\n', '\t', '\u00a0', '-', '‐', '‑', '–', '—', '/', '\\',
+                          '.', ',', ':', ';', '!', '?', '…', '(', ')', '[', ']', '{', '}',
+                          '"', '«', '»', '_', '&', '+', '|', '=', '÷', '×', '。', '、', '，'):
+            with self.subTest(separator=separator):
+                self.dictionary.accepts.reset_mock()
+                evidence = self.review.assess(f'In{separator}einem{separator}Haus', 'de')
+                self.assertEqual(evidence['coverage_percent'], 100)
+                self.assertEqual(evidence['assessed_words'], 3)
+                self.assertEqual([call.args[0] for call in self.dictionary.accepts.call_args_list],
+                                 ['In', 'einem', 'Haus'])
+
+    def test_internal_apostrophes_marks_and_corruption_are_preserved(self):
+        self.assertEqual(dictionary_words("'don't' «l’homme» п’ять пʼять 'e\u0301te\u0301'"),
+                         ["don't", 'l’homme', 'п’ять', 'пʼять', 'été'])
+        self.assertEqual(dictionary_words('ein@m ein#m ein%m 123 45.6'),
+                         ['ein@m', 'ein#m', 'ein%m'])
+
+    def test_source_and_target_coverage_use_the_same_splitting(self):
+        self.review.loaded['en'] = self.dictionary
+        track = self.review.assess_track(
+            {'text': 'In/einem-Haus', 'translated_text': 'In.einem—Haus'}, 'de', 'en')
+        for key in ('dictionary_review', 'translation_dictionary_review'):
+            self.assertEqual(track[key]['coverage_percent'], 100)
+            self.assertEqual(track[key]['assessed_words'], 3)
+        self.assertEqual(track['text'], 'In/einem-Haus')
+        self.assertEqual(track['translated_text'], 'In.einem—Haus')
 
     def test_disabled_unsupported_and_empty_never_load_dictionary(self):
         with patch.object(self.review, 'dictionary', side_effect=AssertionError('unexpected load')):

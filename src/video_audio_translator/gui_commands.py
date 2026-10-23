@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -17,7 +18,8 @@ PIPELINE_STEPS = ("validate-config", "transcribe", "translate", "prepare-speech"
 
 
 def parsers(config: Path | None = None, invocation=None):
-    return command_parsers(build_parser(config, invocation=invocation))
+    return {name: parser for name, parser in command_parsers(build_parser(config, invocation=invocation)).items()
+            if name != "translate-visual-text"}
 
 
 def actions(parser):
@@ -117,9 +119,20 @@ def values_from_arguments(arguments, parser):
     return result
 
 
-def display_command(argv, windows=None):
+def display_command(argv, windows=None, *, shell=None):
     """Copyable PowerShell on Windows, POSIX shell elsewhere; never used to execute."""
     use_powershell = windows if windows is not None else os.name == "nt"
+    if shell == "cmd":
+        def quote(value):
+            # Quote every argument so spaces and cmd operators such as & stay
+            # inside the argument. Windows argv parsing doubles backslashes
+            # before embedded quotes and before the closing quote.
+            value = re.sub(r'(\\*)"', lambda match: match[1] * 2 + '\\"', str(value))
+            value = re.sub(r'\\+$', lambda match: match[0] * 2, value)
+            return '"' + value + '"'
+        return " ".join(quote(item) for item in argv)
+    if shell is not None:
+        use_powershell = shell == "powershell"
     if use_powershell:
         return "& " + " ".join("'" + str(item).replace("'", "''") + "'" for item in argv)
     return shlex.join(argv)
@@ -134,6 +147,19 @@ def validate_arguments(arguments, config=None):
             raise ValueError(error.getvalue().strip() or f"CLI validation failed ({exc.code}).") from None
     listing = getattr(namespace, "list_backends", False) or getattr(namespace, "list_backend_options", False)
     if not listing:
+        if namespace.command == "translate-video-text":
+            mirror = getattr(namespace, "mirror_back", False)
+            attributes = getattr(namespace, "mirror_attributes", False)
+            regions = getattr(namespace, "mirror_added_deleted_regions", False)
+            if (attributes or regions) and not mirror:
+                raise ValueError("Mirror attributes and mirror added/deleted regions only apply to mirror-back "
+                                 "between existing visual JSON files. For normal video processing, clear "
+                                 "--mirror-attributes and --mirror-added-deleted-regions. "
+                                 "To copy review edits instead, enable --mirror-back and select the existing "
+                                 "source/destination visual JSON files as Input and Output.")
+            if regions and not attributes:
+                raise ValueError("--mirror-added-deleted-regions also requires --mirror-attributes. "
+                                 "Enable it when copying review edits, or clear the added/deleted regions option.")
         if namespace.command in {"run", "transcribe", "translate", "synthesize", "prepare-speech"}:
             if getattr(namespace, "input", None) is None:
                 raise ValueError("Choose an input file.")
@@ -161,7 +187,7 @@ def pipeline_page(action):
         "speech-output", "synth-model", "voice", "speaker-voice", "speed", "auto-speedup",
         "retry-speedup", "audio-bitrate", "max-segments", "max-drift", "overlap-threshold"}:
         return "synthesize"
-    if name == "translate-visual-text":
+    if name in {"translate-visual-text", "hide-text-for-review"}:
         return "translate-video-text"
     if name == "video-output":
         return "mux"
@@ -169,18 +195,20 @@ def pipeline_page(action):
 
 
 def path_role(command, action):
-    """Suggestion roles for input/reused-artifact fields; outputs remain user choices."""
+    """Discover existing inputs only; output names belong to CLI naming helpers."""
     name = flag(action)[2:]
+    if name == "output" or name.endswith("-output"):
+        return None
+    if command == "translate-video-text" and name == "input":
+        return "visual-or-media"
     if name in {"media"}:
         return "media"
-    if name in {"audio", "translated-audio"} or (command == "run" and name == "speech-output"):
+    if name in {"audio", "translated-audio"}:
         return "narration"
     if name == "with-text":
         return "visual-translated"
-    if name == "transcript" or (command == "run" and name == "transcription-output"):
+    if name == "transcript":
         return "transcript"
-    if command == "run" and name == "output":
-        return "translated"
     if name != "input":
         return None
     if command == "sync-srt-to-json":

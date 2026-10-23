@@ -22,7 +22,7 @@ DEFAULTS = {
     "similar_frame_lookahead_seconds": 60.0, "similar_frame_minimum_frames": 60,
     "similar_frame_parent_position": 2, "similar_frame_position_percent": 3.0,
     "similar_frame_count_percent": 20.0,
-    "family_builder": "static",
+    "family_builder": "dynamic",
     "text_background_sampling": "grouped",
 }
 

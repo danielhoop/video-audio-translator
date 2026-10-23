@@ -267,6 +267,9 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
             stats["ocr_calls"] += 1
         validate_lines(recognized, crop.width, crop.height)
         return recognized
+    save_review_frames = getattr(args, "ocr_save_review_frames", "all")
+    if save_review_frames not in ("all", "parent", "none"):
+        raise ValueError("--ocr-save-review-frames must be all, parent or none.")
     tracks, active, recent = [], [], deque(maxlen=128)
     frame_records = []
     previous_thumb, previous_ocr_thumb, previous_lines = None, None, []
@@ -371,9 +374,9 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                     previous_ocr_thumb, previous_lines, last_ocr_time = thumb, copy.deepcopy(lines), t
                 matched = set()
                 retry_budget = settings["max_ocr_retries_per_sample"] if not unchanged else 0
-                annotated = image.copy() if not unchanged else None
+                annotated = image.copy() if not unchanged and save_review_frames == "all" else None
                 draw = ImageDraw.Draw(annotated) if annotated is not None else None
-                sample_image = str(review_dir/f"f-{stats['samples']:06d}.jpg") if not unchanged else None
+                sample_image = str(review_dir/f"f-{stats['samples']:06d}.jpg") if annotated is not None else None
                 groups = group_lines(lines)
                 for group in groups:
                     raw = group["raw_text"]
@@ -529,7 +532,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                                       "time_base": str(frame.time_base), "image": sample_image,
                                       **summarize_frame_text(group["raw_text"] for group in groups)})
                 # One review image per actual OCR event, no full frame dump.
-                if not unchanged:
+                if annotated is not None:
                     annotated.thumbnail((1280, 1280))
                     measured("save_context", annotated.save, review_dir / f"f-{stats['samples']:06d}.jpg")
                 progress.update(t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples")
@@ -556,6 +559,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                                       "separator": "\n", "frames": frame_records},
                         "processing": {"interval": args.video_translation_interval, "settings": settings,
                                        "ocr_min_length": args.ocr_min_length,
+                                       "ocr_save_review_frames": save_review_frames,
                                        "ocr_threads": thread_settings,
                                        "ocr_rotation": list(angles),
                                        "ocr_auto_concat": getattr(args, "ocr_auto_concat", True),
@@ -613,6 +617,8 @@ def validate_visual(document, media=None, source_language=None, target_language=
             raise ValueError("Visual track times must be finite.")
         if not 0 <= track["start"] < track["end"] <= source["duration"] + 0.001:
             raise ValueError("Visual track timing exceeds the source timeline.")
+        from .visual_timeline import validate_display_spans
+        validate_display_spans(track, source["duration"])
         if not isinstance(track.get("text"), str) or not track["text"].strip():
             raise ValueError("Visual tracks require nonempty source text.")
         if normalize_language(track.get("language",primary)) not in (primary,secondary):
@@ -636,6 +642,8 @@ def validate_visual(document, media=None, source_language=None, target_language=
             raise ValueError("translated_text must be nonempty when supplied.")
         if "review_status" in track and track["review_status"] not in ("accepted","rejected"):
             raise ValueError("Visual review_status must be accepted or rejected when present.")
+    if document.get("processing", {}).get("ocr_save_review_frames", "all") not in ("all", "parent", "none"):
+        raise ValueError("Visual processing.ocr_save_review_frames must be all, parent or none.")
     groups = document.get("processing", {}).get("visual_review", {}).get("similar_frame_groups", [])
     visual_review = document.get("processing", {}).get("visual_review", {})
     for key in ("show_final_text", "hide_children"):
@@ -676,10 +684,10 @@ def secondary_translation_path(path, language, target):
 
 def translation_plans(args, document=None):
     languages = {args.source_language}
-    if args.secondary_source_language:
+    if args.secondary_source_language and document is None:
         languages.add(args.secondary_source_language)
     if document:
-        languages.update(track.get("language",args.source_language) for track in document["tracks"])
+        languages.update(track.get("language",args.source_language) for track in document["tracks"] if track["enabled"])
     plans = {}
     for language in sorted(languages):
         if language == args.target_language:
@@ -702,16 +710,18 @@ def translate_tracks(args, document, path, model, model_path):
         track.pop("translation_status", None)
         track.pop("translation_outdated", None)
         track.pop("translation_dictionary_review", None)
-        if not track["enabled"] or (not track["reviewed"] and
-                set(track["review_reasons"]) & {"low-confidence","ocr-ambiguity"}):
-            continue
         language = track.get("language",args.source_language)
         if language == args.target_language:
+            # A literal copy needs no inference or OCR-review approval. Keep
+            # inclusion/rejection decisions unchanged, including for short text.
             track["translated_text"] = track["text"]
             track["translation_status"] = "already-target-language"
             passed += 1
-        else:
-            groups.setdefault(language,[]).append(track)
+            continue
+        if not track["enabled"] or (getattr(args, "hide_text_for_review", False) and not track["reviewed"] and
+                set(track["review_reasons"]) & {"low-confidence","ocr-ambiguity"}):
+            continue
+        groups.setdefault(language,[]).append(track)
     if set(groups) == {args.source_language} and not passed:
         return _translate_track_group(args,result,path,model,model_path)
     if passed:
@@ -751,7 +761,8 @@ def _translate_track_group(args, document, path, model, model_path):
     progress_label = f"Visual translation ({args.source_language}->{args.target_language})"
     result["stage"], result["target_language"] = "translated", args.target_language
     eligible = [t for t in result["tracks"] if t["enabled"] and
-                (t["reviewed"] or not set(t["review_reasons"]) & {"low-confidence", "ocr-ambiguity"})]
+                (not getattr(args, "hide_text_for_review", False) or t["reviewed"] or
+                 not set(t["review_reasons"]) & {"low-confidence", "ocr-ambiguity"})]
     if not eligible:
         print("No accepted visual text to translate. Review OCR JSON and mark corrected tracks reviewed=true.", file=sys.stderr)
         print(format_progress(100, time.monotonic()-progress_started, progress_label, "0/0 unique blocks"), file=sys.stderr, flush=True)
@@ -847,6 +858,15 @@ def visual_output_paths(args, media):
 
 
 def run_video_translation(args):
+    if (getattr(args, "mirror_attributes", False) or getattr(args, "mirror_added_deleted_regions", False)) and not getattr(args, "mirror_back", False):
+        raise ValueError("--mirror-attributes and --mirror-added-deleted-regions require --mirror-back.")
+    if getattr(args, "mirror_added_deleted_regions", False) and not getattr(args, "mirror_attributes", False):
+        raise ValueError("--mirror-added-deleted-regions requires --mirror-attributes.")
+    if getattr(args, "mirror_back", False):
+        if getattr(args, "regroup", False):
+            raise ValueError("--mirror-back and --regroup cannot be combined.")
+        from .visual_pivot import run_mirror_back
+        return run_mirror_back(args)
     if getattr(args, "regroup", False):
         return run_group_similar_frames(args)
     args.source_language = normalize_language(args.source_language)
@@ -908,9 +928,17 @@ def run_video_translation(args):
         raise ValueError("Visual output requires .mp4; OCR/translation outputs require .json.")
     if len({ocr_path, translated_path, output}) != 3:
         raise ValueError("Visual output paths must be distinct.")
+    if "ocr" in stages:
+        review_dir = ocr_path.with_suffix(".review")
+        if review_dir.exists() and not review_dir.is_dir():
+            raise ValueError(f"Review image path is not a directory: {review_dir}")
+        if args.overwrite is not True and any(path.is_file() for path in review_dir.rglob("*")):
+            raise ValueError(f"Review image folder already contains files: {review_dir}\n"
+                             "Use --overwrite true to continue, or choose another --ocr-output path.")
     document = None
     if "ocr" not in stages and "translate" in stages:
-        document = load_visual(ocr_path,media,args.source_language)
+        from .visual_pivot import select_translation_source
+        document = select_translation_source(load_visual(ocr_path, media, None), args.source_language)
     if "translate" not in stages and "render" in stages:
         document = load_visual(translated_path,media,args.source_language,args.target_language)
     if document is not None:
@@ -944,9 +972,6 @@ def run_video_translation(args):
     if len(set(outputs)) != len(outputs):
         raise ValueError("Visual JSON, video and render report paths must be distinct.")
     if "ocr" in stages:
-        review_dir = ocr_path.with_suffix(".review")
-        if review_dir.exists() and not review_dir.is_dir():
-            raise ValueError(f"Review image path is not a directory: {review_dir}")
         outputs += tuple(path for pattern in ("t-*.png", "f-*.jpg", "text-*.png", "sample-*.jpg")
                          for path in review_dir.glob(pattern))
     # Skipped artifacts are protected inputs, never overwritten by another stage.
@@ -998,6 +1023,9 @@ def run_video_translation(args):
                               else settings["similar_frame_position_percent"]),
             count_percent=(args.count_threshold if getattr(args, "count_threshold", None) is not None
                            else settings["similar_frame_count_percent"]))
+        if getattr(args, "ocr_save_review_frames", "all") == "parent":
+            from .visual_review_frames import save_parent_review_frames
+            save_parent_review_frames(document, media, ocr_path.with_suffix(".review"))
         save_json(ocr_path, document, args.overwrite)
         args.result_ocr_json = ocr_path
         print(f"Wrote OCR tracks: {ocr_path}")

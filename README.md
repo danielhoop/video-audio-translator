@@ -37,14 +37,32 @@ Tk is included with standard Windows Python installations; Linux distributions
 may require their Python Tk package. The launcher adds no third-party dependencies.
 
 Choose a **file** or **folder**, then **Run complete translation pipeline** or an
-individual subcommand. All other commands appear in CLI order. A folder is a
+individual subcommand. Individual commands follow pipeline order, with review
+helpers beside their related stages and utilities (including `validate-config`)
+at the bottom. The **Command history** section below Utilities contains the
+**Show command history...** button. A folder is a
 search scope: each launch processes one selected input, rather than a batch.
 Search includes subfolders and skips model, environment, Git and clip-cache
 directories. Suggestions identify transcript/translation JSON, visual-text JSON,
 subtitles and narration, prioritizing related source metadata and names such as
 `<stem>_generated/<stem>.<language>.json` and `<stem>.<language>.voices.m4a`.
 Use the editable input dropdown, **Suggestions…**, or **Browse…** to choose a file.
-Outputs are not filled with existing artifacts automatically.
+Output fields do not offer existing-file suggestions. Leave them blank to use
+the command's standard output location and naming (or configured overrides),
+including time intervals for partial selections. Use **Browse…** or type an
+explicit path to override naming or reuse an existing output for a skipped step.
+
+Descriptions, headings, argument names, help, defaults and status messages are
+selectable: drag to mark text and use **Ctrl+C** (macOS: **Command+C**), or
+right-click for **Copy** / **Select all**. Right-click a button or checkbox to
+**Copy label text** without activating it. This applies to the separate launcher
+and its wizard/output windows.
+
+Hover over **ⓘ** to the right of any command (including the complete pipeline) for
+a detailed explanation of when to use it, which files it reads/writes, and what
+to do next. A tooltip appears beside the icon without opening a normal window.
+Keep the pointer over the tooltip to read, scroll, select and copy its text;
+move away to dismiss it. Clicking the icon also shows the tooltip.
 
 The pipeline wizard visits general settings and each pipeline stage. **Skip this
 step** generates the matching `--skip` argument. When reusing completed stages,
@@ -60,14 +78,31 @@ field. Repeated parameters accept **one value per line**, without shell quoting.
 The execution context selects the working directory (used for relative model and
 argument paths) and optional configuration. If you change `--config` within a
 form, click **Reload config defaults** to refresh the displayed default hints.
+On first startup, Working directory defaults to the startup project folder.
+The source field starts with that folder's `media` subfolder if it exists, or the
+working directory otherwise, and searches it for inputs. After selecting a source, subsequent
+source dialogs start there. A working directory without `.venv` shows a warning:
+the project folder usually contains `.venv`, `models` and `src`, with the default
+configuration at `src/video_audio_translator/config.json`. The warning is advisory.
+Your last valid working-directory choice is
+saved as `gui-settings.json` beside command history in the user AppData/XDG state
+folder and restored on startup. Missing saved folders fall back to the normal
+default. An explicit `--working-directory` overrides the saved choice.
 The exact command updates while editing and remains visible on the final review
-page. **Copy command** produces a PowerShell command on Windows and a POSIX shell
-command elsewhere; run it from the displayed working directory.
+page. On Windows, **Powershell <> cmd**, beside **Reload config defaults**, switches
+the preview and **Copy command** between PowerShell and Command Prompt syntax.
+The preview heading shows the selected syntax; PowerShell is the initial default.
+Other platforms use POSIX shell syntax. Run copied commands from the displayed
+working directory.
 
 **Start command** invokes the CLI as a child process and opens an additional
 window with its merged output, completion/exit status, **Copy output**, and
 **Stop command**. Optionally choose a **new log filename** on the review page to
-record the complete CLI output; existing logs are protected. The live window
+record the complete CLI output; existing logs are protected. **Suggest...** fills
+in a log path beside the input, retaining its base name and language suffix and
+adding the subcommand name and `.log` (for example,
+`documentary.de.review-transcript.log`). If that path exists, it adds a number.
+The live window
 retains a bounded recent history. The GUI runs the CLI noninteractively: explicitly
 set `--auto-install=true` to authorize missing dependencies/model downloads and
 `--overwrite=true` to replace outputs. Without those settings, the CLI may stop
@@ -75,7 +110,7 @@ with instructions instead of asking terminal questions. Stopping a command keeps
 already completed files and resumable caches; incomplete final outputs follow
 the CLI's existing staged-publication rules.
 
-**Command history…** lists previously started operations, newest first. Select a
+**Show command history...** lists previously started operations, newest first. Select a
 call and choose **Load settings** (or double-click it) to restore its command,
 parameters, skipped stages, configuration path and working directory into an
 editable form/wizard. It does not execute until you review and start it. The CLI
@@ -892,6 +927,7 @@ This assembly step performs no OCR, translation or speech synthesis.
 | `--with-text PATH` | Prepared translated visual JSON to render while replacing audio. Must match the input video and `--language`. Writes an adjacent `.render.json` report. | None |
 | `--font PATH` | Font for visual text when using `--with-text`. | Visual rendering configuration, then system font |
 | `--text-background-sampling single\|grouped` | Sample overlapping rendered text backgrounds together on each frame, or independently with `single`. Used with `--with-text`. | `grouped` |
+| `--hide-text-for-review [true\|false]` | With `--with-text`, hide overlays with unresolved blocking review flags. Rejected/excluded regions always stay hidden. | `false` |
 | `--output PATH` | Final MP4 path. | `<audio-folder>/<original-video-stem>.<language>.mp4` |
 | `--language CODE` | Narration language, used for the audio track tag and default filename. | `en` |
 | `--config PATH` | Application configuration JSON. | Packaged `config.json` |
@@ -939,6 +975,51 @@ and narration together requires mixing them into one track; mux does not mix.
 
 ### translate-video-text
 
+`translate-visual-text` is an alias of this command, using the same configuration defaults.
+
+For German → English → Russian, first create and review the English visual JSON.
+Reuse it with English selected as the source language:
+
+```powershell
+python -m video_audio_translator translate-video-text --input media/documentary.mp4 --skip ocr --source-language en --target-language ru --ocr-output media/documentary_generated/documentary.visual.en.json --stop-after translate
+```
+
+The resulting `documentary.visual.ru.json` stores English as corrected source text
+and Russian as target text. Raw German OCR, observations and frame OCR remain
+unchanged. Enabled regions need current, nonempty English translations; complete
+pending/stale translations first. Excluded regions without English retain their
+original source language and remain excluded. Use the same time-range arguments
+as the existing visual JSON when processing a range.
+
+After editing English text in the Russian file, sync back:
+
+```powershell
+python -m video_audio_translator translate-visual-text --mirror-back --input media/documentary_generated/documentary.visual.ru.json --output media/documentary_generated/documentary.visual.en.json --overwrite
+```
+
+This detects English as the unique shared language and copies English source
+text into English target fields. By default, only text is synced for matching
+track IDs; destination inclusion/review flags, layout, regions and parent/child
+families stay unchanged. Mismatched region IDs stop the operation before saving.
+Text-dependent translation status, dictionary metrics
+and frame text lengths are updated as needed.
+
+Add `--mirror-attributes` alongside `--mirror-back` to also sync inclusion (Incl.),
+review flags, technical layout attributes and parent/child families.
+To explicitly sync added/deleted regions, also add `--mirror-added-deleted-regions`;
+this requires `--mirror-attributes`. New regions use their original
+German OCR as destination source text. All modes preserve existing German source
+text and raw OCR in the destination.
+Files must describe the same media and range. Ambiguous shared languages, pending
+target translations and new regions lacking original-language evidence fail
+before saving. Save and close active review sessions before mirroring. Omit
+`--overwrite` to ask before replacing the destination interactively.
+
+The GUI's **translate-video-text** form exposes **mirror-back**, **mirror-attributes**,
+**mirror-added-deleted-regions**, **input**,
+**output**, **source-language**, **ocr-output** and **translation-output**;
+input suggestions include visual JSONs and videos.
+
 Translate text embedded in a video, including moving labels and complex
 backgrounds, using readable solid text boxes. This is an independent three-stage pipeline:
 **OCR and review → translate unique text blocks → render continuous overlays**.
@@ -963,21 +1044,24 @@ distribution alongside one already used for synthesis.
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
 | `--input PATH` | Original video; with `--regroup`, existing OCR or translated visual JSON. | Required |
-| `--output PATH` | Rendered MP4; with `--regroup`, destination JSON. | `<input-folder>/<stem>_generated/<stem>.visual.<target>.mp4`; regroup defaults to input |
+| `--output PATH` | Rendered MP4; with `--regroup`, destination JSON; with `--mirror-back`, existing JSON to update. | `<input-folder>/<stem>_generated/<stem>.visual.<target>.mp4`; regroup defaults to input |
 | `--regroup` | Rebuild saved frame families only, without OCR, translation or rendering. Normal overwrite approval applies, including in-place updates. | Disabled |
-| `--ocr-output PATH` | Editable source visual-text JSON; with `--skip ocr`, reads an existing source or translated JSON, using its corrected source text. | Same folder, `<stem>.visual.<source>.json` |
+| `--mirror-back` | Sync only the unique overlapping language's text for matching track IDs from `--input` into existing `--output`. No inference. Requires overwrite approval; cannot combine with `--regroup`. | Disabled |
+| `--mirror-attributes` | With `--mirror-back`, also sync inclusion (Incl.), review/layout attributes and parent/child frame families. Region IDs must still match. | Disabled |
+| `--mirror-added-deleted-regions` | Explicitly allow added/deleted region IDs to follow the input's layout. Requires `--mirror-back --mirror-attributes`; otherwise mismatches abort before saving. | Disabled |
+| `--ocr-output PATH` | Editable source visual-text JSON; with `--skip ocr`, selects corrected source or translated target text according to `--source-language` and saved language metadata. | Same folder, `<stem>.visual.<source>.json` |
 | `--translation-output PATH` | Editable translated visual-text JSON. | Same folder, `<stem>.visual.<target>.json` |
 | `--translated-audio PATH` | Optional AAC/M4A narration to replace the selected original audio track during rendering. Other audio tracks are copied. | None; copy original audio |
 | `--audio-stream N` | Zero-based original audio track to replace; requires `--translated-audio`. | Narration report's `source.audio_stream`, otherwise `0` |
-| `--source-language CODE` | Explicit OCR source language. The shipped OCR model declares `de`, `en`, `fr`, `it`, `es`, `pt`, `nl`. | `de` |
+| `--source-language CODE` | Explicit OCR language, or the primary source/saved target language to read from reused JSON. The shipped OCR model declares `de`, `en`, `fr`, `it`, `es`, `pt`, `nl`. | `de` |
 | `--secondary-source-language CODE` | Optional second source language. Select the more plausible language per block using dictionary evidence. Must differ from primary. | None |
-| `--target-language CODE` | Translation/rendering language; source and target must differ. | Required except with `--stop-after ocr` or `--regroup` |
+| `--target-language CODE` | Translation/rendering language; source and target must differ. | Required except with `--stop-after ocr`, `--regroup` or `--mirror-back` |
 | `--video-translation-interval SECONDS` | Positive time between OCR samples, with milliseconds using `.` or `,` (for example `0.125` or `0,125`). Actual samples use available video frames. | `1` |
 | `--similar-frame-parent-position N`, `--parent-position N` | Choose the 1-based member of each similar-frame group as its parent. Groups use rectangle geometry only. | `2`, configurable under `video-translation.similar_frame_parent_position` |
-| `--family-builder static\|dynamic` | Choose a fixed first-frame reference or chain consecutive matching frames when building families. | `static`, from `video-translation.family_builder` |
+| `--family-builder static\|dynamic` | Choose a fixed first-frame reference or chain consecutive matching frames when building families. | `dynamic`, from `video-translation.family_builder` |
 | `--lookahead-seconds N` | Family comparison window; dynamic mode never extends past this limit. | `60`, from `video-translation.similar_frame_lookahead_seconds` |
 | `--minimum-frames N` | Minimum following samples compared in static mode; may extend its time window. Ignored in dynamic mode. | `60`, from `video-translation.similar_frame_minimum_frames` |
-| `--position-threshold PERCENT` | Rectangle corner tolerance, from 0 to 100, for either grouping method. | `3`, from `video-translation.similar_frame_position_percent` |
+| `--position-threshold PERCENT` | Average rectangle corner difference as a percentage of frame width/height, from 0 to 100, for either grouping method. | `3`, from `video-translation.similar_frame_position_percent` |
 | `--count-threshold PERCENT` | Rectangle count difference tolerance, from 0 to 100, for either grouping method. | `20`, from `video-translation.similar_frame_count_percent` |
 | `--ocr-backend NAME` | Registered OCR adapter. | `rapidocr` |
 | `--ocr-model-path PATH` | Local OCR model directory. | `models/pp-ocrv5-latin` |
@@ -986,6 +1070,7 @@ distribution alongside one already used for synthesis.
 | `--ocr-auto-concat [true\|false]` | Join leading/trailing single-letter OCR fragments when dictionary evidence supports the combined word, for all orientations. Preserve digits, punctuation boundaries and common intact words. Keep raw OCR and correction evidence. | `true`, configured under `defaults.translate-video-text.ocr-auto-concat` |
 | `--ocr-backend-option KEY=VALUE` | Repeatable typed OCR settings: `text_score` and `box_thresh` (fractions, default `0.5`). The existing `threads=N` spelling (1–64) remains supported; an explicit `--ocr-threads` wins. | None |
 | `--ocr-review-confidence FRACTION` | Confidence below which OCR needs review or a confirming higher-confidence crop retry. Accepts `0`–`1`; e.g. `0.9` means 90%. | `video-translation.ocr_review_confidence` (`0.85`) |
+| `--ocr-save-review-frames all\|parent\|none` | Save full-frame review JPEGs: `all` saves each actual OCR event; `parent` saves family parents and ungrouped samples; `none` saves no full frames. Text crops are retained. | `all`, configurable under `defaults.translate-video-text.ocr-save-review-frames` |
 | `--ocr-min-length N` | Automatically discard blocks with fewer than N letters/digits, retaining JSON entries and review images; `0` disables. Whitespace/punctuation do not count. | `3` |
 | `--translation-backend NAME` | Existing registered text translation adapter. | Configured translation backend |
 | `--translation-model-path PATH` | Local translation model directory. | Resolved language-pair directory |
@@ -994,6 +1079,7 @@ distribution alongside one already used for synthesis.
 | `--batch-size N` | Maximum translation batch size. | `4` |
 | `--font PATH` | Font with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
 | `--text-background-sampling single\|grouped` | Share one median background across all corners of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
+| `--hide-text-for-review [true\|false]` | Restore review filtering: skip low-confidence/ambiguous unaccepted OCR during translation and hide overlays with unresolved blocking review flags. Bare flag means `true`. | `false` |
 | `--glossary PATH` | UTF-8 JSON object mapping exact recognized blocks to accepted source-language corrections. | None |
 | `--skip STAGE` | Reuse saved artifacts; repeat for `ocr`, `translate`, `render`. Skipped backends are not initialized. | None |
 | `--stop-after STAGE` | Stop after `ocr`, `translate`, or `render`. | `render` |
@@ -1017,7 +1103,16 @@ rectangle-count (20%) thresholds. The second matching frame is the parent by
 default; `--similar-frame-parent-position` selects another member. Parent/child
 groups are saved in the visual JSON and carried into the translated JSON.
 
-Use `--family-builder dynamic` to compare the first sample with the next, then
+Use `--ocr-save-review-frames none` to avoid exporting full-frame review pictures,
+or `parent` to save only family parents and ungrouped samples. Text crops remain
+available. The visual JSON records this choice. Review uses referenced JPEGs
+first for `all` (also the default for older JSON without this metadata), then
+extracts from the original video if the file is missing. Null image references
+go straight to video without a disk search. `parent` and `none` use video by default.
+Review can load missing context pictures from the original video;
+when neither is available it shows a message and keeps text review usable.
+
+The default `--family-builder dynamic` compares the first sample with the next, then
 each matching child with the following sample. The first mismatch completes the
 family. Dynamic families stop at the lookahead limit (60 seconds by default),
 without extending it for the minimum sample count. `static` preserves the original
@@ -1061,8 +1156,13 @@ Dynamic search walks consecutive samples until a mismatch; copying passes the
 updated first child's text/review decisions to the next selected child, and so on.
 When the parent is inside the family, earlier children are visited backwards and
 later children forwards, each starting from the parent. Automatic parent-edit
-propagation uses this choice too, with the child-region matching thresholds from
-the review settings. Static copying continues to use the original parent for every
+propagation uses the algorithm and time limit saved in each family's detection
+metadata, falling back to the copy settings for older families without them.
+The child-region matching thresholds come from the review settings. Dynamic
+position matching compares each child with the preceding matched sample, using
+original sampled rectangles even after earlier edits copied a different layout.
+A mismatch stops that direction; the other direction proceeds independently.
+Static copying continues to use the original parent for every
 destination. These choices are saved per JSON when you apply the settings.
 
 **Comparison text** selects `original` OCR (the default) or `corrected` current
@@ -1072,7 +1172,10 @@ this choice does not change the separate exact-string rectangle pairing rule.
 The OCR JSON records source text, timestamps/PTS, polygons and bounding boxes in
 original-frame pixels, lines, confidence, background/foreground colors, and review
 reasons. Its adjacent `.review` directory contains annotated sampled images and
-text crops. Future OCR runs use `f-000001` frame IDs/`f-000001.jpg` images and
+text crops. When OCR is enabled, startup stops without prompting if this directory
+already contains any files (including in subdirectories) and `--overwrite` is
+omitted or false. Use `--overwrite true` to continue or choose another `--ocr-output`.
+Future OCR runs use `f-000001` frame IDs/`f-000001.jpg` images and
 `t-000001` text IDs (with `t-` crop filenames). Existing names remain readable.
 Use [review-video-text](#review-video-text) to accept, edit or reject
 regions in a local GUI. New tracks store direct `review_crop` and `review_image`
@@ -1085,13 +1188,20 @@ its enclosing `bbox`.
 Source and translation dictionary coverage use local Hunspell-format dictionaries through Spylls.
 The German dictionary recognizes inflected forms and compounds, including novel
 combinations such as `Tischbeinkorrektur`. Coverage counts whole words equally;
-`In ein@m Haus` has 66.7% coverage. Normal outer punctuation is ignored, while
-internal OCR errors remain part of the word. Pure numbers are not assessed words.
+`In ein@m Haus` has 66.7% coverage. Source and target checks split on whitespace,
+Unicode punctuation (including hyphens, dashes, slashes, periods and brackets),
+and `+`, `|`, `=`, `÷`, `×`. Internal apostrophes stay within words; embedded
+`@`, `#`, `%` remain visible to the dictionary as potential OCR errors.
+Outer punctuation/symbols are ignored. Pure numbers are not assessed words.
 Names and technical terms can still be unknown; this check preserves the text.
 Low coverage adds `low-dictionary-coverage` to **Needs review**. The separate source
 and translation coverage filters show low scores. The GUI shows counts and unknown words. Translation
-remains available for this flag so its result can help review; ambiguous character
-alternatives and low-confidence OCR still require acceptance.
+remains available for this flag so its result can help review. By default,
+ambiguous and low-confidence OCR is also translated, and review flags do not
+hide translated overlays. Enable `--hide-text-for-review` to restore acceptance
+requirements. This option is available in the main GUI's `translate-video-text`,
+`mux` and `run` forms (`run`: Visual Text step). It does not mark text as reviewed
+or clear warnings. Rejected/excluded regions stay excluded in either mode.
 
 Configure the check under `dictionary-review` in `config.json`:
 
@@ -1148,8 +1258,10 @@ when it is substantially more plausible, otherwise preferring the primary
 language. This is a heuristic, **not a second OCR accuracy score**: names, short
 words and shared terms may remain ambiguous. Each track stores `language` and
 `language_evidence`; the GUI lets you override the selected language. Text already
-in the target language preserves its original video region without translation
-or an overlay. Other languages use their configured translation pairs; unavailable
+in the target language is copied exactly into `translated_text`, without model
+inference, and preserves its original video region without an overlay. This copy
+also applies to review-filtered and excluded regions without changing their
+inclusion or review decisions. Other languages use their configured translation pairs; unavailable
 pairs fail before inference. Secondary-language models use configured directories;
 `--translation-model-path` overrides the primary pair only. Saved secondary-language
 settings are inherited when reusing JSON.
@@ -1195,10 +1307,10 @@ If it still does not fit, the font stays at the configured `minimum_font_size`
 (default 10 pixels) and the box grows by the smallest fitting equal amount on all
 four sides. At frame edges, growth moves to the opposite side; the box stays within
 the frame. The render report records enlargement, font size and final box bounds.
-Text that cannot fit even in the full frame, missing glyphs,
-or unresolved OCR ambiguity can still leave the original region
-unchanged. Text is never silently clipped. Manual acceptance can override OCR
-review flags; inspect the preview.
+Text that cannot fit even in the full frame or has missing glyphs can still
+leave the original region unchanged. With `--hide-text-for-review`, unresolved
+blocking review flags also preserve the original region. Text is never silently
+clipped. Manual acceptance can resolve OCR review flags; inspect the preview.
 
 The initial renderer supports one unrotated, even-sized, ordinary 8-bit video
 stream. Translations are horizontal boxes at sampled positions, without continuous
@@ -1240,6 +1352,13 @@ areas together; one undo restores both. OCR-only files show the source editor.
 and opens **Review similar texts** with that saved item as the reference. It starts
 with original source OCR comparison, so a correction can be reviewed against items
 with the same original reading.
+**Save & apply to selected**, to its left, saves the current edits and enters text
+copy mode. Select destination text elements and click **Copy to selected**.
+The yellow copy notice identifies the source. The shown text list stays fixed
+through saves and background updates, even if the saved source no longer matches
+the filter. Changing a filter or search rebuilds the list; copying successfully
+or cancelling restores normal refreshes. Cancelling with an unsaved editor draft
+keeps it intact and defers the refresh until navigation or saving.
 The opening dictionary check runs in the background before displaying review rows.
 **Source dict.** and **Translation dict.** show separate percentages; the latter
 column appears when translations exist. `—` means unassessed/skipped, whereas `0%`
@@ -1436,8 +1555,9 @@ while the switch is active, even if you then select multiple rows. Turn it off
 and select another single frame to choose a different source. Its caption names
 the fixed source and enabled metrics. Searching runs in the background; toggling this
 view does not transfer text, approve items or save changes.
-Thumbnails reuse the saved sample images and load only for visible rows; no extra
-OCR or text crops are generated.
+Thumbnails load in the background for visible rows and up to 15 displayed rows
+above and below the viewport. Visible rows take priority, and nearby thumbnails
+stay cached for scrolling. No extra OCR or text crops are generated.
 
 Select one or more frame rows, then choose **Reject all text in selected frames**.
 Alternatively, right-click one of the selected frame rows and choose
@@ -1462,6 +1582,10 @@ the main window; rerun translation/rendering with OCR skipped to apply saved dec
 In **Review frames**, **Contains accepted text** shows frames containing at least
 one **Included** text, regardless of Done or explicit review status. **Hide children**
 and the other filters still apply.
+Closing and reopening **Review frames** within the same video-text review session
+restores its size, position, maximized state and full-screen mode. The normal
+window geometry is retained while maximized or full-screen; minimizing does not
+replace the remembered state.
 
 In both review lists, filtering keeps the current selection when possible. If it
 is hidden, selection moves to the nearest visible row above it in the current
@@ -1490,8 +1614,49 @@ Unmatched tracks keep their attributes.
 The family declaration and propagated edits can be undone together with **Undo last save**
 in the main review window. The family-selection buttons appear only in this mode.
 
-Both **Video text review** and **Review frames** offer **Show final text**
-(initially off). **Show final text** and **Hide children** share their current values
+For JSON files with source and target languages, **Missing translation** shows
+included regions needing a translation but lacking target text. **Outdated
+translation** shows included regions whose translation is marked outdated.
+Already-target-language regions are excluded from both. Existing search,
+confidence and Hide children settings still apply; turn off Hide children to
+inspect every affected region.
+
+When you agree to **Save edits before continuing?**, the current element is
+marked **Done** before its edits are saved. A failed immediate save restores
+the checkbox; undo restores the previous text and Done state together.
+
+Press **Esc** to cancel text-copy mode, frame-copy mode or child-frame selection.
+In Review frames, Esc also exits a similar-frames or family-only view. It leaves
+the review window open and preserves editor drafts; cancelling a pending mode
+does not save or undo changes already applied.
+
+Review details, paths, displayed reference text and status messages can be
+selected with the mouse and copied with **Ctrl+C** or the right-click menu.
+Right-click a button or clickable label to copy its caption while preserving
+its normal action. Displayed information remains read-only.
+
+In **Video text review**, review action buttons, navigation and the status footer
+appear below the left-hand table.
+**Previous** and **Next** sit together on the left. The right-aligned action row
+orders **Reject & apply to similar**, **Save & apply to selected**, **Save & apply to similar**, then
+**Accept / save edits**. In narrow panes, that group scrolls horizontally inside
+its own container; all controls stay within the left panel.
+Use **Hide details** at the top right to collapse track metadata and make more
+space for the previews. **Show details** restores it. This choice is saved in
+each JSON and stays in effect when navigating or reopening that file; editor
+drafts are preserved when toggling it.
+Image previews grow up to 100% of their native size, fitting the pane width.
+Once that limit is reached, extra vertical space expands the source and
+translation editors. Smaller windows shrink the images while retaining usable
+editors; missing images also release their unused space.
+
+For translated JSON, the language dropdown immediately left of **Render text**
+chooses which saved language to preview. The target language is selected initially;
+source-language previews use corrected source text. Both review windows share
+the selection, saved per JSON, without changing text or video export settings.
+
+Both **Video text review** and **Review frames** offer **Render text**
+(initially off). **Render text** and **Hide children** share their current values
 between both screens and are saved in the opened JSON. Reopening the JSON restores
 its saved choices; older files without saved choices use the current in-memory
 settings (initial defaults: final text off, children hidden).
@@ -1499,19 +1664,47 @@ Explicit navigation to a child can reveal that frame without changing the saved
 Hide children setting. In the frame list, **[child]** marks children; the **Family**
 column identifies their parent.
 
-**Show final text** overlays the current saved translations on the displayed
+**Render text** overlays the current saved translations on the displayed
 context frame using the video renderer's font, layout and inclusion rules.
-Excluded text, missing translations, and text blocked by review or
-layout checks keep their original pixels. For the current feature test, overlap
-blocking is disabled in both previews and video export: overlays may cover other
-text blocks. Rendering runs in the background;
+Excluded text, missing/pending translations, and text blocked by
+layout checks keep their original pixels. Review flags alone do not hide preview
+overlays. Multiline text blocks are left-aligned; single-line labels stay centered.
+Preview and video export resolve overlapping rendered textboxes using
+fixed original ordering: downward and rightward passes repeat until the layout
+settles, with at most eight passes per direction. Movement that creates another
+collision is checked again.
+The smaller overlap dimension selects the direction; ties move horizontally.
+Groups crossing a frame edge shift back together. Groups too large to fit shrink
+uniformly; if this would reduce text below the configured minimum font size,
+the affected group retains its original positions. Remaining overlaps after the
+bounded passes are reported without further movement or fallback.
+Backgrounds are sampled at the original positions before any changes, retaining
+grouped sampling. Original text regions are covered before moved text is drawn.
+Saved text, geometry and timing remain unchanged; video reports include the
+per-frame-layout positions, scales, fallback reasons and remaining overlaps.
+Rendering runs in the background;
 switching the checkbox does not save or discard editor changes. Double-click
 the preview to enlarge it. The preview uses sampled images, so existing OCR
 outlines may remain visible.
 
+In **Review frames**, **Accept all text in this frame** accepts every saved text
+element, includes it and marks it Done in one undoable save. With several frames
+selected, the action applies to all of them. Existing source and translated
+wording is retained; normal parent-to-child propagation still applies.
+
+**View all text elements in frame**, below **View frame family**, returns to
+**Video text review** with a highlighted **Elements from selected frames** filter.
+It supports multiple selected frames and includes text active on their timelines,
+even without a saved observation. Entry opens the All view, clears the search and
+resets the confidence filter; Regex settings and Hide children preferences stay
+unchanged. Selected-frame elements remain visible despite Hide children. Search,
+review status and confidence filters then narrow that set. Its **Clear** button
+removes only the selected-frame restriction, keeping those additional filters.
+The frame selection uses internal membership, without a generated search or regex.
+
 To copy a frame to destinations you choose, right-click the source in **Review
 frames** and choose **Copy -> selected**. A bold black instruction
-on a green background marks copy mode and names the source. Select destination
+on a yellow background marks copy mode and names the source. Select destination
 frames, choose the copy mode in the dropdown to the right of **Cancel copy**,
 then click **Copy to selected frames** at the bottom left. The dropdown offers
 the same matching/layout modes as **Copy -> similar**. Both actions share the
@@ -1521,19 +1714,50 @@ the choice and Cancel preserves the previous preference.
 The source frame has a yellow background and a **[COPY SOURCE]** marker, which
 remains visible when you select other frames. Frames whose text elements are all
 accepted have a light green background outside this source highlight.
+Frames with no text or with every text element excluded have a pale red background.
 This copies source text, translations and review decisions according to the chosen
 matching/layout mode as one undoable batch; the source itself is skipped
 if selected. **Cancel copy** leaves frames unchanged.
+Choosing **Transfer everything 1:1, including rectangle positions** also marks all
+source elements **Done**, preserving their inclusion and exclusion choices.
+This is a hard replacement: the same source element IDs are displayed throughout
+the selected frames, with the source's text, translation, rectangles, orientation
+and style. The source's display spans are extended; gaps between selected frames
+remain gaps. Other destination elements are suppressed only in those spans.
+Completely suppressed elements are disabled and hidden in the review interfaces,
+but retained in JSON as backups. Elements that also appear outside the selection
+remain available there. Original OCR evidence and original start/end metadata are
+retained. No duplicate per-frame elements are created. Completion, display-span
+changes and backup suppression share one undo entry. Explicit 1:1 copies reach
+every chosen frame without applying similarity lookahead or chained matching.
+
+The text table's **Hide children** setting uses actual sampled frame membership,
+so text appearing in a parent remains visible even when its saved image comes
+from a child.
+
+For an immediate full-layout copy to the entire family, right-click its source
+frame and choose **Copy 1:1 -> family**, directly below **Copy -> selected**.
+The source can be a parent or child. Every other family member receives the
+**Transfer everything 1:1, including rectangle positions** mode, including hidden
+children and members outside the similarity lookahead. It uses the same shared,
+gapped display spans and hidden destination backups as **Copy -> selected** in
+full 1:1 mode. Automatic saving of a parent text remains a separate operation:
+it updates only matching child elements. Your preferred copy mode is preserved, and **Undo last save**
+reverses the batch. The action is disabled for frames without a family.
+
+Ordinary frame search, selected-frame filtering, frame counts and rendering use
+the same display-span membership. A text element may be listed under several
+frames while remaining one shared element in the JSON.
 
 To reuse corrections on repeated diagrams, right-click a source frame and choose
 **Copy -> similar**.
 The dialog defaults to **rectangles**, comparing all detected text rectangles,
 including excluded regions. Coordinates are normalized by image width/height.
 Frames qualify for comparison when their rectangle count differs by at most
-**20% of the source count**. For one rectangle, the average difference between
-its four corner coordinates must be below **3%**. For multiple rectangles, every
-coordinate must differ by less than the threshold; each destination rectangle
-can match once. At least **80% of source rectangles** must match. The position
+**20% of the source count**. For each rectangle pair, average the eight absolute
+corner differences (four x differences divided by frame width and four y
+differences divided by frame height), then multiply by 100. This average must
+be below **3%**; each destination rectangle can match once. At least **80% of source rectangles** must match. The position
 threshold and count tolerance are configurable; changing count tolerance also
 changes the required matching percentage to `100% - count tolerance`.
 
@@ -1562,9 +1786,9 @@ The **Match individual rectangles for transfer** section controls which source
 rectangle pairs with which destination rectangle, independently of the frame
 similarity controls above it. Enable **Exact string match** (the default),
 **Rectangle position**, or both. Exact matching compares original raw OCR strings
-case-sensitively. Position matching checks all four corner coordinates against the
-adjustable **% position tolerance** (default 3), normalized by image width/height;
-each coordinate must be within that tolerance. Zero requires identical positions.
+case-sensitively. Position matching averages the eight corner-axis differences,
+normalized by image width/height, against the adjustable **% position tolerance**
+(default 3); the average must be within that tolerance. Zero requires identical positions.
 With both methods enabled, **And** requires both; **Or** accepts either. Every
 rectangle can be paired only once, with closer eligible rectangles paired first.
 
@@ -1673,6 +1897,8 @@ The following differences apply when combining the stages:
   `defaults.translate-video-text`; the source language follows transcription.
   OCR runs on CPU. The visual translation device follows an explicit pipeline
   device override. With mux skipped, the rendered video retains original audio.
+  Review flags do not hide overlays by default. `--hide-text-for-review [true|false]`
+  restores review filtering and inherits `defaults.translate-video-text.hide-text-for-review`.
 - **Mixed-language input:** `--multilingual-source` enables transcription language
   tagging; `--language-confidence-threshold` defaults to `0.85`, with the same
   strict comparison and fallback rules as [transcribe](#transcribe). Translation

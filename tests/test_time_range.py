@@ -178,6 +178,7 @@ class RangeTests(unittest.TestCase):
                     command_parsers(parser)[name].set_defaults(range_from=1, range_to=2)
                 invocation = ["run", "--input", str(media), "--source-language", "de", "--target-language", "en",
                               "--from", "10", "--to", "20", "--translate-visual-text", mode,
+                              "--hide-text-for-review", str(mode == "extract").lower(),
                               "--skip", "validate-config", "--device", "cpu"]
                 if skip_mux:
                     invocation += ["--skip", "mux"]
@@ -205,10 +206,12 @@ class RangeTests(unittest.TestCase):
                     elif stage.command == "synthesize":
                         stage.result_audio = stage.output
                     elif stage.command == "translate-video-text":
+                        self.assertEqual(stage.hide_text_for_review, mode == "extract")
                         self.assertEqual(stage.stop_after, "translate" if mode == "extract" else "render")
                         if mode == "extract-and-integrate":
                             stage.result_video = root / "visual.mp4"
                     elif stage.command == "mux":
+                        self.assertEqual(stage.hide_text_for_review, mode == "extract")
                         self.assertEqual(stage.input, root / "visual.mp4" if mode == "extract-and-integrate" else media)
                         stage.result_video = stage.output
                     return 0

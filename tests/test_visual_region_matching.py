@@ -30,10 +30,12 @@ class RegionMatchingTests(unittest.TestCase):
         self.assertEqual(self.plan(position=True,operator="And")["pairs"],[(0,0)])
         self.assertEqual(set(self.plan(position=True,operator="Or")["pairs"]),{(0,0),(1,1)})
 
-    def test_tolerance_checks_each_corner_and_uses_image_dimensions(self):
-        self.assertEqual(self.plan(exact_text=False,position=True,position_percent=1)["pairs"],[])
-        self.assertEqual(len(self.plan(exact_text=False,position=True,position_percent=2)["pairs"]),2)
-        self.destinations[0]["bbox"][3] += 8  # 4% of image height.
+    def test_tolerance_averages_corner_axes_and_uses_image_dimensions(self):
+        self.assertEqual(self.plan(exact_text=False,position=True,position_percent=0.9)["pairs"],[])
+        self.assertEqual(len(self.plan(exact_text=False,position=True,position_percent=1)["pairs"]),2)
+        self.destinations[0]["bbox"][3] += 8  # One edge adds 4% / 4 to the mean.
+        self.assertEqual(len(self.plan(exact_text=False,position=True)["pairs"]),2)
+        self.destinations[0]["bbox"][3] += 16  # Mean now exceeds 3%.
         self.assertEqual(self.plan(exact_text=False,position=True)["pairs"],[(1,1)])
         self.assertEqual(set(self.plan(position=True,operator="Or")["pairs"]),{(0,0),(1,1)})
 

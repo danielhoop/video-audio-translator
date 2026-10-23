@@ -78,7 +78,10 @@ class SimilarityTests(unittest.TestCase):
                                              "raw_text":"raw-a","raw_text_length":5,"raw_texts":["raw-a"]}]}
         frame = frames_for_transfer(data)[-1]
         self.assertEqual(frame["name"],"sample-000003.jpg")
-        self.assertEqual(frame["track_ids"],["s1"])
+        # The OCR summary remains, but an observation outside the track's
+        # display lifetime must not become a visible text element.
+        self.assertEqual(frame["track_ids"],[])
+        self.assertEqual(frame["raw_text"], "raw-a")
 
 
 class TransferSessionTests(unittest.TestCase):
@@ -116,31 +119,32 @@ class TransferSessionTests(unittest.TestCase):
 
     def test_layout_mode_transfers_rectangles_and_decisions_without_overwriting_raw(self):
         self.session.transfer_frames(self.sources,[self.target],"replace_layout")
-        self.assertEqual(self.session.track("t1")["bbox"],self.sources[0]["bbox"])
-        self.assertEqual(self.session.track("t2")["text"],"Beta")
+        displayed = {frame["name"]: frame["track_ids"] for frame in frames_for_transfer(self.session.document)}
+        self.assertEqual(displayed[self.target["name"]], ["s1", "s2"])
+        self.assertEqual(self.session.track("t1")["bbox"], [20, 20, 100, 50])
+        self.assertEqual(self.session.track("t2")["text"],"before C")
         self.assertFalse(self.session.track("t2")["enabled"])
         self.assertEqual(self.session.track("t2")["raw_text"],"raw-c")
-        self.assertTrue(self.session.track("t1")["sample_background"])
-        self.assertTrue(self.session.track("t2")["sample_background"])
+        self.assertTrue(self.session.track("t1")["copy_backup"])
+        self.assertTrue(self.session.track("t2")["copy_backup"])
         self.assertNotIn("sample_background", self.session.track("s1"))
         self.session.undo()
         self.assertEqual(self.session.document,self.data)
 
-    def test_layout_can_add_missing_regions_and_undo_removes_created_tracks(self):
+    def test_layout_reuses_authoritative_regions_without_creating_duplicate_tracks(self):
         original_raw = {frame["name"]:frame["raw_text"] for frame in frames_for_transfer(self.session.document)}
         self.target["track_ids"] = ["t1"]
         self.session.transfer_frames(self.sources,[self.target],"replace_layout")
         created = [track for track in self.session.document["tracks"] if track["id"].startswith("transfer-")]
-        self.assertEqual(len(created),1)
-        self.assertTrue(created[0]["sample_background"])
-        self.assertEqual(created[0]["raw_text"],"")
-        self.assertEqual(created[0]["transfer_source_raw_text"],"raw-b")
-        self.assertEqual((created[0]["start"],created[0]["end"]),(1,2))
+        self.assertEqual(created, [])
+        self.assertEqual(len(self.session.document["tracks"]), len(self.data["tracks"]))
+        displayed = {frame["name"]: frame["track_ids"] for frame in frames_for_transfer(self.session.document)}
+        self.assertEqual(displayed[self.target["name"]], ["s1", "s2"])
         self.assertEqual({frame["name"]:frame["raw_text"] for frame in frames_for_transfer(self.session.document)},original_raw)
         self.session.undo()
         self.assertEqual(self.session.document,self.data)
 
-    def test_shared_track_layout_copy_enables_sampling_and_is_undoable(self):
+    def test_shared_track_layout_copy_retains_source_style_and_is_undoable(self):
         track = self.session.track("s1")
         track["end"] = 2
         track["observations"].append({"timestamp": 1, "sample_image": self.target["image"],
@@ -148,7 +152,8 @@ class TransferSessionTests(unittest.TestCase):
         original = copy.deepcopy(self.session.document)
         target = dict(self.target, track_ids=["s1"])
         self.session.transfer_frames(self.sources[:1], [target], "replace_layout")
-        self.assertTrue(self.session.track("s1")["sample_background"])
+        self.assertEqual(self.session.track("s1")["style"], original["tracks"][0]["style"])
+        self.assertEqual(self.session.track("s1")["display_spans"], [{"start": 0, "end": 2}])
         self.session.undo()
         self.assertEqual(self.session.document, original)
 
@@ -254,7 +259,7 @@ class TransferDesktopTests(TransferSessionTests):
         finally:
             root.destroy()
 
-    def test_undo_refreshes_when_the_selected_track_was_created_by_transfer(self):
+    def test_undo_refreshes_when_display_returns_to_original_destination_tracks(self):
         import tkinter as tk
         from video_audio_translator.visual_review import ReviewWindow
         try:
@@ -266,14 +271,12 @@ class TransferDesktopTests(TransferSessionTests):
             owner = ReviewWindow(root,self.path)
             target = dict(self.target,track_ids=["t1"])
             owner.session.transfer_frames(self.sources,[target],"replace_layout")
-            created = next(track for track in owner.session.document["tracks"] if track["id"].startswith("transfer-"))
-            owner.filter_var.set("All")
-            owner.refresh_list(preferred=created["id"],force=True)
-            self.assertEqual(owner.identifier,created["id"])
+            owner.set_selected_frames_filter([self.target["name"]])
+            self.assertEqual(set(owner.tree.get_children()), {"s1", "s2"})
             with patch("tkinter.messagebox.showerror") as error:
                 owner.undo()
                 error.assert_not_called()
-            self.assertNotIn(created["id"],owner.tree.get_children())
+            self.assertEqual(set(owner.tree.get_children()), {"t1", "t2"})
         finally:
             root.destroy()
 

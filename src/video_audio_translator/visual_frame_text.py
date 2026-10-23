@@ -20,7 +20,8 @@ def current_frame_lengths(tracks):
 
 def frame_text_signature(document):
     """Only editable fields that affect current summaries; raw OCR remains independent."""
-    return tuple((track["id"], track["text"], track.get("translated_text"), track.get("enabled", True),
+    from .visual_timeline import display_spans
+    return tuple((track["id"], tuple(display_spans(track)), track["text"], track.get("translated_text"), track.get("enabled", True),
                   bool(track.get("translation_outdated")), track.get("_translation_request"))
                  for track in document["tracks"])
 

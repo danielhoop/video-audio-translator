@@ -53,12 +53,12 @@ LAYOUT_NOTE = ("Match individual rectangles using the selected exact original OC
                "And requires both enabled methods; Or accepts either. Position checks all four coordinates "
                "as percentages of image width/height, within the selected tolerance. "
                "Eligible regions are paired 1:1 by proximity, keeping destination rectangles in matching modes. "
-               "Transfer everything additionally pairs leftovers by proximity, adds missing regions, disables extras, "
-               "and copies source rectangles, orientation and style. "
+               "Transfer everything shares the authoritative source elements across the selected display spans, "
+               "preserves gaps, and hides the previous destination elements there as backups. "
                "The source positions may not align with the destination image; inspect the preview. "
-               "All modes retain original destination OCR evidence and timing. Changes to a continuous "
-               "track also affect adjacent frames where that track appears. When removing unmatched regions, "
-               "they are disabled rather than permanently deleted. Source text, translation and review decisions are transferred.")
+               "Original OCR evidence and start/end metadata are retained. Hard copies change effective display spans "
+               "only in selected windows; matching-mode edits can affect a continuous track's adjacent appearances. "
+               "Old regions are retained rather than deleted. Source text, translation and review decisions are transferred.")
 
 
 class TransferDialog:
@@ -125,7 +125,7 @@ class TransferDialog:
         info.grid(row=0,column=5,rowspan=3,padx=12)
         tooltip(info, "Enable either or both metrics. And requires both enabled metrics to pass; Or accepts either. "
                      "Unchecked metrics are ignored.\n\nRectangles: coordinates are percentages of image width/height. "
-                     "One rectangle uses mean corner difference; multiple rectangles require every coordinate below "
+                     "Each rectangle uses the average of eight corner-axis differences (four x and four y), below "
                      "the position threshold. Each destination rectangle is matched once. Count difference is relative "
                      "to source count, inclusive of tolerance. Required source matches = 100% minus count tolerance.\n\n"
                      "Text: Levenshtein distance ÷ mean character count × 100, inclusive of distance threshold. "
@@ -148,7 +148,7 @@ class TransferDialog:
         self.mode = tk.StringVar(value=MODES[grid_review.mode] if grid_review else
                                  MODES[frame_transfer_mode(self.session.document)])
         ttk.Combobox(matching_controls,textvariable=self.mode,values=list(MODES.values()),state="readonly",width=75).grid(row=1,column=0,columnspan=5,sticky="ew",pady=(10,0))
-        ttk.Label(matching_controls,text="Transfer everything also pairs unmatched regions by proximity, adds missing regions, and disables extras.",
+        ttk.Label(matching_controls,text="Transfer everything extends source display spans, preserves gaps, and hides previous destination elements as backups.",
                   wraplength=850).grid(row=2,column=0,columnspan=5,sticky="w",pady=(6,0))
         tooltip(matching_controls,LAYOUT_NOTE)
         self.status = ttk.Label(self.window,text="Finding similar frames…",padding=10)
@@ -346,13 +346,16 @@ class TransferDialog:
 
 def frame_image(session,frame):
     from PIL import Image
-    if frame.get("image"):
-        for path in (session.review_directory/frame["name"], Path(frame["image"]),session.path.parent/Path(frame["image"])):
-            if path.is_file():
-                with Image.open(path) as source:
-                    return source.convert("RGB")
-    # Reused samples deliberately have no JPEG. Decode the requested source
-    # picture in memory when available, without OCR or writing a new crop.
+    from .visual_review_frames import review_frame_path
+    path = review_frame_path(session, frame)
+    if path is not None:
+        try:
+            with Image.open(path) as source:
+                return source.convert("RGB")
+        except (OSError, ValueError):
+            pass
+    # parent/none use source video by default; all uses it when the saved
+    # picture is missing or unreadable. Never write a new crop during review.
     media = Path(session.document["source"]["path"])
     if media.is_file():
         try:
@@ -475,6 +478,14 @@ class CandidateReview:
         destinations = frame_regions(self.browser.session.document,frame)
         self.plan = transfer_plan(self.sources,destinations,self.mode,self.matching,
                                   (self.browser.session.document["source"]["width"],self.browser.session.document["source"]["height"]))
+        if self.mode == "replace_layout":
+            targets_by_id = {target["id"]: index for index, target in enumerate(destinations)}
+            source_ids = {source["id"] for source in self.sources}
+            self.plan = {"pairs": [(index, targets_by_id[source["id"]])
+                                   for index, source in enumerate(self.sources) if source["id"] in targets_by_id],
+                         "add": [index for index, source in enumerate(self.sources) if source["id"] not in targets_by_id],
+                         "disable": [index for index, target in enumerate(destinations) if target["id"] not in source_ids],
+                         "ambiguous": False}
         state = self.states.get(frame["name"],"Pending; no changes saved")
         accepted = sum(value == "Accepted" for value in self.states.values())
         excluded = sum(value.startswith("Excluded") for value in self.states.values())
@@ -499,14 +510,16 @@ class CandidateReview:
             source,target = self.sources[i],destinations[j]
             decision = "rejected" if not source["enabled"] else "accepted" if source["reviewed"] else "pending"
             shared = target["id"] in {item["id"] for item in self.sources}
-            action = "Already shared (unchanged)" if shared else "Already matches (unchanged)" if not transfer_changes(source,target,self.mode,preserve_style=preserve_style) else f"Update ({decision})"
+            action = ("Use authoritative element" if self.mode == "replace_layout" else
+                      "Already shared (unchanged)" if shared else "Already matches (unchanged)"
+                      if not transfer_changes(source,target,self.mode,preserve_style=preserve_style) else f"Update ({decision})")
             self.tree.insert("","end",values=(action,reading(target),reading(source)))
             boxes.append(source["bbox"] if self.mode == "replace_layout" else target["bbox"])
         for i in self.plan["add"]:
-            self.tree.insert("","end",values=("Add","",reading(self.sources[i])))
+            self.tree.insert("","end",values=("Extend source display" if self.mode == "replace_layout" else "Add","",reading(self.sources[i])))
             boxes.append(self.sources[i]["bbox"])
         for j in self.plan["disable"]:
-            self.tree.insert("","end",values=("Disable",destinations[j]["text"],""))
+            self.tree.insert("","end",values=("Hide here (retain backup)" if self.mode == "replace_layout" else "Disable",destinations[j]["text"],""))
         paired = {j for _,j in self.plan["pairs"]} | set(self.plan["disable"])
         for j,target in enumerate(destinations):
             if j not in paired:

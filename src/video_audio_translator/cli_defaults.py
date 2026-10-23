@@ -21,6 +21,7 @@ RUN_DEFAULT_SOURCES = {
     "batch-size": ("translate", "batch-size"),
     "transcription-output": ("transcribe", "output"), "speech-output": ("synthesize", "output"),
     "video-output": ("mux", "output"),
+    "hide-text-for-review": ("translate-video-text", "hide-text-for-review"),
     "transcription-model-path": ("transcribe", "model-path"),
     "translation-model-path": ("translate", "model-path"), "synthesis-model-path": ("synthesize", "model-path"),
     "transcription-backend": ("transcribe", "backend"), "translation-backend": ("translate", "backend"),

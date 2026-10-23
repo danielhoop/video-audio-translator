@@ -35,6 +35,33 @@ class SpyllsDictionary:
 ENGINES = {"spylls": SpyllsDictionary}
 
 
+def dictionary_words(text):
+    """Separate punctuation-delimited words without concealing OCR corruption."""
+    text = unicodedata.normalize("NFC", text)
+    apostrophes = "'’ʼ"
+    separated = []
+    for index, char in enumerate(text):
+        if char in apostrophes:
+            internal = (0 < index < len(text) - 1
+                        and unicodedata.category(text[index - 1])[0] in "LM"
+                        and unicodedata.category(text[index + 1])[0] in "LM")
+            separated.append(char if internal else " ")
+        elif (char.isspace() or char in "+|=÷×"
+              or (unicodedata.category(char).startswith("P") and char not in "@#%")):
+            separated.append(" ")
+        else:
+            separated.append(char)
+    words = []
+    for token in "".join(separated).split():
+        while token and unicodedata.category(token[0])[0] in "PS":
+            token = token[1:]
+        while token and unicodedata.category(token[-1])[0] in "PS":
+            token = token[:-1]
+        if any(char.isalpha() for char in token):
+            words.append(token)
+    return words
+
+
 @lru_cache(maxsize=2)
 def _load_dictionary(engine, path, file_stats):
     """Reuse parsed dictionaries across runs in one process, invalidate edited files."""
@@ -129,15 +156,7 @@ class DictionaryReview:
             return dict(result, status="numeric-text")
         if language not in self.settings["dictionaries"]:
             return dict(result, status="unsupported-language")
-        # Split on whitespace, trimming outer punctuation only: ein@m stays one word.
-        words = []
-        for token in unicodedata.normalize("NFC", text).split():
-            while token and unicodedata.category(token[0])[0] in "PS":
-                token = token[1:]
-            while token and unicodedata.category(token[-1])[0] in "PS":
-                token = token[:-1]
-            if any(c.isalpha() for c in token):
-                words.append(token)
+        words = dictionary_words(text)
         if not words:
             return dict(result, status="no-words")
         dictionary = self.dictionary(language)
@@ -181,6 +200,7 @@ class DictionaryReview:
     def assess_document(self, document):
         from .visual_review_settings import review_thresholds
         thresholds = review_thresholds(document, {"dictionary-review": self.settings})
-        return dict(document, tracks=[self.assess_track(track, document["source_language"], document.get("target_language"), thresholds)
+        return dict(document, tracks=[track if track.get("copy_backup", False) else
+                                      self.assess_track(track, document["source_language"], document.get("target_language"), thresholds)
                                       for track in document["tracks"]],
                     processing=dict(document.get("processing", {}), dictionary_review=self.settings))

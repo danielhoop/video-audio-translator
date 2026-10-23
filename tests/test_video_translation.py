@@ -33,6 +33,63 @@ except ImportError:
 
 
 class CoreTests(unittest.TestCase):
+    def test_review_filter_cli_and_configured_pipeline_default(self):
+        commands = (("translate-video-text", ["--input", "movie.mp4"]),
+                    ("mux", ["--input", "movie.mp4", "--audio", "speech.m4a"]),
+                    ("run", ["--input", "movie.mp4", "--target-language", "en"]))
+        for command, required in commands:
+            for flags, expected in (([], False), (["--hide-text-for-review"], True),
+                                    (["--hide-text-for-review", "false"], False)):
+                with self.subTest(command=command, flags=flags):
+                    args = build_parser().parse_args([command, *required, *flags])
+                    self.assertEqual(args.hide_text_for_review, expected)
+        config = read_config()
+        config["defaults"]["translate-video-text"]["hide-text-for-review"] = True
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            self.assertTrue(build_parser(path).parse_args(["run", "--input", "movie.mp4", "--target-language", "en"]).hide_text_for_review)
+
+    def test_target_language_copy_is_literal_even_when_review_filtered_or_excluded(self):
+        args = SimpleNamespace(source_language="de", target_language="en", hide_text_for_review=True)
+        tracks = [{"id":str(index), "text":"  The Sun\n& Earth  ", "language":"en",
+                   "enabled":enabled, "reviewed":False, "review_reasons":["low-confidence"],
+                   "translated_text":"Old text", "translation_outdated":True}
+                  for index,enabled in enumerate((True,False))]
+        doc = {"tracks":tracks, "processing":{}, "stage":"ocr", "source_language":"de"}
+        original = copy.deepcopy(doc)
+        with patch("video_audio_translator.video_translation.ensure_model") as setup, \
+                patch("video_audio_translator.video_translation.backend_class") as backend, \
+                patch("video_audio_translator.video_translation._translate_track_group") as translate:
+            result = translate_tracks(args,doc,Path("unused.json"),None,None)
+        setup.assert_not_called()
+        backend.assert_not_called()
+        translate.assert_not_called()
+        self.assertEqual(doc,original)
+        for before,after in zip(tracks,result["tracks"]):
+            self.assertEqual(after["translated_text"],before["text"])
+            self.assertEqual(after["translation_status"],"already-target-language")
+            self.assertEqual(after["enabled"],before["enabled"])
+            self.assertEqual(after["reviewed"],before["reviewed"])
+            self.assertEqual(after["review_reasons"],before["review_reasons"])
+            self.assertNotIn("translation_outdated",after)
+
+    def test_review_frame_policy_defaults_and_config(self):
+        parser = build_parser(use_config_defaults=False)
+        self.assertEqual(parser.parse_args(["translate-video-text", "--input", "a.mp4"]).ocr_save_review_frames, "all")
+        config = read_config()
+        config["defaults"]["translate-video-text"]["ocr-save-review-frames"] = "none"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            validate_defaults(config)
+            parser = build_parser(path)
+            self.assertEqual(parser.parse_args(["translate-video-text", "--input", "a.mp4"]).ocr_save_review_frames, "none")
+            self.assertEqual(parser.parse_args(["translate-video-text", "--input", "a.mp4", "--ocr-save-review-frames", "parent"]).ocr_save_review_frames, "parent")
+            config["defaults"]["translate-video-text"]["ocr-save-review-frames"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "ocr-save-review-frames"):
+                validate_defaults(config)
+
     def test_ocr_thread_config_cli_precedence_and_runtime_cap(self):
         from video_audio_translator.backend_registry import backend_class
         from video_audio_translator.models import model_config
@@ -247,6 +304,50 @@ class CoreTests(unittest.TestCase):
                 setup.assert_not_called()
             self.assertEqual(media.read_bytes(), b"source")
 
+    def test_nonempty_review_folder_stops_before_setup_without_prompt(self):
+        for flags in ([], ["--overwrite", "false"]):
+            for filename in ("f-000001.jpg", "sample-000001.jpg", "unrelated.txt", "nested/file.txt"):
+                with self.subTest(flags=flags, filename=filename), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    media = root / "movie.mp4"
+                    media.write_bytes(b"source")
+                    review = root / "custom.review"
+                    existing = review / filename
+                    existing.parent.mkdir(parents=True)
+                    existing.write_bytes(b"keep")
+                    args = build_parser().parse_args([
+                        "translate-video-text", "--input", str(media), "--stop-after", "ocr",
+                        "--ocr-output", str(root / "custom.json"), *flags])
+                    with patch("video_audio_translator.video_translation.model_config") as model, \
+                         patch("video_audio_translator.video_translation.ensure_packages") as setup, \
+                         patch("builtins.input") as prompt:
+                        with self.assertRaisesRegex(ValueError, "Review image folder already contains files"):
+                            run_video_translation(args)
+                        model.assert_not_called()
+                        setup.assert_not_called()
+                        prompt.assert_not_called()
+                    self.assertEqual(existing.read_bytes(), b"keep")
+                    self.assertFalse((root / "custom.json").exists())
+
+    def test_review_folder_allows_empty_missing_or_explicit_overwrite(self):
+        for state, flags in (("missing", []), ("empty", []), ("nonempty", ["--overwrite"])):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                media = root / "movie.mp4"
+                media.write_bytes(b"source")
+                review = root / "custom.review"
+                if state != "missing":
+                    review.mkdir()
+                if state == "nonempty":
+                    (review / "unrelated.txt").write_bytes(b"keep")
+                args = build_parser().parse_args([
+                    "translate-video-text", "--input", str(media), "--stop-after", "ocr",
+                    "--ocr-output", str(root / "custom.json"), *flags])
+                with patch("video_audio_translator.video_translation.model_config",
+                           side_effect=RuntimeError("reached model setup")):
+                    with self.assertRaisesRegex(RuntimeError, "reached model setup"):
+                        run_video_translation(args)
+
 
 @unittest.skipUnless(MEDIA_AVAILABLE, "Install video-text dependencies to run media checks")
 class MediaTests(unittest.TestCase):
@@ -415,6 +516,40 @@ class MediaTests(unittest.TestCase):
         report = json.loads(destination.with_suffix(".render.json").read_text())
         self.assertEqual(report["tracks"][0]["background_sampling"], "per-frame")
 
+    def test_export_and_review_share_overlap_positions_and_keep_source_geometry(self):
+        from collections import OrderedDict
+        from video_audio_translator.visual_render import preflight_render, render_video
+        from video_audio_translator.visual_review_render import FinalTextPreview
+        from video_audio_translator.visual_overlap import compose_patches
+        self.create_media(audio_tracks=0)
+        document = self.document()
+        other = copy.deepcopy(document["tracks"][0])
+        other.update(id="lower", bbox=[60,80,230,120],
+                     polygon=[[60,80],[230,80],[230,120],[60,120]], translated_text="Second label")
+        document["tracks"].append(other)
+        original = copy.deepcopy(document)
+        destination = self.root/"rearranged.mp4"
+        preflight_render(self.args,self.media,DEFAULTS)
+        captured = []
+        def compose(image, prepared, dimensions, minimum, **kwargs):
+            result, diagnostics = compose_patches(image,prepared,dimensions,minimum,**kwargs)
+            if not captured:
+                captured.append((image.copy(),result.copy(),diagnostics))
+            return result, diagnostics
+        with patch("video_audio_translator.visual_render.compose_patches", side_effect=compose):
+            render_video(self.args,self.media,destination,document,DEFAULTS)
+        report = json.loads(destination.with_suffix(".render.json").read_text())
+        plans = report["overlap_layouts"]
+        self.assertTrue(any(p["moved"] for p in plans[0]["placements"]))
+        self.assertFalse(plans[0]["remaining_overlaps"])
+        preview = FinalTextPreview.__new__(FinalTextPreview)
+        preview.cache,preview.cache_bytes = OrderedDict(),0
+        frame, expected, diagnostics = captured[0]
+        actual, note = preview._render(frame,document["tracks"],frame.size,DEFAULTS,"sample.jpg",0)
+        self.assertEqual(actual.tobytes(),expected.tobytes())
+        self.assertNotIn("Remaining overlaps",note)
+        self.assertEqual(document,original)
+
     def test_grouped_renderer_samples_only_simultaneous_overlaps(self):
         from video_audio_translator.visual_render import preflight_render, render_video
         self.create_media(audio_tracks=0)
@@ -439,6 +574,22 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(np.all(np.abs(images[60][57, 31].astype(int) - expected) < 35))
             report = json.loads(destination.with_suffix(".render.json").read_text())
             self.assertEqual(report["text_background_sampling"], mode)
+
+    def test_render_review_filter_preserves_flags_and_records_policy(self):
+        from video_audio_translator.visual_render import preflight_render, render_video
+        self.create_media(audio_tracks=0)
+        document = self.document()
+        document["tracks"][0].update(reviewed=False, review_reasons=["low-confidence"])
+        original = copy.deepcopy(document)
+        preflight_render(self.args, self.media, DEFAULTS)
+        for hide in (False, True):
+            self.args.hide_text_for_review = hide
+            destination = self.root / f"review-filter-{hide}.mp4"
+            render_video(self.args, self.media, destination, document, DEFAULTS)
+            report = json.loads(destination.with_suffix(".render.json").read_text())
+            self.assertEqual(report["hide_text_for_review"], hide)
+            self.assertEqual(report["tracks"][0]["rendered"], not hide)
+            self.assertEqual(document, original)
 
     def test_render_only_does_not_initialize_ocr_or_translation(self):
         self.create_media(audio_tracks=0)
@@ -491,6 +642,57 @@ class MediaTests(unittest.TestCase):
         rendered = report["tracks"][0]
         self.assertTrue(rendered["rendered"])
         self.assertNotIn("blocked_intervals", rendered)
+
+    def test_review_frame_policies_keep_ocr_and_crops_and_save_selected_parents(self):
+        from video_audio_translator.visual_frame_similarity import group_similar_frames
+        from video_audio_translator.visual_review_frames import save_parent_review_frames
+        self.create_media(audio_tracks=0)
+        model = {"backend": "fake", "directory": str(self.root), "files": []}
+        class OCR:
+            options, dependencies, configuration = {}, {}, {}
+            def __init__(self, *args): pass
+            @staticmethod
+            def validate_model(path): pass
+            @staticmethod
+            def recognize(image):
+                return [{"text": "Temperatur", "confidence": 0.99,
+                         "polygon": [[35,65],[205,65],[205,98],[35,98]]}]
+        documents = []
+        for mode in ("all", "parent", "none"):
+            with self.subTest(mode=mode):
+                self.args.ocr_save_review_frames = mode
+                path = self.root/(mode + ".json")
+                with patch("video_audio_translator.video_translation.backend_class", return_value=OCR), \
+                     patch("video_audio_translator.video_translation.ensure_model"):
+                    doc = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, {})
+                self.assertEqual(doc["processing"]["ocr_save_review_frames"], mode)
+                doc = group_similar_frames(doc, lookahead_seconds=2, parent_position=2)
+                folder = path.with_suffix(".review")
+                self.assertTrue(list(folder.glob("*.png")))
+                if mode == "parent":
+                    self.assertFalse(list(folder.glob("*.jpg")))
+                    save_parent_review_frames(doc, self.media, folder)
+                    children = {name for group in doc["processing"]["visual_review"]["similar_frame_groups"]
+                                for name in group["child_frames"]}
+                    expected = {record["id"] + ".jpg" for record in doc["frame_ocr"]["frames"]} - children
+                    self.assertTrue(children)
+                    self.assertEqual({file.name for file in folder.glob("*.jpg")}, expected)
+                    for record in doc["frame_ocr"]["frames"]:
+                        self.assertEqual(bool(record["image"]), record["id"] + ".jpg" in expected)
+                    for track in doc["tracks"]:
+                        for observation in track["observations"]:
+                            if observation["sample_image"]:
+                                self.assertTrue(Path(observation["sample_image"]).is_file())
+                elif mode == "none":
+                    self.assertFalse(list(folder.glob("*.jpg")))
+                    self.assertTrue(all(record["image"] is None for record in doc["frame_ocr"]["frames"]))
+                    self.assertTrue(all(track["review_image"] is None for track in doc["tracks"]))
+                else:
+                    self.assertTrue(list(folder.glob("*.jpg")))
+                documents.append(doc)
+        for doc in documents[1:]:
+            self.assertEqual([(t["text"], t["start"], t["end"]) for t in doc["tracks"]],
+                             [(t["text"], t["start"], t["end"]) for t in documents[0]["tracks"]])
 
     def test_analyze_static_track_merges_samples_and_stops_at_scene_cut(self):
         self.create_media(audio_tracks=0)
@@ -573,6 +775,7 @@ class MediaTests(unittest.TestCase):
         self.args.stop_after = "translate"
         self.args.target_language = "fr"
         self.args.ocr_output = original
+        self.args.hide_text_for_review = True
         self.args.translation_output = self.root/"new.fr.json"
         class Translator:
             configuration, dependencies, options = {}, {}, {}
@@ -600,6 +803,19 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(result["tracks"][0]["text"], "Die Sonne")
         self.assertEqual(result["tracks"][0]["raw_text"], doc["tracks"][0].get("raw_text", doc["tracks"][0]["text"]))
         self.assertTrue(all("translated_text" not in t for t in result["tracks"][1:]))
+        self.assertEqual(original.read_bytes(), reviewed_bytes)
+
+        self.args.hide_text_for_review = False
+        with patch("video_audio_translator.video_translation.translation_plans", return_value={"de": ({"backend":"fake"}, model_path)}), \
+             patch("video_audio_translator.video_translation.backend_class", return_value=Translator), \
+             patch("video_audio_translator.video_translation.ensure_model"), \
+             patch("video_audio_translator.dependencies.ensure_dependencies"):
+            run_video_translation(self.args)
+        result = load_visual(self.args.translation_output, self.media, "de", "fr")
+        self.assertNotIn("translated_text", result["tracks"][1])
+        self.assertEqual(result["tracks"][2]["translated_text"], "Le Soleil")
+        self.assertFalse(result["tracks"][2]["reviewed"])
+        self.assertEqual(result["tracks"][2]["review_reasons"], ["low-confidence"])
         self.assertEqual(original.read_bytes(), reviewed_bytes)
 
     def test_uncertain_ocr_retries_crop_and_keeps_disagreement_for_review(self):

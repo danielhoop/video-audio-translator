@@ -6,6 +6,28 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 
+def preview_languages(document):
+    if not document.get("source_language") or not document.get("target_language"):
+        return ()
+    return tuple(dict.fromkeys(language for language in (
+        document["source_language"], document.get("secondary_source_language"), document["target_language"])
+                              if language))
+
+
+def preview_tracks(document, language=None):
+    """Select saved source or target text without modifying the document."""
+    tracks = [dict(track) for track in document["tracks"]]
+    if language is None or language == document.get("target_language"):
+        return tracks
+    if language not in preview_languages(document):
+        raise ValueError("Preview language is absent from this visual JSON.")
+    for track in tracks:
+        track["translated_text"] = (track["text"] if track.get("language", document["source_language"]) == language else None)
+        track.pop("translation_status", None)
+        track.pop("_translation_request", None)
+    return tracks
+
+
 class FinalTextPreview:
     """Render one frame at a time, replacing queued work with the latest request."""
 
@@ -28,11 +50,11 @@ class FinalTextPreview:
         self.generation += 1
         self.pending = None
 
-    def request(self, image, document, frame_name, timestamp, callback):
+    def request(self, image, document, frame_name, timestamp, callback, *, language=None):
         self.invalidate()
         # Session edits replace these values; keep a detached top-level snapshot
         # so the worker never reads the session's changing track list.
-        tracks = [dict(track) for track in document["tracks"]]
+        tracks = preview_tracks(document, language)
         dimensions = (document["source"]["width"], document["source"]["height"])
         settings = dict(self.settings)
         self.pending = (self.generation, image, tracks, dimensions, settings, frame_name, timestamp, callback)
@@ -64,14 +86,14 @@ class FinalTextPreview:
     def _render(self, image, tracks, dimensions, settings, frame_name, timestamp):
         from .visual_render import resolve_font, make_patch, track_render_reason, check_patch_overlap, frame_sampled_tracks
         from .visual_review import frame_references
+        from .visual_timeline import active_at
 
         font = resolve_font(SimpleNamespace(font=None), settings)
-        result = image.copy()
-        # Construct text in export coordinates, then scale only the overlay to
-        # the saved sample. Leave all original pixels outside patches intact.
+        # Sample original pixels before shared layout moves or erases any box.
         skipped = []
+        prepared = []
         active_tracks = [track for track in tracks if not track_render_reason(track) and (
-            track["start"] <= timestamp < track["end"] if timestamp is not None else
+            active_at(track, timestamp) if timestamp is not None else
             frame_name in frame_references(track))]
         sampled_tracks = frame_sampled_tracks(active_tracks, image, dimensions, settings)
         for original in active_tracks:
@@ -83,25 +105,23 @@ class FinalTextPreview:
                     self.cache[key] = make_patch(track, dimensions, font, settings)
                     cached_patch = self.cache[key][0]
                     self.cache_bytes += cached_patch.width * cached_patch.height * 3
-                patch, position, layout = self.cache[key]
+                patch, _, layout = self.cache[key]
                 self.cache.move_to_end(key)
                 while len(self.cache) > 64 or self.cache_bytes > 32 * 1024 * 1024:
                     old_patch = self.cache.popitem(last=False)[1][0]
                     self.cache_bytes -= old_patch.width * old_patch.height * 3
                 check_patch_overlap(track, layout, tracks, timestamp=timestamp)
-                if result.size != dimensions:
-                    from PIL import Image
-                    sx, sy = result.width / dimensions[0], result.height / dimensions[1]
-                    x, y = round(position[0] * sx), round(position[1] * sy)
-                    width = max(1, round((position[0] + patch.width) * sx) - x)
-                    height = max(1, round((position[1] + patch.height) * sy) - y)
-                    result.paste(patch.resize((width, height), Image.Resampling.LANCZOS), (x, y))
-                else:
-                    result.paste(patch, position)
+                prepared.append({"id": track["id"], "patch": patch, "layout": layout})
             except ValueError as error:
                 skipped.append(f"{track['id']}: {error}")
+        from .visual_overlap import compose_patches
+        result, diagnostics = compose_patches(image, prepared, dimensions, settings["minimum_font_size"])
+        fallbacks = [item["id"] for item in diagnostics["placements"] if item["fallback_reason"]]
+        layout_note = (" · Original positions retained: " + ", ".join(fallbacks) if fallbacks else "")
+        if diagnostics["remaining_overlaps"]:
+            layout_note += f" · Remaining overlaps: {len(diagnostics['remaining_overlaps'])}"
         note = "Final text preview" + (" · Unrendered: " + "; ".join(skipped) if skipped else "")
-        return result, note
+        return result, note + layout_note
 
     def _destroyed(self, event):
         if event.widget is not self.window or self.closed:

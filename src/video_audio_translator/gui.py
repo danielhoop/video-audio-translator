@@ -1,6 +1,7 @@
 """Separate Tk desktop application. Launch with python -m video_audio_translator.gui."""
 
 import argparse
+import os
 import queue
 import threading
 from pathlib import Path
@@ -12,11 +13,40 @@ from .gui_discovery import Inventory, discover, suggestions
 from .gui_process import CommandProcess
 
 
+# Keep review helpers next to the stages whose artifacts they operate on.
+MAIN_WORKFLOW = ("transcribe", "diarize", "review-transcript",
+                 "sync-srt-to-json", "translate", "prepare-speech", "synthesize",
+                 "translate-video-text", "group-similar-frames", "review-video-text", "mux")
+
+
+def selectable_label(parent, **options):
+    from .gui_widgets import SelectableLabel
+    return SelectableLabel(parent, **options)
+
+
+def selectable_frame(parent, **options):
+    from .gui_widgets import selectable_frame as create_frame
+    return create_frame(parent, **options)
+
+
+def copyable_button(parent, **options):
+    from tkinter import ttk
+    from .gui_widgets import copyable_control
+    return copyable_control(ttk.Button(parent, **options))
+
+
+def copyable_checkbutton(parent, **options):
+    from tkinter import ttk
+    from .gui_widgets import copyable_control
+    return copyable_control(ttk.Checkbutton(parent, **options))
+
+
 def main(argv=None):
     bootstrap = argparse.ArgumentParser(description="Separate desktop launcher for video-audio-translator.")
     bootstrap.add_argument("path", nargs="?", type=Path, help="Initial file or folder to search.")
     bootstrap.add_argument("--config", type=Path, help="Application configuration JSON.")
-    bootstrap.add_argument("--working-directory", type=Path, default=Path.cwd())
+    bootstrap.add_argument("--working-directory", type=Path,
+                           help="Override saved working directory; first-start default: current project folder.")
     args = bootstrap.parse_args(argv)
     # Import Tk only on GUI entry; model helpers and the CLI remain headless.
     import tkinter as tk
@@ -55,10 +85,27 @@ class ScrollPage:
         self.canvas.pack(side="left", fill="both", expand=True)
         self.body = ttk.Frame(self.canvas, padding=12)
         item = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
-        self.body.bind("<Configure>", lambda _: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(item, width=event.width))
+        self.body.bind("<Configure>", lambda _: self._update_scrollregion())
+
+        def resize(event):
+            self.canvas.itemconfigure(item, width=event.width)
+            self._update_scrollregion()
+        self.canvas.bind("<Configure>", resize)
+
+    def _update_scrollregion(self):
+        bounds = self.canvas.bbox("all")
+        if bounds is None:
+            return
+        viewport = self.canvas.winfo_height()
+        self.canvas.configure(scrollregion=(0, 0, bounds[2], max(bounds[3], viewport)))
+        if bounds[3] <= viewport:
+            self.canvas.yview_moveto(0)
 
     def wheel(self, event):
+        bounds = self.canvas.bbox("all")
+        if bounds is None or bounds[3] <= self.canvas.winfo_height():
+            self.canvas.yview_moveto(0)
+            return
         direction = -1 if getattr(event, "num", None) == 4 else 1
         units = int(-event.delta / 120) if getattr(event, "delta", 0) else direction
         self.canvas.yview_scroll(units, "units")
@@ -69,8 +116,12 @@ class Launcher:
         import tkinter as tk
         from tkinter import ttk
         self.root = root
-        self.selection = tk.StringVar(value=str(args.path.expanduser().resolve()) if args.path else "")
-        self.cwd = tk.StringVar(value=str(args.working_directory.expanduser().resolve()))
+        from .gui_settings import working_directory
+        self.cwd = tk.StringVar(value=str(working_directory(args.working_directory)))
+        media = Path(self.cwd.get()) / "media"
+        source = args.path.expanduser().resolve() if args.path else (media if media.is_dir() else Path(self.cwd.get()))
+        self.selection = tk.StringVar(value=str(source))
+        self.cwd_save_after = None
         self.config = tk.StringVar(value=str(args.config.expanduser().resolve()) if args.config else "")
         self.inventory = Inventory((), 0, False, 0)
         self.scan_events = queue.Queue()
@@ -82,49 +133,78 @@ class Launcher:
         self.command_parsers = parsers(args.config)
         body = ttk.Frame(root, padding=22)
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text="Video / Audio Translator", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(body, text="Choose your source, then a complete workflow or an individual command.").pack(anchor="w", pady=(5, 18))
+        selectable_label(body, text="Video / Audio Translator", style="Title.TLabel").pack(anchor="w")
+        selectable_label(body, text="Choose your source, then a complete workflow or an individual command.").pack(anchor="w", pady=(5, 18))
         row = ttk.Frame(body)
         row.pack(fill="x")
         ttk.Entry(row, textvariable=self.selection).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Choose file…", command=self.choose_file).pack(side="left", padx=5)
-        ttk.Button(row, text="Choose folder…", command=self.choose_folder).pack(side="left")
-        ttk.Button(row, text="Scan", command=self.scan).pack(side="left", padx=(5, 0))
-        self.scan_status = ttk.Label(body, text="Select a file or folder to discover related inputs.")
+        copyable_button(row, text="Choose file…", command=self.choose_file).pack(side="left", padx=5)
+        copyable_button(row, text="Choose folder…", command=self.choose_folder).pack(side="left")
+        copyable_button(row, text="Scan", command=self.scan).pack(side="left", padx=(5, 0))
+        self.scan_status = selectable_label(body, text="Select a file or folder to discover related inputs.")
         self.scan_status.pack(anchor="w", pady=(6, 12))
         self.selection.trace_add("write", lambda *_: self._selection_changed())
         self.scan_after = None
-        settings = ttk.LabelFrame(body, text="Execution context", padding=8)
+        settings = selectable_frame(body, text="Execution context", padding=8)
         settings.pack(fill="x", pady=(0, 15))
         settings.columnconfigure(1, weight=1)
         for index, (label, variable, callback) in enumerate([
             ("Working directory", self.cwd, self.choose_cwd), ("Configuration (optional)", self.config, self.choose_config)
         ]):
-            ttk.Label(settings, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8), pady=3)
+            selectable_label(settings, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8), pady=3)
             ttk.Entry(settings, textvariable=variable).grid(row=index, column=1, sticky="ew")
-            ttk.Button(settings, text="Browse…", command=callback).grid(row=index, column=2, padx=(8, 0))
-        ttk.Label(settings, text="Relative CLI paths and model directories resolve against the working directory.").grid(
+            copyable_button(settings, text="Browse…", command=callback).grid(row=index, column=2, padx=(8, 0))
+        selectable_label(settings, text="Relative CLI paths and model directories resolve against the working directory.").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(5, 0))
-        ttk.Button(body, text="Run complete translation pipeline", command=lambda: self.open_command("run")).pack(fill="x", ipady=9)
-        ttk.Button(body, text="Command history…", command=self.show_history).pack(anchor="e", pady=(8, 0))
-        ttk.Label(body, text="Individual commands", style="Heading.TLabel").pack(anchor="w", pady=(17, 6))
+        self.cwd_warning = selectable_label(settings, foreground="#9a4b00", wraplength=850)
+        self.cwd_warning.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        pipeline_row = ttk.Frame(body)
+        pipeline_row.pack(fill="x")
+        copyable_button(pipeline_row, text="Run complete translation pipeline", command=lambda: self.open_command("run")).pack(side="left", fill="x", expand=True, ipady=9)
+        self.command_tooltips = {}
+        self.command_info_icon(pipeline_row, "run").pack(side="left", padx=(6, 0))
+        selectable_label(body, text="Individual commands", style="Heading.TLabel").pack(anchor="w", pady=(17, 6))
         page = ScrollPage(body)
         page.frame.pack(fill="both", expand=True)
         page.body.columnconfigure(1, weight=1)
-        for index, (name, parser) in enumerate(self.command_parsers.items()):
-            if name == "run":
-                continue
-            ttk.Button(page.body, text=name, width=27, command=lambda name=name: self.open_command(name)).grid(
-                row=index, column=0, sticky="ew", padx=(0, 14), pady=4)
-            ttk.Label(page.body, text=parser.description or self.command_help(name), wraplength=560).grid(
-                row=index, column=1, sticky="w", pady=4)
+        workflow = [name for name in MAIN_WORKFLOW if name in self.command_parsers]
+        utilities = [name for name in self.command_parsers if name != "run" and name not in workflow]
+        for index, name in enumerate([*workflow, *utilities]):
+            if utilities and index == len(workflow):
+                selectable_label(page.body, text="Utilities", style="Heading.TLabel").grid(
+                    row=index, column=0, columnspan=2, sticky="w", pady=(16, 6))
+            row_index = index + (1 if utilities and index >= len(workflow) else 0)
+            parser = self.command_parsers[name]
+            command_row = ttk.Frame(page.body)
+            command_row.grid(row=row_index, column=0, sticky="ew", padx=(0, 14), pady=4)
+            copyable_button(command_row, text=name, width=27, command=lambda name=name: self.open_command(name)).pack(side="left", fill="x", expand=True)
+            self.command_info_icon(command_row, name).pack(side="left", padx=(6, 0))
+            selectable_label(page.body, text=parser.description or self.command_help(name), wraplength=560).grid(
+                row=row_index, column=1, sticky="w", pady=4)
+        history_row = len(workflow) + len(utilities) + (1 if utilities else 0)
+        selectable_label(page.body, text="Command history", style="Heading.TLabel").grid(
+            row=history_row, column=0, columnspan=2, sticky="w", pady=(16, 6))
+        copyable_button(page.body, text="Show command history...", command=self.show_history).grid(
+            row=history_row + 1, column=0, sticky="ew", padx=(0, 14), pady=4)
         root.bind("<MouseWheel>", page.wheel)
         root.bind("<Button-4>", page.wheel)
         root.bind("<Button-5>", page.wheel)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.scan_poll_after = root.after(100, self.poll_scan)
+        self.cwd.trace_add("write", self.schedule_save_cwd)
+        self.schedule_save_cwd()
         if self.selection.get():
             self.scan()
+
+    def command_info_icon(self, parent, name):
+        from .gui_help import COMMAND_HELP, COMMAND_TITLES
+        from .gui_widgets import HoverHelp
+        icon = copyable_button(parent, text="ⓘ", width=3, cursor="question_arrow")
+        title = COMMAND_TITLES.get(name, name.replace("-", " ").capitalize())
+        tooltip = HoverHelp(icon, title, COMMAND_HELP.get(name) or self.command_help(name))
+        icon.configure(command=tooltip.show)
+        self.command_tooltips[name] = tooltip
+        return icon
 
     def command_help(self, name):
         if name == "review-video-text":
@@ -137,21 +217,62 @@ class Launcher:
 
     def choose_file(self):
         from tkinter import filedialog
-        value = filedialog.askopenfilename(parent=self.root, title="Choose a source file")
+        value = filedialog.askopenfilename(parent=self.root, title="Choose a source file",
+                                          initialdir=str(self.source_initial_directory()))
         if value:
             self.selection.set(value)
 
     def choose_folder(self):
         from tkinter import filedialog
-        value = filedialog.askdirectory(parent=self.root, title="Search this folder and its subfolders")
+        value = filedialog.askdirectory(parent=self.root, title="Search this folder and its subfolders",
+                                       initialdir=str(self.source_initial_directory()))
         if value:
             self.selection.set(value)
+
+    def source_initial_directory(self):
+        value = self.selection.get().strip()
+        if value:
+            selected = Path(value).expanduser()
+            if selected.is_file():
+                return selected.resolve().parent
+            if selected.is_dir():
+                return selected.resolve()
+        cwd = Path(self.cwd.get()).expanduser()
+        media = cwd / "media"
+        if media.is_dir():
+            return media.resolve()
+        return cwd.resolve() if cwd.is_dir() else Path.cwd()
 
     def choose_cwd(self):
         from tkinter import filedialog
         value = filedialog.askdirectory(parent=self.root, initialdir=self.cwd.get())
         if value:
             self.cwd.set(value)
+
+    def schedule_save_cwd(self, *_):
+        self.update_cwd_warning()
+        if self.cwd_save_after is not None:
+            self.root.after_cancel(self.cwd_save_after)
+        self.cwd_save_after = self.root.after(500, self.save_cwd)
+
+    def update_cwd_warning(self):
+        from .gui_settings import working_directory_warning
+        warning = working_directory_warning(self.cwd.get())
+        self.cwd_warning.configure(text=warning)
+        if warning:
+            self.cwd_warning.grid()
+        else:
+            self.cwd_warning.grid_remove()
+
+    def save_cwd(self):
+        from .gui_settings import save_working_directory
+        if self.cwd_save_after is not None:
+            self.root.after_cancel(self.cwd_save_after)
+            self.cwd_save_after = None
+        try:
+            save_working_directory(self.cwd.get())
+        except OSError as error:
+            self.scan_status.configure(text=f"Could not save working directory: {error}")
 
     def choose_config(self):
         from tkinter import filedialog
@@ -223,8 +344,8 @@ class Launcher:
         dialog.geometry("1100x600")
         body = ttk.Frame(dialog, padding=16)
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text="Select a call to load its settings. Loading does not execute it.", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(body, text=f"History location: {history_directory()}", wraplength=1050).pack(anchor="w", pady=(6, 10))
+        selectable_label(body, text="Select a call to load its settings. Loading does not execute it.", style="Heading.TLabel").pack(anchor="w")
+        selectable_label(body, text=f"History location: {history_directory()}", wraplength=1050).pack(anchor="w", pady=(6, 10))
         table = ttk.Treeview(body, columns=("time", "step", "cwd"), show="headings", selectmode="browse")
         for name, width in (("time", 230), ("step", 210), ("cwd", 590)):
             table.heading(name, text={"time": "Started (UTC)", "step": "Command", "cwd": "Working directory"}[name])
@@ -266,8 +387,8 @@ class Launcher:
                 dialog.clipboard_append(entry["command"])
         controls = ttk.Frame(body)
         controls.pack(fill="x")
-        ttk.Button(controls, text="Copy command", command=copy).pack(side="left")
-        ttk.Button(controls, text="Load settings", command=load).pack(side="right")
+        copyable_button(controls, text="Copy command", command=copy).pack(side="left")
+        copyable_button(controls, text="Load settings", command=load).pack(side="right")
         table.bind("<<TreeviewSelect>>", preview_selection)
         table.bind("<Double-1>", load)
         table.bind("<Return>", load)
@@ -308,6 +429,7 @@ class Launcher:
         active = [run for run in self.runs if not run.runner.finished.is_set()]
         if active and not messagebox.askyesno("Stop running commands?", "Closing the launcher will stop all running commands. Continue?", parent=self.root):
             return
+        self.save_cwd()
         self.scan_cancel.set()
         if self.scan_poll_after:
             self.root.after_cancel(self.scan_poll_after)
@@ -346,16 +468,17 @@ class CommandForm:
         self.variables, self.fields, self.pages = {}, {}, {}
         self.index = 0
         self.suggestion_paths = {}
+        self.command_shell = "powershell" if os.name == "nt" else "posix"
         self.auto_inputs = {}
         self.log = tk.StringVar()
         self.skip = {}
         self.page_order = ["general", *PIPELINE_STEPS, "review"] if command == "run" else ["parameters", "review"]
         outer = ttk.Frame(self.window, padding=16)
         outer.pack(fill="both", expand=True)
-        self.heading = ttk.Label(outer, style="Title.TLabel")
+        self.heading = selectable_label(outer, style="Title.TLabel")
         self.heading.pack(anchor="w")
-        ttk.Label(outer, text=f"Working directory: {cwd}").pack(anchor="w", pady=(3, 8))
-        ttk.Label(outer, text="Blank fields inherit CLI/config defaults. Repeated values: one per line. Changes update the command below.",
+        selectable_label(outer, text=f"Working directory: {cwd}").pack(anchor="w", pady=(3, 8))
+        selectable_label(outer, text="Blank fields inherit CLI/config defaults. Repeated values: one per line. Changes update the command below.",
                   wraplength=980).pack(anchor="w", pady=(0, 8))
         self.host = ttk.Frame(outer)
         self.host.pack(fill="both", expand=True)
@@ -380,7 +503,7 @@ class CommandForm:
                 selected = page_name in skipped
                 variable = tk.BooleanVar(value=selected)
                 self.skip[page_name] = variable
-                ttk.Checkbutton(body, text="Skip this step", variable=variable, command=self.sync_skip).pack(anchor="w", pady=(0, 8))
+                copyable_checkbutton(body, text="Skip this step", variable=variable, command=self.sync_skip).pack(anchor="w", pady=(0, 8))
                 explanation = {
                     "validate-config": "Validate the selected configuration before processing.",
                     "transcribe": "Create a source transcript. If skipped, choose an existing source JSON in Transcription output.",
@@ -390,7 +513,7 @@ class CommandForm:
                     "translate-video-text": "Optional: choose extract or extract-and-integrate to enable visual text processing. Default: no.",
                     "mux": "Assemble the translated video. Audio-only inputs and previews skip assembly automatically."
                 }[page_name]
-                ttk.Label(body, text=explanation, wraplength=920).pack(anchor="w", pady=(0, 12))
+                selectable_label(body, text=explanation, wraplength=920).pack(anchor="w", pady=(0, 12))
             if page_name == "review":
                 self._review(body)
                 continue
@@ -398,24 +521,26 @@ class CommandForm:
                 if command == "run" and (action.dest == "skip" or pipeline_page(action) != page_name):
                     continue
                 self._field(body, action)
-        preview_box = ttk.LabelFrame(outer, text="Live CLI command (PowerShell on Windows)", padding=8)
+        preview_box = self.preview_box = selectable_frame(outer, text="Live CLI command", padding=8)
         preview_box.pack(fill="x", pady=(12, 7))
         self.preview = tk.Text(preview_box, height=4, wrap="word", font=("Consolas", 10))
         self.preview.pack(fill="x")
         controls = ttk.Frame(outer)
         controls.pack(fill="x")
-        ttk.Button(controls, text="Copy command", command=self.copy).pack(side="left")
-        ttk.Button(controls, text="Reload config defaults", command=self.reload_defaults).pack(side="left", padx=8)
-        self.start_button = ttk.Button(controls, text="Open existing review GUI" if command == "review-video-text" else "Start command", command=self.start)
+        copyable_button(controls, text="Copy command", command=self.copy).pack(side="left")
+        copyable_button(controls, text="Reload config defaults", command=self.reload_defaults).pack(side="left", padx=8)
+        if os.name == "nt":
+            copyable_button(controls, text="Powershell <> cmd", command=self.toggle_command_shell).pack(side="left")
+        self.start_button = copyable_button(controls, text="Open existing review GUI" if command == "review-video-text" else "Start command", command=self.start)
         self.start_button.pack(side="right")
-        self.next_button = ttk.Button(controls, text="Next →", command=self.next)
+        self.next_button = copyable_button(controls, text="Next →", command=self.next)
         self.next_button.pack(side="right", padx=8)
-        self.back_button = ttk.Button(controls, text="← Back", command=self.back)
+        self.back_button = copyable_button(controls, text="← Back", command=self.back)
         self.back_button.pack(side="right")
         for variable in self.variables.values():
             variable.trace_add("write", lambda *_: self.update_preview())
         for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.window.bind(event, lambda event: self.pages[self.page_order[self.index]].wheel(event))
+            self.window.bind(event, self.scroll_form)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.sync_skip()
         self.refresh_suggestions()
@@ -425,7 +550,7 @@ class CommandForm:
         import tkinter as tk
         from tkinter import ttk
         variable = self.variables[action.dest]
-        frame = ttk.LabelFrame(parent, text=flag(action) + (" *" if action.required else ""), padding=8)
+        frame = selectable_frame(parent, text=flag(action) + (" *" if action.required else ""), padding=8)
         frame.pack(fill="x", pady=(0, 9))
         row = ttk.Frame(frame)
         row.pack(fill="x")
@@ -446,38 +571,53 @@ class CommandForm:
         else:
             widget = ttk.Entry(row, textvariable=variable)
         widget.pack(side="left", fill="x", expand=True)
+        if isinstance(widget, ttk.Combobox):
+            # Tk's class binding otherwise changes the selected value while the
+            # user is scrolling through the form, before the window sees it.
+            for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(event, self.scroll_form)
         role = path_role(self.command, action)
         if action.type is Path:
-            ttk.Button(row, text="Browse…", command=lambda: self.browse(action)).pack(side="left", padx=(6, 0))
+            copyable_button(row, text="Browse…", command=lambda: self.browse(action)).pack(side="left", padx=(6, 0))
         if role:
-            ttk.Button(row, text="Suggestions…", command=lambda: self.pick_suggestion(action)).pack(side="left", padx=(6, 0))
-        label = ttk.Label(frame, text=default_label(action), foreground="#555555", wraplength=920)
+            copyable_button(row, text="Suggestions…", command=lambda: self.pick_suggestion(action)).pack(side="left", padx=(6, 0))
+        label = selectable_label(frame, text=default_label(action), foreground="#555555", wraplength=920)
         label.pack(anchor="w", pady=(4, 0))
+        if action.type is Path and (action.dest == "output" or action.dest.endswith("_output")):
+            selectable_label(frame, text="Leave blank for this command's standard output location and naming "
+                             "(or a configured override). Generated filenames include the selected time interval "
+                             "where applicable. To reuse a saved file for a skipped step, choose it explicitly "
+                             "with Browse….", wraplength=920).pack(anchor="w", pady=(3, 0))
         if action.help:
-            ttk.Label(frame, text=action.help, wraplength=920).pack(anchor="w", pady=(3, 0))
+            selectable_label(frame, text=action.help, wraplength=920).pack(anchor="w", pady=(3, 0))
         if repeated:
-            ttk.Label(frame, text="One value per line; do not add CLI flags or shell quotes.").pack(anchor="w")
+            selectable_label(frame, text="One value per line; do not add CLI flags or shell quotes.").pack(anchor="w")
         self.fields[action.dest] = (action, widget, label)
+
+    def scroll_form(self, event):
+        self.pages[self.page_order[self.index]].wheel(event)
+        return "break"
 
     def _review(self, body):
         from tkinter import ttk
-        ttk.Label(body, text="Review and launch", style="Heading.TLabel").pack(anchor="w", pady=(0, 10))
-        self.summary = ttk.Label(body, wraplength=920)
+        selectable_label(body, text="Review and launch", style="Heading.TLabel").pack(anchor="w", pady=(0, 10))
+        self.summary = selectable_label(body, wraplength=920)
         self.summary.pack(anchor="w", pady=(0, 12))
         if self.command == "review-video-text":
-            ttk.Label(body, text="The existing video-text review GUI will open in a separate process. "
+            selectable_label(body, text="The existing video-text review GUI will open in a separate process. "
                       "Use that window for all review actions; close it when finished. "
                       "If Input is blank, it will show its existing file chooser.", wraplength=920).pack(anchor="w", pady=(0, 12))
-        ttk.Label(body, text="The CLI runs in a separate process. Its output opens in a new window.\n"
+        selectable_label(body, text="The CLI runs in a separate process. Its output opens in a new window.\n"
                   "It cannot ask terminal questions here. Set --auto-install=true to authorize missing packages/models, "
                   "and --overwrite=true to replace existing outputs. Otherwise the CLI keeps its normal protections and may stop with guidance.",
                   wraplength=920).pack(anchor="w", pady=(0, 18))
-        ttk.Label(body, text="Optional log file (choose a new filename)").pack(anchor="w")
+        selectable_label(body, text="Optional log file (choose a new filename)").pack(anchor="w")
         row = ttk.Frame(body)
         row.pack(fill="x", pady=6)
         ttk.Entry(row, textvariable=self.log).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Choose log…", command=self.choose_log).pack(side="left", padx=(6, 0))
-        ttk.Label(body, text="A selected folder supplies suggestions; each launch processes one selected input file.\n"
+        copyable_button(row, text="Choose log…", command=self.choose_log).pack(side="left", padx=(6, 0))
+        copyable_button(row, text="Suggest...", command=self.suggest_log).pack(side="left", padx=(6, 0))
+        selectable_label(body, text="A selected folder supplies suggestions; each launch processes one selected input file.\n"
                   "Existing logs are never overwritten. The log captures merged CLI stdout and stderr.", wraplength=920).pack(anchor="w", pady=8)
 
     def current_values(self):
@@ -489,7 +629,9 @@ class CommandForm:
     def update_preview(self):
         if not hasattr(self, "preview"):
             return
-        command = display_command(process_command(self.arguments()))
+        self.preview_box.nametowidget(self.preview_box["labelwidget"]).configure(
+            text=f"Live CLI command ({'PowerShell' if self.command_shell == 'powershell' else self.command_shell})")
+        command = self.formatted_command()
         self.preview.configure(state="normal")
         self.preview.delete("1.0", "end")
         self.preview.insert("1.0", command)
@@ -531,7 +673,14 @@ class CommandForm:
 
     def copy(self):
         self.window.clipboard_clear()
-        self.window.clipboard_append(display_command(process_command(self.arguments())))
+        self.window.clipboard_append(self.formatted_command())
+
+    def formatted_command(self):
+        return display_command(process_command(self.arguments()), shell=self.command_shell)
+
+    def toggle_command_shell(self):
+        self.command_shell = "cmd" if self.command_shell == "powershell" else "powershell"
+        self.update_preview()
 
     def reload_defaults(self):
         from tkinter import messagebox
@@ -590,7 +739,7 @@ class CommandForm:
         dialog.transient(self.window)
         body = ttk.Frame(dialog, padding=12)
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text="Ranked by selected file, source metadata, generated-folder naming and target language.", wraplength=950).pack(anchor="w")
+        selectable_label(body, text="Ranked by selected file, source metadata, generated-folder naming and target language.", wraplength=950).pack(anchor="w")
         table = ttk.Treeview(body, columns=("kind", "language", "path"), show="headings", selectmode="browse")
         for name, width in (("kind", 140), ("language", 75), ("path", 710)):
             table.heading(name, text=name.title())
@@ -604,7 +753,7 @@ class CommandForm:
         if ranked:
             table.selection_set("0")
         else:
-            ttk.Label(body, text="No matching files found. Wait for the scan, rescan from the main screen, or browse manually.").pack(anchor="w")
+            selectable_label(body, text="No matching files found. Wait for the scan, rescan from the main screen, or browse manually.").pack(anchor="w")
 
         def accept(_=None):
             selected = table.selection()
@@ -614,7 +763,7 @@ class CommandForm:
                 dialog.destroy()
         table.bind("<Double-1>", accept)
         table.bind("<Return>", accept)
-        ttk.Button(body, text="Use selected file", command=accept).pack(side="right")
+        copyable_button(body, text="Use selected file", command=accept).pack(side="right")
 
     def browse(self, action):
         from tkinter import filedialog
@@ -629,6 +778,32 @@ class CommandForm:
         if value:
             self.variables[action.dest].set(value)
             self.auto_inputs.pop(action.dest, None)
+
+    def suggest_log(self):
+        source = None
+        for name in ("input", "media", "audio", "transcript", "with_text", "translated_audio"):
+            variable = self.variables.get(name)
+            value = variable.get().strip() if variable is not None else ""
+            value = value or self.parser.get_default(name)
+            if value:
+                source = Path(value).expanduser()
+                source = source if source.is_absolute() else self.cwd / source
+                break
+        if source is None:
+            selection = self.launcher.selection.get().strip()
+            if selection:
+                selected = Path(selection).expanduser()
+                selected = selected if selected.is_absolute() else self.cwd / selected
+                if selected.is_file():
+                    source = selected
+        directory = source.parent if source is not None else self.cwd
+        stem = f"{source.stem}.{self.command}" if source is not None else self.command
+        candidate = directory / f"{stem}.log"
+        number = 2
+        while candidate.exists():
+            candidate = directory / f"{stem}.{number}.log"
+            number += 1
+        self.log.set(str(candidate))
 
     def choose_log(self):
         from tkinter import filedialog
@@ -682,7 +857,7 @@ class OutputWindow:
         self.window.geometry("1050x650")
         body = ttk.Frame(self.window, padding=12)
         body.pack(fill="both", expand=True)
-        self.status = ttk.Label(body, text="Running…", style="Heading.TLabel")
+        self.status = selectable_label(body, text="Running…", style="Heading.TLabel")
         self.status.pack(anchor="w", pady=(0, 8))
         self.text = ScrolledText(body, wrap="word", font=("Consolas", 10), background="#17212b", foreground="#e5edf5")
         self.text.pack(fill="both", expand=True)
@@ -691,9 +866,9 @@ class OutputWindow:
             self.append(f"Log file: {log}\n")
         controls = ttk.Frame(body)
         controls.pack(fill="x", pady=(8, 0))
-        self.stop_button = ttk.Button(controls, text="Stop command", command=self.stop)
+        self.stop_button = copyable_button(controls, text="Stop command", command=self.stop)
         self.stop_button.pack(side="right")
-        ttk.Button(controls, text="Copy output", command=self.copy).pack(side="left")
+        copyable_button(controls, text="Copy output", command=self.copy).pack(side="left")
         from .gui_history import history_directory
         self.runner = CommandProcess(argv, cwd, log, history_path=history_directory())
         self.runner.start()

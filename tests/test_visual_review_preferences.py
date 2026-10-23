@@ -31,6 +31,17 @@ class ViewPreferenceTests(unittest.TestCase):
         self.assertEqual(review["similar_frame_groups"], self.data["processing"]["visual_review"]["similar_frame_groups"])
         self.assertEqual(restored["tracks"], self.data["tracks"])
 
+    def test_detail_visibility_survives_undo_and_unrelated_view_updates(self):
+        self.session.release_frames_from_parent([name(2)])
+        self.session.save_view_settings(show_final_text=False, hide_children=False, show_details=False)
+        self.session.save_view_settings(show_final_text=True, hide_children=False)
+        self.session.undo()
+        review = ReviewSession(self.path).document["processing"]["visual_review"]
+        self.assertFalse(review["show_details"])
+        self.assertTrue(review["show_final_text"])
+        with self.assertRaises(ValueError):
+            self.session.save_view_settings(show_final_text=True, hide_children=False, show_details="false")
+
     def test_failed_save_restores_document_and_invalid_values_are_rejected(self):
         with patch.object(self.session, "_commit", side_effect=OSError("failed")):
             with self.assertRaises(OSError):
@@ -73,6 +84,134 @@ class ViewPreferenceWindowTests(unittest.TestCase):
         self.owner.refresh_list(force=True)
         self.owner.open_frames(name(1))
         self.browser = self.owner._frame_browser
+
+    def test_frame_window_remembers_normal_size_and_position_when_closed(self):
+        before = self.path.read_bytes()
+        window = self.browser.window
+        with patch.object(window, "state", return_value="normal"), \
+             patch.object(window, "attributes", return_value=False), \
+             patch.object(window, "geometry", return_value="1020x720+47+61"), \
+             patch.object(window, "winfo_width", return_value=1020), \
+             patch.object(window, "winfo_height", return_value=720):
+            self.browser.close()
+        self.owner.open_frames(name(1))
+        reopened = self.owner._frame_browser
+        self.assertIsNot(reopened, self.browser)
+        self.assertEqual(reopened._normal_geometry, "1020x720+47+61")
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_frame_window_restores_maximized_and_fullscreen_state(self):
+        self.browser.close()
+        self.owner._frame_review_view = {"geometry": "1020x720+47+61", "state": "zoomed", "fullscreen": True}
+        with patch("tkinter.Toplevel.state", return_value="normal") as state, \
+             patch("tkinter.Toplevel.attributes", return_value=False) as attributes:
+            self.owner.open_frames(name(1))
+        state.assert_any_call("zoomed")
+        attributes.assert_any_call("-fullscreen", True)
+        self.assertEqual(self.owner._frame_browser._normal_geometry, "1020x720+47+61")
+
+    def test_fullscreen_and_minimizing_preserve_the_normal_window_geometry(self):
+        from types import SimpleNamespace
+        browser = self.browser
+        browser._normal_geometry = "1020x720+47+61"
+        with patch.object(browser.window, "state", return_value="normal"), \
+             patch.object(browser.window, "attributes", return_value=True), \
+             patch.object(browser.window, "geometry", return_value="1920x1080+0+0"):
+            browser.remember_view()
+        expected = dict(self.owner._frame_review_view)
+        self.assertTrue(expected["fullscreen"])
+        self.assertEqual(expected["geometry"], "1020x720+47+61")
+        with patch.object(browser.window, "state", return_value="iconic"):
+            browser.remember_view()
+        self.assertEqual(self.owner._frame_review_view, expected)
+        browser.remember_view(SimpleNamespace(widget=browser.tree))
+        self.assertEqual(self.owner._frame_review_view, expected)
+
+    def test_details_toggle_persists_per_json_and_preserves_editor_drafts(self):
+        self.assertEqual(self.owner.details_button.cget("text"), "Hide details")
+        self.owner.editor.insert("end", " unsaved")
+        draft = self.owner.editor.get("1.0", "end-1c")
+        self.owner.details_button.invoke()
+        self.assertFalse(self.owner.show_details.get())
+        self.assertEqual(self.owner.metadata.winfo_manager(), "")
+        self.assertEqual(self.owner.details_button.cget("text"), "Show details")
+        self.assertEqual(self.owner.editor.get("1.0", "end-1c"), draft)
+        self.assertFalse(ReviewSession(self.path).document["processing"]["visual_review"]["show_details"])
+        self.owner.show_current()  # Navigation must not reveal the details.
+        self.assertEqual(self.owner.metadata.winfo_manager(), "")
+        self.owner.load(self.path)
+        self.assertFalse(self.owner.show_details.get())
+        other = self.path.with_name("older-details.json")
+        other.write_text(json.dumps(family_document()), encoding="utf-8")
+        self.owner.load(other)
+        self.assertTrue(self.owner.show_details.get())
+        self.owner.load(self.path)
+        self.owner.details_button.invoke()
+        self.assertTrue(self.owner.show_details.get())
+        self.assertEqual(self.owner.metadata.winfo_manager(), "grid")
+        self.assertTrue(ReviewSession(self.path).document["processing"]["visual_review"]["show_details"])
+
+    def test_failed_details_save_restores_view_and_footer_is_in_left_pane(self):
+        with patch.object(self.owner.session, "_commit", side_effect=OSError("failed")), \
+                patch("tkinter.messagebox.showerror") as error:
+            self.owner.details_button.invoke()
+        self.assertTrue(self.owner.show_details.get())
+        self.assertEqual(self.owner.metadata.winfo_manager(), "grid")
+        error.assert_called_once()
+        self.assertIs(self.owner.footer.master, self.owner.tree.master)
+        self.assertIs(self.owner.activity_label.master, self.owner.tree.master)
+        self.assertIs(self.owner.review_actions.master, self.owner.tree.master)
+
+    def test_entire_review_footer_stays_beneath_table_inside_left_pane(self):
+        self.root.deiconify()
+        self.root.geometry("960x680")
+        self.root.update()
+        left = self.owner.tree.master
+        for widget in (self.owner.review_actions, self.owner.footer):
+            self.assertIs(widget.master, left)
+            self.assertGreaterEqual(widget.winfo_y(), self.owner.tree.winfo_y() + self.owner.tree.winfo_height())
+            self.assertLessEqual(widget.winfo_x() + widget.winfo_width(), left.winfo_width())
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+        for button in descendants(self.owner.review_actions):
+            if button.winfo_class() in ("TButton", "TCheckbutton"):
+                self.assertTrue(button.winfo_ismapped())
+                if button.master is not self.owner.action_group.content:
+                    self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), left.winfo_rootx() + left.winfo_width())
+        group = self.owner.action_group
+        self.assertLessEqual(group.winfo_rootx() + group.winfo_width(), left.winfo_rootx() + left.winfo_width())
+
+    def test_navigation_and_horizontal_action_order_stay_in_left_panel(self):
+        self.root.deiconify()
+        self.root.geometry("1560x850")
+        self.root.update()
+        owner = self.owner
+        previous, next_button = owner.previous_button, owner.next_button
+        self.assertLess(previous.winfo_rootx(), next_button.winfo_rootx())
+        self.assertEqual(previous.winfo_rooty(), next_button.winfo_rooty())
+        actions = (owner.reject_similar_button, owner.save_selected_button, owner.save_similar_button, owner.accept_button)
+        self.assertEqual(len({button.winfo_rooty() for button in actions}), 1)
+        self.assertEqual([button.winfo_rootx() for button in actions],
+                         sorted(button.winfo_rootx() for button in actions))
+        group = owner.action_group
+        self.assertEqual(group.scrollbar.winfo_manager(), "")
+        self.assertAlmostEqual(owner.accept_button.winfo_rootx() + owner.accept_button.winfo_width(),
+                               group.winfo_rootx() + group.winfo_width(), delta=1)
+        self.assertAlmostEqual(previous.winfo_rootx(), owner.review_actions.winfo_rootx(), delta=1)
+        # Smaller panes scroll only this container; no vertical action stacking.
+        self.root.geometry("960x680")
+        self.root.update()
+        self.assertEqual(group.scrollbar.winfo_manager(), "grid")
+        self.assertLess(group.canvas.xview()[0], 1)
+        self.assertAlmostEqual(group.canvas.xview()[1], 1)
+        group.canvas.xview_moveto(0)
+        self.root.update()
+        self.assertAlmostEqual(group.canvas.xview()[0], 0)
+        self.assertEqual(len({button.winfo_rooty() for button in actions}), 1)
+        left = owner.tree.master
+        self.assertLessEqual(group.winfo_rootx() + group.winfo_width(), left.winfo_rootx() + left.winfo_width())
 
     def test_show_final_text_is_shared_saved_and_preserves_unsaved_editor_text(self):
         self.assertIs(self.browser.show_final_text, self.owner.show_final_text)

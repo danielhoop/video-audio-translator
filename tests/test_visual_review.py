@@ -364,10 +364,218 @@ class ReviewTests(unittest.TestCase):
         session = ReviewSession(self.path)
         self.assertEqual(session.image_paths(session.track("text-000001")),(crop,after))
 
+    def test_explicit_review_frame_policy_never_guesses_context_from_crop_timestamps(self):
+        data = document()
+        data["processing"]["ocr_save_review_frames"] = "none"
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        folder = self.path.with_suffix(".review")
+        folder.mkdir()
+        crop = folder/"text-000001.png"
+        crop.write_bytes(b"crop")
+        (folder/"f-000001.jpg").write_bytes(b"old context")
+        session = ReviewSession(self.path)
+        self.assertEqual(session.image_paths(session.track("text-000001")), (crop, None))
+
 
 class DesktopReviewTests(unittest.TestCase):
     setUp = ReviewTests.setUp
     tearDown = ReviewTests.tearDown
+
+    def test_confirmed_navigation_save_checks_done_before_commit_and_undo_restores_it(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            owner = ReviewWindow(root, self.path)
+            identifier = owner.identifier
+            owner.editor.insert("end", " corrected")
+            before = copy.deepcopy(owner.session.track(identifier))
+            commit = owner.session._commit
+            def checked_commit():
+                self.assertTrue(owner.done_var.get())
+                self.assertTrue(owner.session.track(identifier)["done"])
+                commit()
+            with patch("tkinter.messagebox.askyesnocancel", return_value=True), \
+                    patch.object(owner, "ensure_save_worker"), \
+                    patch.object(owner.session, "_commit", side_effect=checked_commit):
+                self.assertTrue(owner.discard_allowed())
+            self.assertTrue(owner.done_var.get())
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            self.assertTrue(next(t for t in saved["tracks"] if t["id"] == identifier)["done"])
+            owner.session.undo()
+            self.assertEqual(owner.session.track(identifier), before)
+        finally:
+            root.destroy()
+
+    def test_failed_confirmed_navigation_save_restores_done_checkbox(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            owner = ReviewWindow(root, self.path)
+            owner.editor.insert("end", " unsaved")
+            with patch("tkinter.messagebox.askyesnocancel", return_value=True), \
+                    patch("tkinter.messagebox.showerror"), \
+                    patch.object(owner, "ensure_save_worker"), \
+                    patch.object(owner.session, "_commit", side_effect=OSError("failed")):
+                self.assertFalse(owner.discard_allowed())
+            self.assertFalse(owner.done_var.get())
+            self.assertFalse(owner.session.track(owner.identifier).get("done",False))
+            self.assertTrue(owner.editor.get("1.0", "end-1c").endswith(" unsaved"))
+        finally:
+            root.destroy()
+
+    def test_review_information_is_selectable_copyable_and_read_only(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        from video_audio_translator.gui_widgets import SelectableLabel
+        root = tk.Tk()
+        try:
+            owner = ReviewWindow(root, self.path)
+            for label in (owner.metadata, owner.path_label, owner.context_caption, owner.field_hint,
+                          owner.source_title, owner.activity_label, owner.save_label):
+                self.assertIsInstance(label, SelectableLabel)
+                text = label.cget("text")
+                label.select_all()
+                label.copy()
+                self.assertEqual(root.clipboard_get(), text)
+                label.insert("1.0", "forbidden edit")
+                self.assertEqual(label.get("1.0", "end-1c"), text)
+            owner.metadata.tag_remove("sel", "1.0", "end")
+            owner.metadata.tag_add("sel", "1.0", "1.4")
+            owner.metadata.copy()
+            self.assertEqual(root.clipboard_get(), owner.metadata.cget("text")[:4])
+            owner.status.set("Changed status: source text saved")
+            status = next(widget for widget in owner.footer.winfo_children() if isinstance(widget, SelectableLabel))
+            status.select_all()
+            status.copy()
+            self.assertEqual(root.clipboard_get(), "Changed status: source text saved")
+            owner.activity_text.set("Loading dictionaries…")
+            self.assertEqual(owner.activity_label.cget("text"), "Loading dictionaries…")
+            # Copy support does not replace click actions on reference links.
+            link = owner.references["Original OCR"][0].winfo_children()[0]
+            self.assertTrue(link.bind("<Button-1>"))
+            self.assertTrue(link.bind("<Button-3>"))
+        finally:
+            root.destroy()
+
+    def test_editor_stack_reaches_pane_bottom_beside_left_footer_and_loading_status(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        root = tk.Tk()
+        try:
+            owner = ReviewWindow(root, self.path)
+            for translated in (False, True):
+                data = document()
+                if translated:
+                    data.update(stage="translated", target_language="en")
+                    for track in data["tracks"]:
+                        track["translated_text"] = "English translation"
+                path = self.path.with_name("translated.json" if translated else "source.json")
+                path.write_text(json.dumps(data), encoding="utf-8")
+                owner.load(path)
+                for size in ("1560x850", "960x680"):
+                    for details in (True, False):
+                        with self.subTest(translated=translated, size=size, details=details):
+                            owner.show_details.set(details)
+                            owner.update_details_visibility()
+                            owner.activity_text.set("Loading and assessing source and translation dictionaries…")
+                            owner.activity_label.grid()
+                            root.geometry(size)
+                            root.update()
+                            right = owner.editor.master.master
+                            bottom = right.winfo_rooty() + right.winfo_height()
+                            for editor in (owner.editor, owner.translation_editor) if translated else (owner.editor,):
+                                self.assertTrue(editor.winfo_ismapped())
+                                gap = bottom - (editor.winfo_rooty() + editor.winfo_height())
+                                self.assertLessEqual(gap, 12)
+                            self.assertEqual(owner.editor.master.winfo_manager(), "pack")
+                            self.assertTrue(all(child.winfo_manager() == "pack" for child in right.winfo_children()))
+        finally:
+            root.destroy()
+
+    def test_translated_editors_remain_side_by_side_at_small_window_sizes(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        data = document()
+        data.update(stage="translated", target_language="en")
+        for track in data["tracks"]:
+            track["translated_text"] = "Corrected English translation"
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        root = tk.Tk()
+        try:
+            owner = ReviewWindow(root, self.path)
+            for size in ("1560x850", "1200x750", "960x680"):
+                with self.subTest(size=size):
+                    root.geometry(size)
+                    root.update()
+                    source, target = owner.editor, owner.translation_editor
+                    self.assertTrue(source.winfo_ismapped())
+                    self.assertTrue(target.winfo_ismapped())
+                    self.assertGreaterEqual(source.winfo_height(), source.winfo_reqheight())
+                    self.assertGreaterEqual(target.winfo_height(), target.winfo_reqheight())
+                    self.assertGreater(target.winfo_x(), source.winfo_x())
+                    self.assertGreaterEqual(target.winfo_width(), 180)
+                    self.assertEqual(target.get("1.0", "end-1c"), "Corrected English translation")
+        finally:
+            root.destroy()
+
+    def test_frame_browser_keeps_samples_without_saved_images(self):
+        import tkinter as tk
+        from video_audio_translator.visual_review import ReviewWindow
+        data = document()
+        data["processing"]["ocr_save_review_frames"] = "none"
+        data["frame_ocr"] = {"frames": [
+            {"id": "f-000001", "timestamp": 0, "image": None},
+            {"id": "f-000002", "timestamp": 1, "image": None}]}
+        for index, track in enumerate(data["tracks"]):
+            track["observations"] = [{"timestamp": index, "sample_image": None}]
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            owner = ReviewWindow(root, self.path)
+            owner.open_frames()
+            browser = owner._frame_browser
+            self.assertEqual(set(browser.frames), {"f-000001.jpg", "f-000002.jpg"})
+            self.assertEqual(browser.frames["f-000001.jpg"]["track_ids"], ["text-000001"])
+            browser.tree.focus("f-000001.jpg")
+            browser.show_frame()
+            self.assertIn("unavailable", browser.preview.cget("text"))
+            self.assertFalse(browser._current_image_data)
+        finally:
+            root.destroy()
+
+    def test_missing_images_keep_text_review_usable_and_clear_previous_preview(self):
+        import tkinter as tk
+        from PIL import Image
+        from video_audio_translator.visual_review import ReviewWindow
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            window = ReviewWindow(root, self.path)
+            # A source-video fallback can supply a context even with no saved JPEG.
+            with patch("video_audio_translator.visual_transfer_ui.frame_image", return_value=Image.new("RGB", (100,60))):
+                window.show_current()
+            self.assertIsNotNone(window._context_original)
+            self.assertIn("context", window._current_image_data)
+            with patch("video_audio_translator.visual_transfer_ui.frame_image", side_effect=FileNotFoundError("Original video unavailable.")):
+                window.show_current()
+            self.assertIsNone(window._context_original)
+            self.assertNotIn("context", window._current_image_data)
+            self.assertIsNone(window.context_label._original)
+            message = window.context_label.itemcget(window.context_label._text_item, "text")
+            self.assertIn("You can still review and edit the text", message)
+            self.assertEqual(window.editor.get("1.0", "end-1c"), window.session.track(window.identifier)["text"])
+            self.assertEqual(str(window.included_box.cget("state")), "normal")
+            # Opening an absent picture is a safe no-op.
+            window.open_image("context")
+            window.open_image("crop")
+        finally:
+            root.destroy()
+
 
     def test_frame_navigation_and_similar_switch_keep_a_fixed_single_source(self):
         import tkinter as tk

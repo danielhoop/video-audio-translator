@@ -28,6 +28,7 @@ def comparison_text(track, field):
 
 
 def similar_text_tracks(source_id, tracks, image_size, settings, field="raw_text", include_accepted=False):
+    tracks = [track for track in tracks if not track.get("copy_backup", False)]
     if field not in ("text","raw_text","translated_text","final_text"):
         raise ValueError("Choose source text, translation or final text for similarity.")
     settings = validate_similarity_settings(dict(settings,count_percent=0))

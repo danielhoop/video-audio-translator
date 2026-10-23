@@ -87,13 +87,16 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     add_dependency_arguments(visual_review)
     visual = commands.add_parser("translate-video-text", help="OCR, translate and overlay sampled video text; preserve audio.")
     visual.add_argument("--input", type=Path, required=True, help="Original video, or existing visual JSON with --regroup.")
-    visual.add_argument("--output", type=Path, help="MP4 output; with --regroup, JSON output (default: update input after overwrite approval).")
+    visual.add_argument("--output", type=Path, help="MP4 output; with --regroup, JSON output; with --mirror-back, existing destination JSON.")
     visual.add_argument("--regroup", action="store_true", help="Rebuild families in an existing visual JSON without OCR, translation or rendering.")
-    visual.add_argument("--ocr-output", type=Path, help="Editable OCR tracks JSON.")
+    visual.add_argument("--mirror-back", action="store_true", help="Sync only the unique shared language's text from --input visual JSON into existing --output visual JSON; no inference.")
+    visual.add_argument("--mirror-attributes", action="store_true", help="With --mirror-back, also sync inclusion/review flags, layout and parent/child relationships.")
+    visual.add_argument("--mirror-added-deleted-regions", action="store_true", help="With --mirror-back --mirror-attributes, also sync added/deleted regions. Otherwise mismatched region IDs abort mirror-back.")
+    visual.add_argument("--ocr-output", type=Path, help="Editable OCR tracks JSON; with --skip ocr, also accepts a translated visual JSON as a pivot source.")
     visual.add_argument("--translation-output", type=Path, help="Editable translated visual tracks JSON.")
     visual.add_argument("--translated-audio", type=Path, help="Optional AAC/M4A narration: replace the selected audio track during rendering.")
     visual.add_argument("--audio-stream", type=int, help="Original audio track to replace; default from narration report, otherwise 0.")
-    visual.add_argument("--source-language", default="de", help="Explicit OCR source language (default: de).")
+    visual.add_argument("--source-language", default="de", help="OCR source language, or source/target language selected from reused visual JSON metadata (default: de).")
     visual.add_argument("--secondary-source-language", help="Optional second OCR source language; choose the more plausible dictionary reading per block.")
     visual.add_argument("--target-language", help="Required when translating or rendering.")
     visual.add_argument("--video-translation-interval", type=time_argument, default=1.0,
@@ -101,7 +104,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--similar-frame-parent-position", "--parent-position", type=int,
                         help="1-based member to choose as parent in each rectangle-similarity group; default from video-translation settings (2).")
     visual.add_argument("--family-builder", choices=["static", "dynamic"],
-                        help="Compare every sample to the first (static) or chain consecutive matches (dynamic). Default from config: static.")
+                        help="Compare every sample to the first (static) or chain consecutive matches (dynamic). Default from config: dynamic.")
     visual.add_argument("--lookahead-seconds", type=float,
                         help="Family comparison window; a hard maximum for dynamic grouping. Default from config: 60.")
     visual.add_argument("--minimum-frames", type=int,
@@ -114,6 +117,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--ocr-model-path", type=Path)
     visual.add_argument("--ocr-backend-option", action="append", default=[], metavar="KEY=VALUE")
     visual.add_argument("--ocr-review-confidence", type=float, help="OCR confidence required to avoid low-confidence review, from 0 to 1; default from video-translation.ocr_review_confidence (0.85).")
+    visual.add_argument("--ocr-save-review-frames", choices=["all", "parent", "none"], default="all",
+                        help="Save full-frame review JPEGs for all OCR events, family parents/ungrouped samples, or none (default: all). Text crops are retained.")
     visual.add_argument("--ocr-min-length", type=int, default=3, help="Discard OCR blocks with fewer than N letters/digits before review (default: 3; 0 disables).")
     visual.add_argument("--ocr-rotation", type=rotation_argument, default="90,270",
                         help="Extra recognition rotations for tall text crops: 90,270 (also 90,-90); none disables. Default: 90,270.")
@@ -130,6 +135,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--font", type=Path, help="TrueType/OpenType font; choose one covering the target alphabet.")
     visual.add_argument("--text-background-sampling", choices=["single", "grouped"],
                         help="Sample overlapping text backgrounds together per frame (grouped) or independently (single); default: grouped.")
+    visual.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
+                        type=boolean_argument, metavar="true|false",
+                        help="Skip unresolved OCR review blocks during translation and hide overlays with blocking review flags (default: false).")
     visual.add_argument("--glossary", type=Path, help="JSON object of exact OCR text corrections; values are source-language text.")
     visual.add_argument("--skip", action="append", choices=["ocr", "translate", "render"], default=[], metavar="STAGE")
     visual.add_argument("--stop-after", choices=["ocr", "translate", "render"], default="render")
@@ -142,7 +150,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     group_frames.add_argument("--output", type=Path, help="Output JSON; defaults to updating --input after overwrite approval.")
     group_frames.add_argument("--lookahead-seconds", type=float, help="Lookahead window; default from video-translation config (60).")
     group_frames.add_argument("--family-builder", choices=["static", "dynamic"],
-                              help="Family algorithm; dynamic stops at the first mismatch or lookahead limit. Default from config: static.")
+                              help="Family algorithm; dynamic stops at the first mismatch or lookahead limit. Default from config: dynamic.")
     group_frames.add_argument("--minimum-frames", type=int, help="Minimum following frames to compare; default from config (60).")
     group_frames.add_argument("--parent-position", type=int, help="1-based member of each similar group to choose as parent; default from config (2).")
     group_frames.add_argument("--position-threshold", type=float, help="Rectangle corner threshold percent; default from config (3).")
@@ -191,6 +199,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     mux.add_argument("--font", type=Path, help="Font for --with-text; default from visual rendering configuration.")
     mux.add_argument("--text-background-sampling", choices=["single", "grouped"],
                      help="Background sampling for --with-text: single or grouped per frame (default: grouped).")
+    mux.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
+                     type=boolean_argument, metavar="true|false",
+                     help="With --with-text, hide overlays with unresolved blocking review flags (default: false).")
     mux.add_argument("--output", type=Path, help="MP4 path; default: <audio-folder>/<video-stem>.<language>.mp4")
     mux.add_argument("--language", default="en", help="Narration language (default: en).")
     mux.add_argument("--audio-stream", type=int,
@@ -324,6 +335,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--translate-visual-text", choices=["no", "extract", "extract-and-integrate"], default="no",
                           help="Visual text: no (default), extract and translate text for review, or extract-and-integrate "
                                "to extract, translate and render text before final narration muxing.")
+    pipeline.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
+                          type=boolean_argument, metavar="true|false",
+                          help="Hide visual text awaiting review; inherits the translate-video-text default (false).")
     pipeline.add_argument("--skip", action="append", default=[],
                           choices=["validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "translate-video-text", "mux"], metavar="STAGE",
                           help="Skip a pipeline stage; repeat for multiple stages. "
@@ -384,6 +398,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
         from .cli_defaults import apply_config_defaults
 
         apply_config_defaults(parser, config_path, invocation)
+    # Keep the established command/config/GUI name while accepting the shorter spelling.
+    visual.set_defaults(command="translate-video-text")
+    commands.choices["translate-visual-text"] = visual
     return parser
 
 

@@ -37,8 +37,6 @@ def classify(path):
         return None
     try:
         # Arbitrary config/checkpoint JSONs must never be suggested as transcripts.
-        if path.stat().st_size > 32 * 1024 * 1024:
-            return None
         with path.open(encoding="utf-8-sig") as handle:
             data = json.load(handle)
         if not isinstance(data, dict):
@@ -92,7 +90,8 @@ def suggestions(inventory, role, selection, *, anchor=None, language=""):
     kinds = {"media": {"media"}, "narration": {"narration"}, "subtitle": {"subtitle"},
              "transcript": {"transcript"}, "translated": {"translated"},
              "speech-text": {"translated", "transcript"}, "any-transcript": {"transcript", "translated"},
-             "visual": {"visual", "visual-translated"}, "visual-translated": {"visual-translated"}}
+             "visual": {"visual", "visual-translated"}, "visual-translated": {"visual-translated"},
+             "visual-or-media": {"media", "visual", "visual-translated"}}
     selection = Path(selection)
     anchor = Path(anchor) if anchor else selection
 

@@ -13,9 +13,10 @@ from .muxing import copy_stream, packets, replacement_track, stream_start, narra
 from .synthesis import publish, temporary_path
 from .visual_text import validate_picture, readable_colors
 from .visual_progress import VideoProgress
+from .visual_overlap import compose_patches
 
 
-# Feature test: allow overlapping text overlays in previews and video export.
+# Legacy diagnostic blocking is off; shared composition rearranges active textboxes.
 BLOCK_OVERLAPPING_TEXT = False
 
 
@@ -188,8 +189,11 @@ def make_patch(track, dimensions, font_path, settings):
         extent = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
         tw, th = extent[2]-extent[0], extent[3]-extent[1]
         if tw <= width-2*pad and th <= height-2*pad:
-            draw.multiline_text(((width-tw)/2-extent[0], (height-th)/2-extent[1]), wrapped,
-                                font=font, fill=tuple(foreground), spacing=spacing, align="center")
+            multiline = "\n" in wrapped
+            left = pad if multiline else (width-tw)/2
+            draw.multiline_text((left-extent[0], (height-th)/2-extent[1]), wrapped,
+                                font=font, fill=tuple(foreground), spacing=spacing,
+                                align="left" if multiline else "center")
             return patch, tuple(box[:2]), {"font_size": size, "lines": wrapped.splitlines(), "bbox": box,
                                          "background": background, "foreground": foreground,
                                          "contrast": ratio, "color_fallback": fallback, "enlarged": False}
@@ -200,8 +204,11 @@ def make_patch(track, dimensions, font_path, settings):
     patch = Image.new("RGB", (width, height), tuple(background))
     draw = ImageDraw.Draw(patch)
     tw, th = extent[2]-extent[0], extent[3]-extent[1]
-    draw.multiline_text(((width-tw)/2-extent[0], (height-th)/2-extent[1]), wrapped,
-                        font=font, fill=tuple(foreground), spacing=spacing, align="center")
+    multiline = "\n" in wrapped
+    left = pad if multiline else (width-tw)/2
+    draw.multiline_text((left-extent[0], (height-th)/2-extent[1]), wrapped,
+                        font=font, fill=tuple(foreground), spacing=spacing,
+                        align="left" if multiline else "center")
     return patch, tuple(box[:2]), {"font_size": minimum_size, "lines": wrapped.splitlines(), "bbox": box,
                                  "original_bbox": original_box, "enlarged": True,
                                  "growth_pixels": growth,
@@ -260,8 +267,10 @@ def frame_sampled_tracks(tracks, image, dimensions, settings, *, pixels=None):
     return sampled
 
 
-def track_render_reason(track):
+def track_render_reason(track, *, hide_text_for_review=False):
     """Why a track must retain its original pixels, shared with review previews."""
+    if track.get("copy_backup", False):
+        return "hard-copy backup"
     if not track["enabled"]:
         return "disabled"
     if track.get("_translation_request"):
@@ -270,7 +279,7 @@ def track_render_reason(track):
         return "already in target language; original text preserved"
     if not track.get("translated_text"):
         return "no accepted translation"
-    if not track["reviewed"]:
+    if hide_text_for_review and not track["reviewed"]:
         blocking = set(track["review_reasons"]) - {"moving-text", "complex-background", "low-contrast", "rotated-text"}
         if blocking:
             return ", ".join(sorted(blocking)) + "; edit JSON and set reviewed=true to accept"
@@ -281,11 +290,14 @@ def patch_overlap_tracks(track, layout, tracks, timestamp=None):
     """Find spatial blockers only during times when both labels exist."""
     if not BLOCK_OVERLAPPING_TEXT:
         return
+    from .visual_timeline import display_spans, active_at
     box = layout["bbox"]
     for other in tracks:
-        if other["id"] == track["id"] or other["end"] <= track["start"] or other["start"] >= track["end"]:
+        if other["id"] == track["id"] or other.get("copy_backup", False):
             continue
-        if timestamp is not None and not other["start"] <= timestamp < other["end"]:
+        if not any(max(a, c) < min(b, d) for a, b in display_spans(track) for c, d in display_spans(other)):
+            continue
+        if timestamp is not None and not active_at(other, timestamp):
             continue
         a = other["bbox"]
         if min(box[2], a[2]) > max(box[0], a[0]) and min(box[3], a[3]) > max(box[1], a[1]):
@@ -300,19 +312,15 @@ def check_patch_overlap(track, layout, tracks, timestamp=None):
 
 def patch_render_intervals(track, layout, tracks):
     """Keep safe parts of a track instead of rejecting its entire lifetime."""
+    from .visual_timeline import display_spans, subtract_spans
     blocked = sorted(({
-        "start": max(track["start"], other["start"]),
-        "end": min(track["end"], other["end"]),
+        "start": max(start, other_start),
+        "end": min(end, other_end),
         "track_id": other["id"],
-    } for other in patch_overlap_tracks(track, layout, tracks)), key=lambda item: (item["start"], item["end"]))
-    allowed = []
-    cursor = track["start"]
-    for interval in blocked:
-        if cursor < interval["start"]:
-            allowed.append((cursor, interval["start"]))
-        cursor = max(cursor, interval["end"])
-    if cursor < track["end"]:
-        allowed.append((cursor, track["end"]))
+    } for other in patch_overlap_tracks(track, layout, tracks)
+      for start, end in display_spans(track) for other_start, other_end in display_spans(other)
+      if max(start, other_start) < min(end, other_end)), key=lambda item: (item["start"], item["end"]))
+    allowed = subtract_spans(display_spans(track), [(item["start"], item["end"]) for item in blocked])
     return allowed, blocked
 
 
@@ -323,9 +331,11 @@ def render_video(args, media, destination, document, settings):
     settings = dict(settings)
     mode = getattr(args, "text_background_sampling", None) or settings.get("text_background_sampling", "grouped")
     settings["text_background_sampling"] = mode
+    hide_text_for_review = getattr(args, "hide_text_for_review", False)
 
     report_path = destination.with_suffix(".render.json")
     entries, report_tracks = [], []
+    base_layouts, overlap_layouts = {}, []
     dimensions = document["source"]["width"], document["source"]["height"]
     duration = document["source"]["duration"]
     from .time_range import has_range
@@ -336,10 +346,11 @@ def render_video(args, media, destination, document, settings):
     progress = VideoProgress("Rendering visual text", duration)
     last_elapsed = 0.0
     for track in document["tracks"]:
-        reason = track_render_reason(track)
+        reason = track_render_reason(track, hide_text_for_review=hide_text_for_review)
         if reason is None:
             try:
                 patch, position, layout = make_patch(track, dimensions, args.resolved_visual_font, settings)
+                base_layouts[track["id"]] = layout
                 # A padded block must not cover another label, translated or otherwise.
                 intervals, blocked = patch_render_intervals(track, layout, document["tracks"])
                 if not intervals:
@@ -350,7 +361,7 @@ def render_video(args, media, destination, document, settings):
                           "notes": track["review_reasons"], **layout}
                 if track.get("sample_background"):
                     report["background_sampling"] = "per-frame"
-                if blocked:
+                if blocked or "display_spans" in track:
                     report.update(rendered_intervals=[{"start": start, "end": end} for start, end in intervals],
                                   blocked_intervals=blocked)
                 report_tracks.append(report)
@@ -415,6 +426,8 @@ def render_video(args, media, destination, document, settings):
                 next_entry, active = 0, []
                 render_tracks = {track["id"]: track for track in document["tracks"]}
                 dynamic_patches = OrderedDict()
+                layout_cache = OrderedDict()
+                previous_plan = None
                 dynamic_bytes = 0
                 for frame in video.decode(source):
                     validate_picture(frame)
@@ -435,23 +448,33 @@ def render_video(args, media, destination, document, settings):
                         image = frame.to_image()
                         sampled_tracks = frame_sampled_tracks(
                             [render_tracks[entry[4]] for entry in active], image, dimensions, settings)
+                        prepared = []
                         for _, _, patch, position, identifier in active:
+                            layout = base_layouts[identifier]
                             sampled = sampled_tracks[identifier]
                             if sampled is not render_tracks[identifier]:
                                 style = sampled["style"]
                                 key = (identifier, tuple(style["background"]), tuple(style["foreground"]))
                                 if key not in dynamic_patches:
-                                    new_patch, new_position, _ = make_patch(sampled, dimensions, args.resolved_visual_font, settings)
-                                    dynamic_patches[key] = (new_patch, new_position)
+                                    new_patch, new_position, new_layout = make_patch(sampled, dimensions, args.resolved_visual_font, settings)
+                                    dynamic_patches[key] = (new_patch, new_position, new_layout)
                                     dynamic_bytes += new_patch.width * new_patch.height * 3
-                                patch, position = dynamic_patches[key]
+                                patch, position, layout = dynamic_patches[key]
                                 dynamic_patches.move_to_end(key)
                                 while len(dynamic_patches) > 64 or dynamic_bytes > 32 * 1024 * 1024:
-                                    old_patch, _ = dynamic_patches.popitem(last=False)[1]
+                                    old_patch, _, _ = dynamic_patches.popitem(last=False)[1]
                                     dynamic_bytes -= old_patch.width * old_patch.height * 3
-                            image.paste(patch, position)
+                            prepared.append({"id": identifier, "patch": patch, "layout": layout})
+                        image, diagnostics = compose_patches(image, prepared, dimensions,
+                                                             settings["minimum_font_size"], layout_cache=layout_cache)
+                        if diagnostics != previous_plan:
+                            overlap_layouts.append({"start": t, **diagnostics})
+                            previous_plan = diagnostics
                         rendered = av.VideoFrame.from_image(image)
                     else:
+                        if previous_plan is not None:
+                            overlap_layouts.append({"start": t, "placements": [], "remaining_overlaps": [], "passes": []})
+                            previous_plan = None
                         rendered = frame.reformat(format="yuv420p")
                     rendered.pts = (round((frame.pts * frame.time_base - origin) / frame.time_base)
                                     if ranged else frame.pts)
@@ -499,9 +522,10 @@ def render_video(args, media, destination, document, settings):
             "schema_version": "1.0", "kind": "visual-render", "source": document["source"],
             "target_language": args.target_language,
             "text_background_sampling": mode,
+            "hide_text_for_review": hide_text_for_review,
             "video": str(destination), "frames": count, "font": str(args.resolved_visual_font),
             "translated_audio": str(args.translated_audio) if args.translated_audio else None,
-            "tracks": report_tracks})
+            "tracks": report_tracks, "overlap_layouts": overlap_layouts})
         publish(temporary, destination, args.overwrite)
         publish(report_temporary, report_path, args.overwrite)
         progress.update(last_elapsed, f"{count} frames", complete=True)

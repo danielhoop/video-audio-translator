@@ -35,13 +35,12 @@ class ThresholdDialog:
         ttk.Checkbutton(matching, text="Exact original text", variable=self.child_exact_text).grid(
             row=0, column=0, sticky="w")
         ttk.Checkbutton(matching, text="Rectangle position", variable=self.child_position).grid(
-            row=1, column=0, sticky="w")
-        ttk.Label(matching, text="Combine:").grid(row=0, column=1, sticky="e", padx=(12, 4))
+            row=0, column=2, sticky="w")
         ttk.Combobox(matching, textvariable=self.child_operator, values=("And", "Or"),
-                     state="readonly", width=6).grid(row=0, column=2, sticky="w")
+                     state="readonly", width=6).grid(row=0, column=1, sticky="w", padx=8)
         ttk.Spinbox(matching, from_=0, to=100, increment=0.5, width=8,
-                    textvariable=self.child_position_percent).grid(row=1, column=1, padx=(12, 4))
-        ttk.Label(matching, text="% position tolerance").grid(row=1, column=2, sticky="w")
+                    textvariable=self.child_position_percent).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(matching, text="% position tolerance").grid(row=1, column=1, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Label(matching, text="Child tracks are copied only when they match these rules.",
                   wraplength=420).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
         note = "Saved with this JSON. Accepted/rejected decisions stay resolved."

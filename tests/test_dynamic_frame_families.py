@@ -93,7 +93,10 @@ class DynamicFamiliesTests(unittest.TestCase):
                                       "--lookahead-seconds", "12.5"])
             self.assertEqual(args.family_builder, "dynamic")
             self.assertEqual(args.lookahead_seconds, 12.5)
-        self.assertEqual(settings_from_config({})["family_builder"], "static")
+        self.assertEqual(settings_from_config({})["family_builder"], "dynamic")
+        from video_audio_translator.backend_registry import read_config
+        self.assertEqual(settings_from_config(read_config())["family_builder"], "dynamic")
+        self.assertEqual(SIMILARITY_DEFAULTS["family_builder"], "dynamic")
         with self.assertRaises(ValueError):
             settings_from_config({"video-translation": {"family_builder": "unknown"}})
         for options in ({"family_builder": "unknown"}, {"text_source": "unknown"},
@@ -166,7 +169,7 @@ class DynamicFamiliesTests(unittest.TestCase):
         session.undo()
         self.assertEqual(session.document, data)
 
-    def test_copy_chains_updated_child_text_but_compares_sampled_positions(self):
+    def test_hard_copy_shares_source_across_all_chosen_frames(self):
         data = drifting_document()
         data["processing"]["visual_review"]["frame_similarity"] = dict(
             SIMILARITY_DEFAULTS, family_builder="dynamic", lookahead_seconds=2)
@@ -175,15 +178,85 @@ class DynamicFamiliesTests(unittest.TestCase):
         sources = frame_regions(data, frames[0])
         matching = dict(exact_text=False, position=True, operator="And", position_percent=3)
         session.transfer_frames(sources, frames[1:], "replace_layout", matching=matching)
-        for index in (2, 3):
-            self.assertEqual(session.track(f"text-{index}")["text"], "Child 0")
-        self.assertEqual(session.track("text-4")["text"], "Child 3")
+        self.assertEqual([frame["track_ids"] for frame in frames_for_transfer(session.document)],
+                         [["text-1"]] * 8)
+        self.assertTrue(all(session.track(f"text-{index}")["copy_backup"] for index in range(2, 9)))
         session.undo()
         self.assertEqual(session.document, data)
 
+    def test_parent_save_uses_saved_family_method_and_chains_both_directions(self):
+        data = drifting_document()
+        review = data["processing"]["visual_review"]
+        review["child_track_matching"] = dict(exact_text=False, position=True, operator="And", position_percent=1.1)
+        review["similar_frame_groups"] = [{"parent_frame": name(4),
+            "child_frames": [name(i) for i in range(1, 9) if i != 4],
+            "settings": {"family_builder": "dynamic", "lookahead_seconds": 60}}]
+        # Similar-frame search can have different settings from this family.
+        review["frame_similarity"] = dict(SIMILARITY_DEFAULTS, family_builder="static", lookahead_seconds=0.1)
+        parent = data["tracks"][3]
+        parent["bbox"] = [210, 20, 290, 50]
+        parent["polygon"] = [[210, 20], [290, 20], [290, 50], [210, 50]]
+        session = self.session(data)
+        for text in ("Corrected parent", "Second correction"):
+            session.decide_editors("text-4", "accepted", text, "", "de")
+            for index in range(1, 9):
+                self.assertEqual(session.track(f"text-{index}")["text"], text)
+                self.assertEqual(session.track(f"text-{index}")["bbox"], parent["bbox"])
+                self.assertEqual(session.track(f"text-{index}")["observations"],
+                                 data["tracks"][index - 1]["observations"])
+        session.undo()
+        session.undo()
+        self.assertEqual(session.document, data)
+
+    def test_dynamic_parent_save_stops_each_direction_independently(self):
+        for broken in (3, 5):
+            with self.subTest(broken=broken):
+                data = drifting_document()
+                review = data["processing"]["visual_review"]
+                review["similar_frame_groups"] = [{"parent_frame": name(4),
+                    "child_frames": [name(i) for i in range(1, 9) if i != 4],
+                    "settings": {"family_builder": "dynamic", "lookahead_seconds": 60}}]
+                data["tracks"][broken - 1]["observations"][0]["bbox"] = [300, 20, 380, 50]
+                session = self.session(data)
+                session.decide_editors("text-4", "accepted", "Corrected parent", "", "de")
+                for index in range(1, 9):
+                    expected = f"Child {index - 1}" if (index <= 3 if broken == 3 else index >= 5) else "Corrected parent"
+                    self.assertEqual(session.track(f"text-{index}")["text"], expected)
+
+    def test_static_family_keeps_parent_reference_even_when_search_is_dynamic(self):
+        data = drifting_document()
+        data["processing"]["visual_review"]["child_track_matching"] = dict(
+            exact_text=False, position=True, operator="And", position_percent=1.1)
+        data["processing"]["visual_review"]["similar_frame_groups"] = [{"parent_frame": name(4),
+            "child_frames": [name(i) for i in range(1, 9) if i != 4],
+            "settings": {"family_builder": "static", "lookahead_seconds": 60}}]
+        session = self.session(data)
+        session.decide_editors("text-4", "accepted", "Corrected parent", "", "de")
+        self.assertEqual(session.track("text-3")["text"], "Corrected parent")
+        self.assertEqual(session.track("text-5")["text"], "Corrected parent")
+        self.assertEqual(session.track("text-1")["text"], "Child 0")
+        self.assertEqual(session.track("text-8")["text"], "Child 7")
+
+    def test_image_less_parent_is_found_from_sample_timestamp(self):
+        data = drifting_document()
+        data["processing"]["visual_review"]["similar_frame_groups"] = [{"parent_frame": name(4),
+            "child_frames": [name(i) for i in range(1, 9) if i != 4],
+            "settings": {"family_builder": "dynamic", "lookahead_seconds": 60}}]
+        data["frame_ocr"] = {"frames": [{"id": f"sample-{i:06d}", "timestamp": i - 1,
+                                         "image": None} for i in range(1, 9)]}
+        parent = data["tracks"][3]
+        parent["review_image"] = name(3)
+        parent["review_frame"]["image"] = name(3)
+        parent["observations"][0]["sample_image"] = None
+        session = self.session(data)
+        session.decide_editors("text-4", "accepted", "Corrected parent", "", "de")
+        for index in range(1, 9):
+            self.assertEqual(session.track(f"text-{index}")["text"], "Corrected parent")
+
     def test_matched_copy_reaches_drifting_child_that_static_cannot_match(self):
         data = drifting_document()
-        matching = dict(exact_text=False, position=True, operator="And", position_percent=3)
+        data["processing"]["visual_review"]["frame_similarity"] = dict(SIMILARITY_DEFAULTS, family_builder="static")
+        matching = dict(exact_text=False, position=True, operator="And", position_percent=1.5)
         frames = frames_for_transfer(data)
         sources = frame_regions(data, frames[0])
         static, _ = ReviewSession.prepare_frame_transfer(data, sources, frames[1:3], "matched_keep", matching=matching)

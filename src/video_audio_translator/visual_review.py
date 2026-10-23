@@ -8,12 +8,34 @@ from bisect import bisect_left
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .visual_review_widgets import bind_table_range_selection, nearest_visible_item
+from .visual_review_widgets import bind_table_range_selection, nearest_visible_item, HorizontalActionGroup
+from .gui_widgets import SelectableLabel, copyable_control
+from .visual_review_render import preview_languages
 
 
 INFORMATIONAL_REASONS = {"moving-text", "complex-background", "low-contrast", "rotated-text"}
 REVIEW_OK_BACKGROUND = "#90ee90"
+REVIEW_EMPTY_BACKGROUND = "#ffe3e3"
 COPY_SOURCE_BACKGROUND = "#ffd966"
+REVIEW_FILTERS = ("Needs review", "Low OCR score", "Low source coverage", "Low translation coverage",
+                  "Low coverage in either", "Not reviewed", "All", "Accepted", "Rejected")
+TRANSLATION_FILTERS = ("Missing translation", "Outdated translation")
+
+
+def has_translation_languages(document):
+    return bool(document.get("source_language") and document.get("target_language")
+                and document["source_language"] != document["target_language"])
+
+
+def matches_translation_filter(document, track, mode):
+    """Included source-language regions requiring translation attention."""
+    if not has_translation_languages(document) or not track.get("enabled", True):
+        return False
+    if track.get("language", document["source_language"]) == document["target_language"]:
+        return False
+    if mode == "Missing translation":
+        return not (track.get("translated_text") or "").strip()
+    return bool(track.get("translation_outdated"))
 
 
 def needs_review(track):
@@ -79,15 +101,18 @@ def reference_preview(text):
     return text[:100] + "..." if len(text) > 200 or text.count("\n") > 2 else text
 
 
-def frame_references(track):
+def frame_references(track, *, include_inactive=False):
     """Every saved frame that observed a track, including its initial frame."""
+    from .visual_timeline import active_at
+    if track.get("copy_backup", False):
+        return {}
     references = {}
     initial = track.get("review_frame", {})
     for image, timestamp in [(track.get("review_image"), track["start"]),
                              (initial.get("image"), initial.get("timestamp", track["start"]))] + [
             (item.get("sample_image"), item.get("timestamp", track["start"]))
             for item in track.get("observations", [])]:
-        if image:
+        if image and (include_inactive or active_at(track, timestamp)):
             name = str(image).replace("\\", "/").rsplit("/", 1)[-1]
             references[name] = {"image": image, "timestamp": timestamp}
     return references
@@ -95,10 +120,25 @@ def frame_references(track):
 
 def frame_index(document):
     frames = {}
+    tracks_by_time = {}
     for track in document["tracks"]:
-        for name, reference in frame_references(track).items():
+        inventory_track = {key: value for key, value in track.items() if key not in ("display_spans", "copy_backup")}
+        for name, reference in frame_references(inventory_track, include_inactive=True).items():
             entry = frames.setdefault(name, dict(reference, name=name, track_ids=[]))
             entry["track_ids"].append(track["id"])
+        for observation in track.get("observations", []):
+            identifiers = tracks_by_time.setdefault(observation.get("timestamp"), [])
+            if track["id"] not in identifiers:
+                identifiers.append(track["id"])
+    # Sample identity and membership do not depend on exported JPEGs.
+    for record in document.get("frame_ocr", {}).get("frames", []):
+        image = record.get("image")
+        name = str(image).replace("\\", "/").rsplit("/", 1)[-1] if image else record["id"] + ".jpg"
+        entry = frames.setdefault(name, {"name": name, "track_ids": []})
+        entry.update(record)
+        entry["track_ids"] = tracks_by_time.get(record["timestamp"], entry["track_ids"])
+    from .visual_timeline import timeline_membership
+    timeline_membership(list(frames.values()), document["tracks"])
     return sorted(frames.values(), key=lambda item: (item["timestamp"], item["name"]))
 
 
@@ -168,7 +208,7 @@ class ReviewSession:
         from .visual_frame_similarity import frame_parent_map
         from .visual_transfer import (LAYOUT_FIELDS, TEXT_FIELDS, frame_regions,
                                       frames_for_transfer, transfer_plan,
-                                      child_track_matching_settings, frame_similarity_settings,
+                                      child_track_matching_settings, family_propagation_settings,
                                       frame_chain_branches, sampled_region_geometry)
 
         identifiers = set(identifiers)
@@ -182,10 +222,10 @@ class ReviewSession:
         parent_timestamps = {}
         for frame in self.document.get("frame_ocr", {}).get("frames", []):
             image = frame.get("image")
-            if image:
-                name = str(image).replace("\\", "/").rsplit("/", 1)[-1]
-                if name in parent_names:
-                    parent_timestamps[frame.get("timestamp")] = name
+            name = (str(image).replace("\\", "/").rsplit("/", 1)[-1] if image else
+                    frame.get("id", "") + ".jpg")
+            if name in parent_names:
+                parent_timestamps[frame.get("timestamp")] = name
         candidate_parents = set(frame_names or ())
         for identifier in identifiers if frame_names is None else ():
             track = tracks_by_id.get(identifier)
@@ -206,7 +246,6 @@ class ReviewSession:
         frames = {frame["name"]: frame for frame in frames_for_transfer(self.document)}
         pairs = {}
         matching = child_track_matching_settings(self.document)
-        similarity = frame_similarity_settings(self.document)
         size = (self.document["source"]["width"], self.document["source"]["height"])
         for parent_name, child_names in parents.items():
             if parent_name not in candidate_parents:
@@ -218,11 +257,12 @@ class ReviewSession:
             sources = [region for region in source_regions if region["id"] in identifiers]
             if not sources:
                 continue
+            similarity = family_propagation_settings(self.document, parent_name)
             dynamic = similarity["family_builder"] == "dynamic"
             children = [frames[name] for name in child_names if name in frames]
             branches = frame_chain_branches(parent, children) if dynamic else [children]
             for branch in branches:
-                reference_regions = source_regions
+                reference_regions = sampled_region_geometry(source_regions, parent) if dynamic else source_regions
                 roots = {region["id"]: region["id"] for region in sources}
                 for destination in branch:
                     if dynamic and abs(destination["timestamp"] - parent["timestamp"]) > similarity["lookahead_seconds"]:
@@ -612,10 +652,16 @@ class ReviewSession:
             self.document = original
             raise
 
-    def save_view_settings(self, *, show_final_text, hide_children):
+    def save_view_settings(self, *, show_final_text, hide_children, show_details=None, render_language=None):
         values = dict(show_final_text=show_final_text, hide_children=hide_children)
+        if show_details is not None:
+            values["show_details"] = show_details
         if any(type(value) is not bool for value in values.values()):
             raise ValueError("Review view settings must be true or false.")
+        if render_language is not None:
+            if render_language not in preview_languages(self.document):
+                raise ValueError("Render language must be one of this JSON's source or target languages.")
+            values["render_language"] = render_language
         original = self.document
         review = original.get("processing", {}).get("visual_review", {})
         if all(review.get(key) == value for key, value in values.items()):
@@ -642,13 +688,23 @@ class ReviewSession:
             self.document["processing"] = previous
             raise
 
-    def transfer_frames(self, sources, frames, mode, allow_ambiguous=False, matching=None):
-        working, previous = self.prepare_frame_transfer(self.document, sources, frames, mode, allow_ambiguous, matching)
-        return self.commit_frame_transfer(working, previous)
+    def transfer_frames(self, sources, frames, mode, allow_ambiguous=False, matching=None, *, direct=False,
+                        complete_review=False):
+        # Explicit family copies use one frozen source for every member, without
+        # dynamic lookahead/chaining or a second parent-propagation pass.
+        working, previous = self.prepare_frame_transfer(self.document, sources, frames, mode, allow_ambiguous, matching,
+                                                       direct=direct, complete_review=complete_review)
+        return self.commit_frame_transfer(working, previous, propagate=not (direct or complete_review or mode == "replace_layout"))
 
     @staticmethod
-    def prepare_frame_transfer(original, sources, frames, mode, allow_ambiguous=False, matching=None):
+    def prepare_frame_transfer(original, sources, frames, mode, allow_ambiguous=False, matching=None, *, direct=False,
+                               complete_review=False):
         """Build and validate a detached transaction without touching GUI/session state."""
+        if mode == "replace_layout":
+            from .visual_timeline import prepare_hard_copy
+            return prepare_hard_copy(original, sources, frames, complete_review=True)
+        if complete_review:
+            raise ValueError("Completing frame review requires the full 1:1 transfer mode.")
         from .visual_transfer import (apply_transfer, frame_similarity_settings, frame_regions,
                                       frame_chain_branches, frames_for_transfer, sampled_region_geometry)
         from .video_translation import validate_visual
@@ -656,7 +712,7 @@ class ReviewSession:
         working.pop("frame_text_lengths", None)
         previous = {}
         settings = frame_similarity_settings(original)
-        dynamic = settings["family_builder"] == "dynamic"
+        dynamic = settings["family_builder"] == "dynamic" and not (direct or complete_review)
         source_ids = {region["id"] for region in sources}
         source_name = next((region.get("match_frame_name") for region in sources
                             if region.get("match_frame_name")), None)
@@ -684,14 +740,15 @@ class ReviewSession:
             validate_visual(working)
         return working, previous
 
-    def commit_frame_transfer(self, working, previous):
+    def commit_frame_transfer(self, working, previous, *, propagate=True):
         if not previous:
             return 0
         original = self.document
         self.document = working
         try:
-            propagated = self.propagate_parent_edits(previous)
-            previous.update(propagated)
+            if propagate:
+                propagated = self.propagate_parent_edits(previous)
+                previous.update(propagated)
             self._commit()
         except BaseException:
             self.document = original
@@ -823,7 +880,7 @@ class ReviewSession:
             self.document = dict(self.document, processing=copy.deepcopy(metadata_entry))
             # Undo decisions/families without reverting a more recent view choice.
             current_view = original.get("processing", {}).get("visual_review", {})
-            for key in ("show_final_text", "hide_children"):
+            for key in ("show_final_text", "hide_children", "show_details", "render_language"):
                 if key in current_view:
                     self.document["processing"].setdefault("visual_review", {})[key] = current_view[key]
         for identifier, saved in track_entries:
@@ -846,6 +903,7 @@ class ReviewSession:
         return previous[0][0]
 
     def image_paths(self, track):
+        from .visual_review_frames import review_frame_mode
         def resolve(value, fallback):
             if value:
                 path = Path(value)
@@ -855,8 +913,10 @@ class ReviewSession:
             return fallback if fallback.is_file() else None
 
         crop = resolve(track.get("review_crop"), self.review_directory/f"{track['id']}.png")
-        context = resolve(track.get("review_image"), self.review_directory/"missing-context")
-        if context is None and crop is not None:
+        context = (resolve(track["review_image"], self.review_directory/"missing-context")
+                   if review_frame_mode(self.document) == "all" and track.get("review_image") else None)
+        if (context is None and crop is not None and "review_image" not in track and
+                "ocr_save_review_frames" not in self.document.get("processing", {})):
             # Older documents lack explicit image references. The crop is saved
             # just before its annotated frame, so use the first subsequent image.
             if self._sample_times is None:
@@ -905,7 +965,7 @@ class ReviewWindow:
         self.sort_column, self.sort_reverse = "#0", False
         self._tooltip = None
         root.title("Video text review")
-        root.geometry(f"{min(1560, max(960, root.winfo_screenwidth()-80))}x850")
+        root.geometry(f"{min(1560, max(960, root.winfo_screenwidth()-80))}x{min(850, max(680, root.winfo_screenheight()-100))}")
         root.minsize(960, 680)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
@@ -913,10 +973,10 @@ class ReviewWindow:
         header.grid(row=0, column=0, sticky="ew")
         ttk.Button(header, text="Open visual JSON…", command=self.open_file).pack(side="left")
         ttk.Button(header, text="Review frames…", command=self.open_frames).pack(side="left", padx=6)
-        self.path_label = ttk.Label(header, text="Open a completed OCR or translated visual JSON")
+        self.path_label = SelectableLabel(header, text="Open a completed OCR or translated visual JSON")
         self.path_label.pack(side="left", padx=12)
         self.save_status = tk.StringVar(value="Saved")
-        self.save_label = ttk.Label(header, textvariable=self.save_status)
+        self.save_label = SelectableLabel(header, textvariable=self.save_status)
         self.save_label.pack(side="right", padx=8)
         self.spinner = ttk.Progressbar(header, mode="indeterminate", length=45)
         self.retry_save_button = ttk.Button(header, text="Retry save", command=self.retry_save)
@@ -936,19 +996,25 @@ class ReviewWindow:
         left, right = ttk.Frame(body, padding=5), ttk.Frame(body, padding=10)
         body.add(left, weight=3)
         body.add(right, weight=3)
+        # Table columns otherwise consume most of the initial window width.
+        def balance_panes(event):
+            if event.width > 1:
+                body.unbind("<Configure>", balance_binding)
+                body.sashpos(0, event.width // 2)
+        balance_binding = body.bind("<Configure>", balance_panes)
         left.columnconfigure(0, weight=1)
         left.rowconfigure(3, weight=1)
         self.filter_var = tk.StringVar(value="Needs review")
         filters = ttk.Combobox(left, textvariable=self.filter_var, state="readonly",
-                              values=["Needs review", "Low OCR score", "Low source coverage", "Low translation coverage",
-                                      "Low coverage in either", "Not reviewed", "All", "Accepted", "Rejected"])
+                              values=REVIEW_FILTERS, height=len(REVIEW_FILTERS))
         filters.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.filter_box = filters
-        filters.bind("<<ComboboxSelected>>", lambda event: self.refresh_list())
+        filters.bind("<<ComboboxSelected>>", lambda event: self.refresh_list(filters_changed=True))
         self.hide_similar = tk.BooleanVar(value=True)
         self.family_filter = None
         self.family_filter_label = None
         self.clear_family_button = None
+        self.selected_frames_filter = None
         self.search = tk.StringVar()
         self.search_match_case = tk.BooleanVar(value=False)
         self.search_whole_word = tk.BooleanVar(value=False)
@@ -986,12 +1052,20 @@ class ReviewWindow:
                                                  command=self.toggle_hide_similar)
         self.hide_children_box.pack(side="left")
         self.family_separator = ttk.Label(confidence_controls, text=" | ")
-        self.family_filter_label = ttk.Label(confidence_controls, text="")
+        self.family_filter_label = ttk.Label(
+            confidence_controls, text="", background="#fff176", foreground="#000000", padding=(4, 1))
         self.clear_family_button = ttk.Button(confidence_controls, text="Clear", command=self.clear_family_filter)
+        self.selected_frames_controls = ttk.Frame(confidence_controls)
+        self.selected_frames_label = ttk.Label(self.selected_frames_controls,
+            text="Elements from selected frames", background="#fff176", foreground="#000000", padding=(4, 1))
+        self.selected_frames_label.pack(side="left")
+        self.clear_selected_frames_button = ttk.Button(self.selected_frames_controls, text="Clear",
+                                                       command=self.clear_selected_frames_filter)
+        self.clear_selected_frames_button.pack(side="left", padx=(5, 0))
         self.item_count = ttk.Label(confidence_controls, text="0 items", anchor="e")
         self.item_count.pack(side="right", padx=(8, 0))
-        self.confidence_mode.trace_add("write", lambda *args: self.refresh_list())
-        self.confidence_threshold.trace_add("write", lambda *args: self.refresh_list())
+        self.confidence_mode.trace_add("write", lambda *args: self.refresh_list(filters_changed=True))
+        self.confidence_threshold.trace_add("write", lambda *args: self.refresh_list(filters_changed=True))
         self.search.trace_add("write", lambda *args: self.schedule_search_refresh())
         self.tree = ttk.Treeview(left, columns=("frame", "family", "text", "characters", "confidence", "source_dict", "target_dict", "included", "short"), show="tree headings", selectmode="extended")
         bind_table_range_selection(self.tree, lambda row: setattr(self, "_range_anchor", row),
@@ -1025,6 +1099,9 @@ class ReviewWindow:
         self.tree.bind("<Command-a>", self.select_all)
         self.tree.bind("<Button-3>", self.context_menu)
         self.tree.bind("<Control-Button-1>", self.mac_context_menu)
+        self.copy_text_menu = tk.Menu(self.tree, tearoff=False)
+        self.copy_text_menu.add_command(label="Copy to selected", command=self.copy_to_selected_texts)
+        self.copy_text_menu.add_command(label="cancel copy", command=self.cancel_copy_selected_texts)
         self.menu = tk.Menu(self.tree, tearoff=False)
         self.menu.add_command(label="Accept selected", command=lambda: self.bulk_decide("accepted"))
         self.menu.add_command(label="Reject selected", command=lambda: self.bulk_decide("rejected"))
@@ -1037,28 +1114,41 @@ class ReviewWindow:
         self.menu.add_command(label="Frame -> similar frame(s)", command=lambda:self.frame_action("transfer"))
         self.menu.add_separator()
         self.menu.add_command(label="View frame family", command=lambda:self.frame_action("family"))
-        right.columnconfigure(0, weight=1)
-        right.rowconfigure(2, weight=2)
-        right.rowconfigure(4, weight=3)
-        right.rowconfigure(7, weight=1)
-        self.metadata = ttk.Label(right, text="Choose a track", wraplength=620)
-        self.metadata.grid(row=0, column=0, sticky="ew", pady=(0, 5))
-        ttk.Label(right, text="Detected region (enlarged for reading)").grid(row=1, column=0, sticky="w")
+        # One vertical stack: the editor container owns all remaining height.
+        details = ttk.Frame(right)
+        details.pack(fill="x", pady=(0, 5))
+        details.columnconfigure(0, weight=1)
+        self.show_details = tk.BooleanVar(value=True)
+        self.metadata = SelectableLabel(details, text="Choose a track", wraplength=500)
+        self.metadata.grid(row=0, column=0, sticky="ew")
+        self.metadata.bind("<Configure>", lambda event: self.metadata.configure(wraplength=max(100, event.width)), add="+")
+        self.details_button = ttk.Button(details, text="Hide details", command=self.toggle_details)
+        self.details_button.grid(row=0, column=1, sticky="ne", padx=(8, 0))
+        ttk.Label(right, text="Detected region").pack(anchor="w")
         from .visual_review_preview import ImagePreview
         self.crop_label = ImagePreview(right, width=600, height=170, text="No crop")
-        self.crop_label.grid(row=2, column=0, sticky="nsew", pady=5)
+        self.crop_label.pack(fill="x", pady=5)
         self.crop_label.bind("<Double-Button-1>", lambda event: self.open_image("crop"))
-        self.context_caption = ttk.Label(right,text="Context frame", wraplength=600)
-        self.context_caption.grid(row=3,column=0,sticky="w")
+        self.context_caption = SelectableLabel(right,text="Context frame", wraplength=600)
+        self.context_caption.pack(fill="x")
         self.context_label = ImagePreview(right, width=600, height=300, text="No context image")
-        self.context_label.grid(row=4, column=0, sticky="nsew", pady=5)
+        self.context_label.pack(fill="x", pady=5)
         self.context_label.bind("<Double-Button-1>", lambda event: self.open_image("context"))
         from .visual_review_render import FinalTextPreview
         self.final_text_preview = FinalTextPreview(root, self.review_config)
         self.show_final_text = tk.BooleanVar(value=False)
         self._context_original = None
+        render_controls = ttk.Frame(right)
+        render_controls.pack(fill="x", pady=(0, 5))
+        self.show_final_text_box = ttk.Checkbutton(render_controls, text="Render text", variable=self.show_final_text,
+                                                  command=self.toggle_show_final_text)
+        self.show_final_text_box.pack(side="right", anchor="n")
+        self.render_language = tk.StringVar(value="")
+        self.render_language_box = ttk.Combobox(render_controls, textvariable=self.render_language,
+                                               state="readonly", width=9)
+        self.render_language_box.bind("<<ComboboxSelected>>", self.change_render_language)
         self.original = ttk.Frame(right)
-        self.original.grid(row=5, column=0, sticky="ew", pady=5)
+        self.original.pack(fill="x", pady=5)
         from tkinter import font as tkfont
         self.reference_font = tkfont.nametofont("TkDefaultFont").copy()
         self.reference_font.configure(weight="bold", underline=True)
@@ -1066,12 +1156,12 @@ class ReviewWindow:
         for row, title in enumerate(("Original OCR", "Translated", "Source text")):
             frame = ttk.Frame(self.original)
             frame.grid(row=row, column=0, sticky="ew")
-            link = ttk.Label(frame, text=title, font=self.reference_font, cursor="hand2", takefocus=True)
+            link = copyable_control(ttk.Label(frame, text=title, font=self.reference_font, cursor="hand2", takefocus=True))
             link.pack(side="left", anchor="n", padx=(0, 8))
             if title == "Translated":
                 self.retranslate_button = ttk.Button(frame,text="Translate again",width=15,command=self.retranslate)
                 self.retranslate_button.pack(side="right",padx=(6,0))
-            value = ttk.Label(frame, wraplength=480)
+            value = SelectableLabel(frame, wraplength=480)
             value.pack(side="left", fill="x", expand=True)
             link.bind("<Button-1>", lambda event, t=title: self.show_reference(t))
             link.bind("<Return>", lambda event, t=title: self.show_reference(t))
@@ -1079,88 +1169,113 @@ class ReviewWindow:
         self.coverage_labels = {}
         for row, key, title in ((3, "dictionary_review", "Source dictionary"),
                                 (4, "translation_dictionary_review", "Translation dictionary")):
-            label = ttk.Label(self.original, wraplength=600, cursor="hand2")
+            label = copyable_control(ttk.Label(self.original, wraplength=600, cursor="hand2"))
             label.grid(row=row, column=0, sticky="ew", pady=2)
             label.bind("<Button-1>", lambda event, k=key, t=title: self.show_coverage(k, t))
             self.coverage_labels[key] = (label, title)
         controls = ttk.Frame(right)
-        controls.grid(row=6, column=0, sticky="ew", pady=5)
-        self.show_final_text_box = ttk.Checkbutton(controls, text="Show final text", variable=self.show_final_text,
-                                                  command=self.toggle_show_final_text)
-        self.show_final_text_box.pack(side="right")
-        self.field_hint = ttk.Label(right, text="", wraplength=620)
-        self.field_hint.grid(row=9, column=0, sticky="w")
-        ttk.Label(controls, text="Source language:").pack(side="left", padx=(12, 5))
+        controls.pack(fill="x", pady=5)
+        ttk.Label(controls, text="Source language:").pack(side="left", padx=(0, 5))
         self.language_var = tk.StringVar()
         self.language_box = ttk.Combobox(controls, textvariable=self.language_var, width=10, state="readonly")
         self.language_box.pack(side="left")
         self.included_var = tk.BooleanVar(value=False)
         editors = ttk.Frame(right)
-        editors.grid(row=7, column=0, sticky="nsew", pady=5)
+        editors.pack(fill="both", expand=True, pady=(5, 0))
+        self.field_hint = SelectableLabel(editors, text="", wraplength=620)
+        self.field_hint.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
+        self.field_hint.grid_remove()
+        self.field_hint.bind("<Configure>", lambda event: self.field_hint.configure(wraplength=max(100, event.width)), add="+")
         editors.columnconfigure(0, weight=1, uniform="text_editors")
         editors.columnconfigure(1, weight=1, uniform="text_editors")
-        editors.rowconfigure(1, weight=1)
+        editors.rowconfigure(2, weight=1)
         source_header = ttk.Frame(editors)
-        source_header.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        self.source_title = ttk.Label(source_header, text="Source text")
+        source_header.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        self.source_title = SelectableLabel(source_header, text="Source text")
         self.source_title.pack(side="left")
         ttk.Button(source_header, text="Remove line breaks",
                    command=self.remove_line_breaks).pack(side="left", padx=(8, 0))
         self.editor = tk.Text(editors, height=3, width=30, wrap="word", undo=True)
-        self.editor.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=(2, 0))
+        self.editor.grid(row=2, column=0, sticky="nsew", padx=(0, 6), pady=(2, 0))
         self.translation_header = ttk.Frame(editors)
-        self.translation_header.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-        self.translation_title = ttk.Label(self.translation_header, text="Translation")
+        self.translation_header.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        self.translation_title = SelectableLabel(self.translation_header, text="Translation")
         self.translation_title.pack(side="left")
         ttk.Button(self.translation_header, text="Remove line breaks",
                    command=self.remove_line_breaks).pack(side="left", padx=(8, 0))
         self.translation_editor = tk.Text(editors, height=3, width=30, wrap="word", undo=True)
-        self.translation_editor.grid(row=1, column=1, sticky="nsew", padx=(6, 0), pady=(2, 0))
-        buttons = ttk.Frame(right)
-        buttons.grid(row=8, column=0, sticky="ew", pady=8)
-        acceptance = ttk.Frame(buttons)
-        acceptance.pack(side="left")
+        self.translation_editor.grid(row=2, column=1, sticky="nsew", padx=(6, 0), pady=(2, 0))
+        buttons = ttk.Frame(left)
+        buttons.grid(row=5, column=0, columnspan=2, sticky="ew", pady=8)
+        self.review_actions = buttons
+        buttons.columnconfigure(1, weight=1)
+        self.action_group = HorizontalActionGroup(buttons)
+        self.action_group.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        acceptance = self.action_group.content
         self.accept_button = ttk.Button(acceptance, text="Accept / save edits", command=self.accept)
-        self.accept_button.pack(anchor="w")
+        self.accept_button.pack(side="right")
         self.save_similar_button = ttk.Button(acceptance, text="Save & apply to similar", command=self.save_and_apply_to_similar)
-        self.save_similar_button.pack(anchor="w", pady=(4, 0))
+        self.save_similar_button.pack(side="right", padx=(4, 4))
+        self.save_selected_button = ttk.Button(acceptance, text="Save & apply to selected",
+                                               command=self.save_and_apply_to_selected)
+        self.save_selected_button.pack(side="right", padx=(0, 4))
         self.reject_similar_button = ttk.Button(acceptance, text="Reject & apply to similar",
                                                 command=self.reject_and_apply_to_similar)
-        self.reject_similar_button.pack(anchor="w", pady=(4, 0))
+        self.reject_similar_button.pack(side="right")
         review_flags = ttk.Frame(buttons)
-        review_flags.pack(side="left", padx=8)
+        review_flags.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        edit_actions = ttk.Frame(buttons)
+        edit_actions.grid(row=1, column=1, sticky="e", pady=(6, 0))
         self.included_box = ttk.Checkbutton(review_flags, text="Included", variable=self.included_var,
                                             command=self.toggle_inclusion, state="disabled")
-        self.included_box.pack(anchor="w")
         self.done_var = tk.BooleanVar(value=False)
         self.done_box = ttk.Checkbutton(review_flags, text="Done", variable=self.done_var,
                                         command=self.toggle_done, state="disabled")
-        self.done_box.pack(anchor="w")
-        ttk.Button(buttons, text="Undo last save", command=self.undo).pack(side="left")
-        self.discard_button = ttk.Button(buttons, text="Discard edits", command=self.show_current)
-        self.discard_button.pack(side="left", padx=6)
-        ttk.Button(buttons, text="Next", command=lambda: self.navigate(1)).pack(side="right", padx=5)
-        ttk.Button(buttons, text="Previous", command=lambda: self.navigate(-1)).pack(side="right")
+        self.done_box.pack(side="left", padx=(0, 8))
+        self.included_box.pack(side="left", padx=(0, 8))
+        ttk.Button(edit_actions, text="Undo last save", command=self.undo).pack(side="left")
+        self.discard_button = ttk.Button(edit_actions, text="Discard edits", command=self.show_current)
+        self.discard_button.pack(side="left", padx=(4, 0))
+        navigation = ttk.Frame(buttons)
+        navigation.grid(row=0, column=0, sticky="nw")
+        self.previous_button = ttk.Button(navigation, text="Previous", command=lambda: self.navigate(-1))
+        self.previous_button.pack(side="left")
+        self.next_button = ttk.Button(navigation, text="Next", command=lambda: self.navigate(1))
+        self.next_button.pack(side="left", padx=(4, 0))
         self.status = tk.StringVar(value="Each decision is saved immediately. A temporary backup is kept until this window closes.")
-        footer = ttk.Frame(root, padding=(10, 4, 10, 8))
-        footer.grid(row=2, column=0, sticky="ew")
+        footer = ttk.Frame(left, padding=(0, 4, 0, 8))
+        footer.grid(row=6, column=0, columnspan=2, sticky="ew")
+        self.footer = footer
         footer.columnconfigure(2, weight=1)
         self.copy_text_button = ttk.Button(footer, text="Copy to selected",
                                            command=self.copy_to_selected_texts)
         self.cancel_copy_text_button = ttk.Button(footer, text="Cancel copy",
                                                   command=self.cancel_copy_selected_texts)
-        ttk.Label(footer, textvariable=self.status, wraplength=1150).grid(
-            row=0, column=2, sticky="w")
+        status_label = SelectableLabel(footer, textvariable=self.status, wraplength=420)
+        self.status_label = status_label
+        self._status_label_colors = {name: status_label.cget(name) for name in ("background", "foreground")}
+        status_label.grid(row=0, column=2, sticky="ew")
+        status_label.bind("<Configure>", lambda event: status_label.configure(wraplength=max(100, event.width)), add="+")
         self.activity_text = tk.StringVar()
         self.activity_font = tkfont.nametofont("TkDefaultFont").copy()
         self.activity_font.configure(weight="bold")
-        self.activity_label = ttk.Label(root, textvariable=self.activity_text, font=self.activity_font,
+        self.activity_label = SelectableLabel(left, textvariable=self.activity_text, font=self.activity_font,
                                         foreground="#000000", background="#ffff00",
-                                        padding=(10, 0, 10, 8), wraplength=1150)
-        self.activity_label.grid(row=3, column=0, sticky="ew")
+                                        padding=0, wraplength=420)
+        self.activity_label.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.activity_label.bind("<Configure>", lambda event: self.activity_label.configure(wraplength=max(100, event.width)), add="+")
         self.activity_label.grid_remove()
+        def copy_control_captions(widget):
+            if widget.winfo_class() in ("TLabel", "TButton", "TCheckbutton"):
+                copyable_control(widget)
+            for child in widget.winfo_children():
+                copy_control_captions(child)
+        copy_control_captions(root)
+        from .visual_review_preview import ReviewPreviewLayout
+        self.preview_layout = ReviewPreviewLayout(right, (self.crop_label, self.context_label), editors)
         root.bind("<Control-Return>", lambda event: self.accept())
         root.bind("<Control-Delete>", lambda event: self.reject())
+        root.bind("<Escape>", self.cancel_active_mode)
         self.editor.bind("<<Modified>>", self.editor_changed)
         self.translation_editor.bind("<<Modified>>", self.editor_changed)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -1343,10 +1458,11 @@ class ReviewWindow:
                 self._translation_busy = any(track.get("_translation_request") for track in session.document["tracks"])
                 self.sync_translation_editor()
                 if self.dirty():
-                    self.refresh_coverage_cells()
-                elif not full_refresh:
+                    if changed:
+                        self.refresh_coverage_cells(changed)
+                elif not full_refresh and changed:
                     self.refresh_after_decision(changed, preferred=self.identifier)
-                else:
+                elif full_refresh:
                     self.refresh_list(preferred=self.identifier, force=True)
                 self.update_references()
             message = ("Save failed — edits retained" if saver.error else
@@ -1386,9 +1502,11 @@ class ReviewWindow:
                 self.spinner.pack_forget()
                 self._spinning = False
 
-    def refresh_coverage_cells(self):
+    def refresh_coverage_cells(self, identifiers=None):
         """Evidence completion must not discard an editor that changed during a save."""
         for track in self.session.document["tracks"]:
+            if identifiers is not None and track["id"] not in identifiers:
+                continue
             if self.tree.exists(track["id"]):
                 self.tree.item(track["id"], tags=(self.track_tag(track),))
                 self.tree.set(track["id"], "source_dict", self.coverage_cell(track, "dictionary_review"))
@@ -1415,7 +1533,8 @@ class ReviewWindow:
         else:
             callback()
 
-    def transfer_frames_async(self, sources, frames, mode, completed, allow_ambiguous=False, matching=None):
+    def transfer_frames_async(self, sources, frames, mode, completed, allow_ambiguous=False, matching=None, *, direct=False,
+                              complete_review=False):
         """Prepare off-thread; publish on Tk only against the snapshot we prepared."""
         import queue
         import threading
@@ -1428,7 +1547,8 @@ class ReviewWindow:
             original = session.document
             def worker():
                 try:
-                    result = session.prepare_frame_transfer(original, sources, frames, mode, allow_ambiguous, matching)
+                    result = session.prepare_frame_transfer(original, sources, frames, mode, allow_ambiguous, matching,
+                                                            direct=direct, complete_review=complete_review)
                     results.put((original, result, None))
                 except Exception as error:
                     results.put((original, None, error))
@@ -1449,7 +1569,7 @@ class ReviewWindow:
             count = None
             try:
                 if error is None:
-                    count = session.commit_frame_transfer(*result)
+                    count = session.commit_frame_transfer(*result, propagate=not (direct or complete_review or mode == "replace_layout"))
             except Exception as failure:
                 error = failure
             self._pending_transfers -= 1
@@ -1665,7 +1785,7 @@ class ReviewWindow:
 
     @staticmethod
     def _frame_label(track, matching_frame=None):
-        frame = frame_references(track).get(matching_frame, {}) if matching_frame else {}
+        frame = frame_references(track).get(matching_frame, {"image": matching_frame}) if matching_frame else {}
         if not frame:
             frame = track.get("review_frame", {})
         image = Path(frame.get("image") or "").stem
@@ -1702,10 +1822,12 @@ class ReviewWindow:
         names = [families[name] for name in frame_references(track) if name in families]
         return Path(names[0]).stem if names else "—"
 
-    def track_family_ids(self, family_map):
+    def track_family_ids(self, family_map, membership=None):
         result = {}
+        membership = self.search_frame_membership() if membership is None else membership
         for track in self.session.document["tracks"]:
-            families = {family_map[name] for name in frame_references(track) if name in family_map}
+            names = set(frame_references(track)) | set(membership.get(track["id"], ()))
+            families = {family_map[name] for name in names if name in family_map}
             if families:
                 result[track["id"]] = families
         return result
@@ -1724,7 +1846,45 @@ class ReviewWindow:
     def clear_family_filter(self):
         self.family_filter = None
         self._show_family_filter(None)
-        self.refresh_list(force=True)
+        self.refresh_list(force=True, filters_changed=True)
+
+    def selected_frame_track_ids(self, names):
+        self.search_frame_membership()
+        frames = [frame for frame in self._search_frames if frame["name"] in names]
+        identifiers = {identifier for frame in frames for identifier in frame["track_ids"]}
+        timestamps = sorted({frame["timestamp"] for frame in frames})
+        # Include timeline members without scanning every track for every frame.
+        from .visual_timeline import display_spans
+        for track in self.session.document["tracks"]:
+            for start, end in display_spans(track):
+                index = bisect_left(timestamps, start)
+                if index < len(timestamps) and timestamps[index] < end:
+                    identifiers.add(track["id"])
+                    break
+        return identifiers
+
+    def set_selected_frames_filter(self, names):
+        self.show_current()
+        self._defer_refresh = True
+        try:
+            self.selected_frames_filter = frozenset(names)
+            self.family_filter = None
+            self._show_family_filter(None)
+            self.filter_var.set("All")
+            self.confidence_mode.set("At least")
+            self.confidence_threshold.set("0")
+            self.search.set("")
+        finally:
+            self._defer_refresh = False
+        self.selected_frames_label.configure(text=f"Elements from selected frames ({len(self.selected_frames_filter)})")
+        self.selected_frames_controls.pack(side="left", after=self.hide_children_box, padx=(8, 0))
+        self.refresh_list(force=True, filters_changed=True)
+
+    def clear_selected_frames_filter(self, *, refresh=True):
+        self.selected_frames_filter = None
+        self.selected_frames_controls.pack_forget()
+        if refresh:
+            self.refresh_list(force=True, filters_changed=True)
 
     def select_all(self, event=None):
         self.tree.selection_set(self.tree.get_children())
@@ -1748,10 +1908,11 @@ class ReviewWindow:
             if changed:
                 self.show_current()
         if self.tree.selection():
+            menu = self.copy_text_menu if getattr(self, "_copy_text_source", None) is not None else self.menu
             try:
-                self.menu.tk_popup(event.x_root, event.y_root)
+                menu.tk_popup(event.x_root, event.y_root)
             finally:
-                self.menu.grab_release()
+                menu.grab_release()
         return "break"
 
     def open_similar_texts(self, identifier=None, source_ids=None):
@@ -1791,22 +1952,55 @@ class ReviewWindow:
         self.status.set(f"Rejected {len(identifiers)} selected texts. Finding similar texts…")
         self.open_similar_texts(source_ids=identifiers)
 
-    def start_copy_selected_texts(self):
+    def save_and_apply_to_selected(self):
+        self.start_copy_selected_texts(accept=True)
+
+    def text_filter_signature(self):
+        return (id(self.session), self.filter_var.get(), self.search.get(),
+                self.search_match_case.get(), self.search_whole_word.get(), self.search_regex.get(),
+                self.confidence_mode.get(), self.confidence_threshold.get(),
+                self.hide_similar.get(), self.family_filter, self.selected_frames_filter)
+
+    def start_copy_selected_texts(self, *, accept=False):
         if not self.session or not self.identifier or self._opening_check:
             return
-        source_id = getattr(self, "_context_track_id", None) or self.identifier
-        if not self.save_edits_before_navigation():
-            return
+        source_id = self.identifier if accept else (getattr(self, "_context_track_id", None) or self.identifier)
+        # Freeze membership before saving: accepting the source can resolve the
+        # very warning/filter that made it visible in the first place.
         self._copy_text_source = source_id
+        self._copy_filter_signature = self.text_filter_signature()
+        if self._search_refresh_job is not None:
+            self.root.after_cancel(self._search_refresh_job)
+            self._search_refresh_job = None
+        if accept:
+            saved = self.decide("accepted", advance=False) is not None
+        else:
+            saved = self.save_edits_before_navigation()
+        if not saved:
+            self.cancel_copy_selected_texts()
+            return
+        if accept:
+            self.show_current()
+        self.status_label.configure(background="#fff176", foreground="#000000")
         self.copy_text_button.grid(row=0, column=0, padx=(0, 6))
         self.cancel_copy_text_button.grid(row=0, column=1, padx=(0, 8))
         self.status.set(f"Copy mode: source {source_id}. Select destination text elements, then click Copy to selected.")
 
     def cancel_copy_selected_texts(self):
         self._copy_text_source = None
+        self.status_label.configure(**self._status_label_colors)
         self.copy_text_button.grid_remove()
         self.cancel_copy_text_button.grid_remove()
+        # Escape must keep an unsaved editor draft intact. Its next navigation
+        # or save will refresh normally now that copy mode has ended.
+        if not self.dirty() and not getattr(self, "_pending_inclusion", None):
+            self.refresh_list(preferred=self.identifier, force=True)
         self.status.set("Text copy cancelled.")
+
+    def cancel_active_mode(self, event=None):
+        if self._copy_text_source is not None:
+            self.cancel_copy_selected_texts()
+        return "break"
 
     def copy_to_selected_texts(self):
         from tkinter import messagebox
@@ -1836,6 +2030,7 @@ class ReviewWindow:
             return
         self._pending_inclusion = None
         self._copy_text_source = None
+        self.status_label.configure(**self._status_label_colors)
         self.copy_text_button.grid_remove()
         self.cancel_copy_text_button.grid_remove()
         self.refresh_list(force=True)
@@ -1859,6 +2054,7 @@ class ReviewWindow:
         name = names[0]
         if action == "family":
             from .visual_frame_similarity import frame_family_map
+            self.clear_selected_frames_filter(refresh=False)
             family = frame_family_map(self.session.document).get(name)
             # Clear the track query on every family-view action, including
             # frames with no saved group, before any early return.
@@ -1982,6 +2178,10 @@ class ReviewWindow:
         self._load_poll = self.root.after(50, poll)
 
     def install_session(self, candidate):
+        self._copy_text_source = None
+        self.status_label.configure(**self._status_label_colors)
+        self.copy_text_button.grid_remove()
+        self.cancel_copy_text_button.grid_remove()
         similar_texts = getattr(self,"_text_similarity",None)
         if similar_texts is not None and similar_texts.window.winfo_exists():
             similar_texts.window.destroy()
@@ -1999,9 +2199,26 @@ class ReviewWindow:
                 self._frame_browser.window.destroy()
             self._frame_browser = None
         self.session = candidate
+        self.selected_frames_filter = None
+        self.selected_frames_controls.pack_forget()
+        filter_options = (*REVIEW_FILTERS, *TRANSLATION_FILTERS) if has_translation_languages(candidate.document) else REVIEW_FILTERS
+        self.filter_box.configure(values=filter_options, height=len(filter_options))
+        if self.filter_var.get() not in filter_options:
+            self.filter_var.set("Needs review")
         settings = candidate.document.get("processing", {}).get("visual_review", {})
         self.show_final_text.set(settings.get("show_final_text", self.show_final_text.get()))
         self.hide_similar.set(settings.get("hide_children", self.hide_similar.get()))
+        self.show_details.set(settings.get("show_details", True) is not False)
+        languages = preview_languages(candidate.document)
+        selected_language = settings.get("render_language")
+        self.render_language.set(selected_language if selected_language in languages else
+                                 candidate.document.get("target_language", ""))
+        self.render_language_box.configure(values=languages)
+        if languages:
+            self.render_language_box.pack(side="right", padx=(0, 8), anchor="n")
+        else:
+            self.render_language_box.pack_forget()
+        self.update_details_visibility()
         self._sessions.append(candidate)
         self._save_message = ""
         self._review_backup_paths.add(self.session.backup_path)
@@ -2041,7 +2258,12 @@ class ReviewWindow:
         if save is None:
             return False
         if save:
-            return self.save_edits_before_navigation(refresh=False)
+            previous_done = self.done_var.get()
+            self.done_var.set(True)
+            if self.save_edits_before_navigation(refresh=False):
+                return True
+            self.done_var.set(previous_done)
+            return False
         self._pending_inclusion = None
         self._translation_manually_edited = False
         self.show_current()
@@ -2087,8 +2309,9 @@ class ReviewWindow:
         from .visual_transfer import frames_for_transfer
         # Source edits and metric updates replace document snapshots but preserve
         # sample membership. Avoid rebuilding the full frame index on every save.
+        from .visual_timeline import display_spans
         signature = (id(self.session), id(self.session.document.get("frame_ocr")),
-                     tuple(track["id"] for track in self.session.document["tracks"]))
+                     tuple((track["id"], tuple(display_spans(track))) for track in self.session.document["tracks"]))
         if getattr(self,"_search_frame_signature",None) != signature:
             self._search_frame_signature = signature
             self._search_frames = frames_for_transfer(self.session.document)
@@ -2103,6 +2326,10 @@ class ReviewWindow:
         if not self.session or not identifier:
             return None
         names = self.search_frame_membership().get(identifier,[])
+        if self.selected_frames_filter is not None:
+            selected_names = [name for name in names if name in self.selected_frames_filter]
+            if selected_names:
+                names = selected_names
         if self.family_filter is not None:
             family_names = [name for name in names if self._active_family_map.get(name) == self.family_filter]
             if family_names:
@@ -2112,13 +2339,17 @@ class ReviewWindow:
                                      for frame in getattr(self, "_search_frames", [])}
                 return min(family_names, key=lambda name: (abs(timestamp_by_name.get(name, start) - start), name))
         search = self.search.get().strip().casefold()
-        exact = [name for name in names if search in (name.casefold(),Path(name).stem.casefold())]
+        exact = [name for name in names if search in (name.casefold(),Path(name).stem.casefold())] if search else []
         if len(exact) == 1:
             return exact[0]
         track = self.session.track(identifier)
         context = self.session.image_paths(track)[1]
         image = track.get("review_frame", {}).get("image") or track.get("review_image")
-        return context.name if context else str(image or "").replace("\\","/").rsplit("/",1)[-1] or None
+        if context or image:
+            return context.name if context else str(image).replace("\\","/").rsplit("/",1)[-1]
+        timestamps = {frame["name"]: frame.get("timestamp", track["start"])
+                      for frame in getattr(self, "_search_frames", [])}
+        return min(names, key=lambda name: (abs(timestamps.get(name, track["start"]) - track["start"]), name)) if names else None
 
     def search_options_changed(self, option):
         if self._changing_search_options:
@@ -2131,7 +2362,7 @@ class ReviewWindow:
                 self.search_regex.set(False)
         finally:
             self._changing_search_options = False
-        self.refresh_list()
+        self.refresh_list(filters_changed=True)
 
     def schedule_search_refresh(self):
         if self._search_refresh_job is not None:
@@ -2140,7 +2371,7 @@ class ReviewWindow:
 
     def _run_search_refresh(self):
         self._search_refresh_job = None
-        self.refresh_list()
+        self.refresh_list(filters_changed=True)
 
     def toggle_hide_similar(self):
         value = self.hide_similar.get()
@@ -2157,12 +2388,49 @@ class ReviewWindow:
         browser = self._frame_browser
         if browser is not None and browser.window.winfo_exists():
             browser._navigation_frame = None
-        self.refresh_list(force=True)
+        self.refresh_list(force=True, filters_changed=True)
 
     def save_review_view_settings(self):
         if self.session:
             self.session.save_view_settings(show_final_text=self.show_final_text.get(),
-                                            hide_children=self.hide_similar.get())
+                                            hide_children=self.hide_similar.get(),
+                                            show_details=self.show_details.get(),
+                                            render_language=self.render_language.get() if preview_languages(self.session.document) else None)
+
+    def change_render_language(self, event=None):
+        if not self.session:
+            return
+        previous = self.session.document.get("processing", {}).get("visual_review", {}).get(
+            "render_language", self.session.document.get("target_language", ""))
+        try:
+            self.save_review_view_settings()
+        except Exception as error:
+            from tkinter import messagebox
+            self.render_language.set(previous)
+            messagebox.showerror("Could not save view settings", str(error), parent=self.root)
+        self.update_final_text_preview()
+        browser = self._frame_browser
+        if browser is not None and browser.window.winfo_exists():
+            browser.show_frame()
+
+    def update_details_visibility(self):
+        if self.show_details.get():
+            self.metadata.grid()
+        else:
+            self.metadata.grid_remove()
+        self.details_button.configure(text="Hide details" if self.show_details.get() else "Show details")
+        self.preview_layout.schedule()
+
+    def toggle_details(self):
+        previous = self.show_details.get()
+        self.show_details.set(not previous)
+        try:
+            self.save_review_view_settings()
+        except Exception as error:
+            from tkinter import messagebox
+            self.show_details.set(previous)
+            messagebox.showerror("Could not save view settings", str(error), parent=self.root)
+        self.update_details_visibility()
 
     def toggle_show_final_text(self):
         value = self.show_final_text.get()
@@ -2177,7 +2445,11 @@ class ReviewWindow:
         if browser is not None and browser.window.winfo_exists():
             browser.show_frame()
 
-    def refresh_list(self, preferred=None, force=False):
+    def refresh_list(self, preferred=None, force=False, filters_changed=False):
+        if getattr(self, "_copy_text_source", None) is not None:
+            signature = self.text_filter_signature()
+            if not filters_changed and signature == self._copy_filter_signature:
+                return
         if self._search_refresh_job is not None:
             self.root.after_cancel(self._search_refresh_job)
             self._search_refresh_job = None
@@ -2202,23 +2474,29 @@ class ReviewWindow:
         child_frames, parent_frames = frame_parent_map(self.session.document)
         family_map = frame_family_map(self.session.document)
         self._active_family_map = family_map
-        track_families = self.track_family_ids(family_map)
+        frame_membership = self.search_frame_membership()
+        track_families = self.track_family_ids(family_map, frame_membership) if self.family_filter is not None else {}
         search = self.search.get()
         normalized_frame_query = search.strip().replace("\\", "/").rsplit("/", 1)[-1].casefold()
-        known_frame_names = {name for names in self.search_frame_membership().values() for name in names}
+        known_frame_names = {name for names in frame_membership.values() for name in names} if normalized_frame_query else set()
         explicit_frame_matches = {
             name for name in known_frame_names
             if name.casefold() == normalized_frame_query or
             Path(name).stem.casefold() == Path(normalized_frame_query).stem.casefold()
         } if normalized_frame_query else set()
         hidden_children = set()
+        scoped_ids = (self.selected_frame_track_ids(self.selected_frames_filter)
+                      if self.selected_frames_filter is not None else None)
         if self.hide_similar.get():
+            child_frame_names = set(child_frames)
             grouped_frames = set(child_frames) | set(parent_frames)
             for track in self.session.document["tracks"]:
-                references = set(frame_references(track))
-                if references.intersection(explicit_frame_matches):
+                if scoped_ids is not None and track["id"] in scoped_ids:
                     continue
-                if (references.intersection(child_frames) and
+                references = set(frame_references(track)) | set(frame_membership.get(track["id"], ()))
+                if not references.isdisjoint(explicit_frame_matches):
+                    continue
+                if (not references.isdisjoint(child_frame_names) and
                         not any(name in parent_frames or name not in grouped_frames for name in references)):
                     hidden_children.add(track["id"])
         try:
@@ -2233,7 +2511,7 @@ class ReviewWindow:
         self.tree.delete(*self.tree.get_children())
         mode = self.filter_var.get()
         ocr_threshold = self.current_thresholds()["ocr_confidence_percent"]
-        extra_frames = self.search_frame_membership() if search else {}
+        extra_frames = frame_membership if search else {}
         def sort_key(track):
             frame = track.get("review_frame", {})
             if self.sort_column in ("source_dict", "target_dict"):
@@ -2241,12 +2519,15 @@ class ReviewWindow:
                 coverage = evidence.get("coverage_percent")
                 # Missing coverage sorts last, in either direction.
                 return coverage if coverage is not None else (-float("inf") if self.sort_reverse else float("inf"))
-            return {"#0": track["id"].casefold(), "frame": (frame.get("image") or "", frame.get("timestamp", track["start"])),
-                    "family": self._family_label(track).casefold(),
-                    "text": track["text"].casefold(),
-                    "characters": len(track["text"]),
-                    "included": track.get("enabled", True), "short": self.short_status(track)[0],
-                    "confidence": track["confidence"]}[self.sort_column]
+            # Evaluate only the selected key; family/character analysis is costly
+            # across thousands of tracks and irrelevant to the default ID sort.
+            return {"#0": lambda: track["id"].casefold(),
+                    "frame": lambda: (frame.get("image") or "", frame.get("timestamp", track["start"])),
+                    "family": lambda: self._family_label(track).casefold(),
+                    "text": lambda: track["text"].casefold(),
+                    "characters": lambda: len(track["text"]),
+                    "included": lambda: track.get("enabled", True), "short": lambda: self.short_status(track)[0],
+                    "confidence": lambda: track["confidence"]}[self.sort_column]()
         columns = ["frame", "family", "included", "short", "text", "characters", "confidence", "source_dict"]
         if any(track.get("translated_text") for track in self.session.document["tracks"]):
             columns.append("target_dict")
@@ -2255,6 +2536,12 @@ class ReviewWindow:
             self.tree.heading(column, text=title + ((" ▼" if self.sort_reverse else " ▲") if column == self.sort_column else ""))
         ordered_tracks = sorted(self.session.document["tracks"], key=sort_key, reverse=self.sort_reverse)
         for track in ordered_tracks:
+            if track.get("copy_backup", False):
+                continue
+            if scoped_ids is not None and track["id"] not in scoped_ids:
+                continue
+            if mode in TRANSLATION_FILTERS and not matches_translation_filter(self.session.document, track, mode):
+                continue
             if track["id"] in hidden_children:
                 continue
             if self.family_filter is not None and self.family_filter not in track_families.get(track["id"], set()):
@@ -2281,9 +2568,15 @@ class ReviewWindow:
                                   (track["id"], track["text"],track.get("translated_text",""),
                                    *frame_references(track), *extra_frames.get(track["id"],[]))):
                 continue
+            matching_frame = self._matching_search_frame(track, search, matches_search, extra_frames.get(track["id"], []))
+            if matching_frame is None and self.selected_frames_filter is not None:
+                matching_frame = next((name for name in frame_membership.get(track["id"], ())
+                                       if name in self.selected_frames_filter), None)
+            if matching_frame is None and self.hide_similar.get():
+                matching_frame = next((name for name in frame_membership.get(track["id"], ())
+                                       if name in parent_frames), None)
             self.tree.insert("", "end", iid=track["id"], text=track["id"],
-                             values=(self._frame_label(track, self._matching_search_frame(
-                                         track, search, matches_search, extra_frames.get(track["id"], []))),
+                             values=(self._frame_label(track, matching_frame),
                                      self._family_label(track), " ".join(track["text"].splitlines())[:70],
                                      len(track["text"]), f"{track['confidence']:.1%}",
                                      self.coverage_cell(track, "dictionary_review"),
@@ -2306,12 +2599,20 @@ class ReviewWindow:
             self.tree.see(chosen)
         self.show_current()
         self._loading = False
+        if self._copy_text_source is not None:
+            self._copy_filter_signature = self.text_filter_signature()
+            self.status.set(f"Copy mode: source {self._copy_text_source}. Select destination text elements, then click Copy to selected.")
         if self._frame_browser is not None and self._frame_browser.window.winfo_exists():
             self._frame_browser.refresh()
 
     def refresh_after_decision(self, identifiers, preferred=None):
         """Prune resolved Needs review rows without rebuilding unrelated table items."""
+        if getattr(self, "_copy_text_source", None) is not None:
+            self.refresh_list(preferred=preferred, force=True)
+            return
         identifiers = set(identifiers)
+        if not identifiers:
+            return
         tracks = {track["id"]: track for track in self.session.document["tracks"]
                   if track["id"] in identifiers}
         if (self.filter_var.get() != "Needs review" or self._search_refresh_job is not None
@@ -2395,6 +2696,7 @@ class ReviewWindow:
             self.context_label.set_message("No context selected")
             self.update_references()
             self.field_hint.configure(text="")
+            self.field_hint.grid_remove()
             return
         track = self.session.track(self.identifier)
         self.included_var.set(track.get("enabled", True))
@@ -2402,21 +2704,27 @@ class ReviewWindow:
         self.done_var.set(bool(track.get("done", False)))
         self.done_box.configure(state="normal")
         self._current_image_paths = dict(zip(("crop", "context"), self.session.image_paths(track)))
+        from .visual_review_frames import review_frame_mode, review_frame_path
+        if review_frame_mode(self.session.document) != "all":
+            self._current_image_paths["context"] = None
         context_frame = None
         name = self.selected_frame_name()
-        if name and self.search.get().strip().casefold() in (name.casefold(),Path(name).stem.casefold()):
+        if name and (self._current_image_paths["context"] is None or
+                     self.search.get().strip().casefold() in (name.casefold(),Path(name).stem.casefold())):
             context_frame = next((frame for frame in self._search_frames if frame["name"] == name),None)
             if context_frame:
-                candidates = [self.session.review_directory/name]
-                if context_frame.get("image"):
-                    candidates.extend([Path(context_frame["image"]),self.session.path.parent/Path(context_frame["image"])])
-                self._current_image_paths["context"] = next((path for path in candidates if path.is_file()),None)
+                self._current_image_paths["context"] = review_frame_path(self.session, context_frame)
+        if self._current_image_paths["context"] is None and context_frame is None:
+            context_frame = {"name": name or track["id"], "timestamp":
+                             track.get("review_frame", {}).get("timestamp", track["start"])}
         available = bool(track.get("translated_text"))
         self.field_hint.configure(text="" if available else "No translation for this entry. Use Translate again when translation settings are recorded.")
-        self.context_caption.configure(text="Context frame" if track.get("review_image") else
-                                       "Context frame (matched by file timestamps for older JSON)")
-        if context_frame:
-            self.context_caption.configure(text=f"Context frame · {name}")
+        self.field_hint.grid_remove() if available else self.field_hint.grid()
+        self.context_caption.configure(text="Context frame" if self._current_image_paths["context"] else
+                                       "Context frame (from original video)")
+        if context_frame and name:
+            suffix = " (from original video)" if self._current_image_paths["context"] is None else ""
+            self.context_caption.configure(text=f"Context frame · {name}{suffix}")
         self.editor.insert("1.0", track["text"])
         self.editor.edit_reset()
         self.translation_editor.insert("1.0", track.get("translated_text", ""))
@@ -2472,7 +2780,7 @@ class ReviewWindow:
         self.update_references()
         for path, label in zip((self._current_image_paths["crop"],self._current_image_paths["context"]), (self.crop_label, self.context_label)):
             if path is None and not (label is self.context_label and context_frame):
-                label.set_message("Image not available; use --review-directory if the folder moved.")
+                label.set_message("No saved crop available. You can still review and edit the text.")
                 continue
             try:
                 if path is None:
@@ -2493,7 +2801,7 @@ class ReviewWindow:
                     self._context_caption = self.context_caption.cget("text")
                     self.update_final_text_preview()
             except (OSError, ValueError) as error:
-                label.set_message(f"Could not load image: {error}")
+                label.set_message(f"Image unavailable: {error}\nYou can still review and edit the text.")
 
     def update_final_text_preview(self):
         self.final_text_preview.invalidate()
@@ -2513,7 +2821,7 @@ class ReviewWindow:
             self.context_caption.configure(text=self._context_caption + " · " + note)
 
         self.final_text_preview.request(image, self.session.document, self._context_frame_name,
-                                        self._context_timestamp, ready)
+                                        self._context_timestamp, ready, language=self.render_language.get() or None)
 
     def open_image(self, kind):
         path = getattr(self, "_current_image_paths", {}).get(kind)
@@ -2730,8 +3038,13 @@ class FrameReviewWindow:
         self.window = tk.Toplevel(owner.root)
         self.root = self.window
         self.window.title("Review frames")
-        self.window.geometry("1160x780")
         self.window.minsize(900, 600)
+        saved_view = getattr(owner, "_frame_review_view", None)
+        self._normal_geometry = saved_view["geometry"] if saved_view else "1160x780"
+        self.window.geometry(self._normal_geometry)
+        if saved_view:
+            self.window.state(saved_view["state"])
+            self.window.attributes("-fullscreen", saved_view["fullscreen"])
         self.frames = {item["name"]: item for item in frame_index(self.session.document)}
         self.similar_names, self.similar_source = None,None
         self._similar_poll = None
@@ -2739,6 +3052,9 @@ class FrameReviewWindow:
         self._navigation_frame = None
         self.tracks = {track["id"]: track for track in self.session.document["tracks"]}
         self._thumbnails, self._thumbnail_job = {}, None
+        self._thumbnail_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame-thumbnails")
+        self._thumbnail_futures = {}
+        self._thumbnail_failed = set()
         self._current_image_paths = {}
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(1, weight=1)
@@ -2753,33 +3069,34 @@ class FrameReviewWindow:
         from .visual_review_render import FinalTextPreview
         self.final_text_preview = FinalTextPreview(self.window, owner.review_config)
         self.show_final_text = owner.show_final_text
-        self.show_final_text_box = ttk.Checkbutton(controls, text="Show final text", variable=self.show_final_text,
-                                                  command=owner.toggle_show_final_text)
-        self.show_final_text_box.pack(side="right", padx=8)
+        self.render_language = owner.render_language
         self.hide_similar = owner.hide_similar
         self.hide_children_box = ttk.Checkbutton(controls, text="Hide children", variable=self.hide_similar,
                                                  command=owner.toggle_hide_similar)
         self.hide_children_box.pack(side="right", padx=8)
         self.family_filter = None
-        self.family_filter_label = ttk.Label(controls, text="")
-        self.family_separator = ttk.Label(controls, text=" | ")
-        self.clear_family_button = ttk.Button(controls, text="Clear", command=self.clear_family_filter)
+        self.family_filter_controls = ttk.Frame(controls)
+        self.family_filter_label = ttk.Label(
+            self.family_filter_controls, text="", background="#fff176", foreground="#000000", padding=(4, 1))
+        self.family_separator = ttk.Label(self.family_filter_controls, text=" | ")
+        self.clear_family_button = ttk.Button(self.family_filter_controls, text="Clear", command=self.clear_family_filter)
         ttk.Label(controls, text="Search frame / text:").pack(side="left", padx=8)
         self.search = tk.StringVar()
+        self._search_refresh_job = None
         search_line = ttk.Frame(controls)
         search_line.pack(side="left", fill="x", expand=True)
         search_line.columnconfigure(0, weight=1)
         ttk.Entry(search_line, textvariable=self.search).grid(row=0, column=0, sticky="ew")
         ttk.Button(search_line, text="×", width=2, command=lambda: self.search.set("")).grid(
             row=0, column=1, padx=(3, 0))
-        self.search.trace_add("write", lambda *args: self.refresh())
-        self.count = ttk.Label(controls)
+        self.search.trace_add("write", lambda *args: self.schedule_search_refresh())
+        self.count = SelectableLabel(controls)
         self.count.pack(side="right", padx=8)
         self.similar_only = tk.BooleanVar(value=False)
         self.similar_switch = ttk.Checkbutton(controls,text="Show similar frames",variable=self.similar_only,
                                               command=self.toggle_similar,state="disabled")
         self.similar_switch.pack(side="right",padx=8)
-        self.similar_caption = ttk.Label(controls,text="",wraplength=1000)
+        self.similar_caption = SelectableLabel(controls,text="",wraplength=1000)
         self.similar_caption.pack(side="bottom",fill="x")
         body = ttk.Panedwindow(self.window, orient="horizontal")
         body.grid(row=1, column=0, sticky="nsew", padx=8)
@@ -2793,6 +3110,7 @@ class FrameReviewWindow:
         self.tree = ttk.Treeview(left, columns=("name", "family", "time", "total", "pending"),
                                  show="tree headings", selectmode="extended", style=style)
         self.tree.tag_configure("accepted", foreground="#000000", background=REVIEW_OK_BACKGROUND)
+        self.tree.tag_configure("excluded", foreground="#000000", background=REVIEW_EMPTY_BACKGROUND)
         self.tree.tag_configure("copy-source", foreground="#000000", background=COPY_SOURCE_BACKGROUND)
         bind_table_range_selection(self.tree)
         self.tree.heading("#0", text="Image")
@@ -2809,13 +3127,19 @@ class FrameReviewWindow:
             self.schedule_thumbnails()
         self.tree.configure(yscrollcommand=scrolled)
         self.tree.bind("<<TreeviewSelect>>", self.show_frame)
+        self.tree.bind("<ButtonRelease-1>", self.show_clicked_frame)
         self.tree.bind("<Double-Button-1>", self.return_to_texts)
         self.tree.bind("<Configure>", lambda event: self.schedule_thumbnails())
         self.tree.bind("<Control-a>", self.select_all)
+        self.family_menu = tk.Menu(self.tree, tearoff=False)
+        self.family_menu.add_command(label="Declare children", command=self.declare_children)
+        self.family_menu.add_command(label="Cancel family selection", command=self.cancel_family_selection)
         self.frame_menu = tk.Menu(self.tree, tearoff=False)
+        self.frame_menu.add_command(label="Accept all text in this frame", command=self.accept)
         self.frame_menu.add_command(label="Reject all text in this frame", command=self.reject)
         self.frame_menu.add_command(label="Copy -> similar", command=self.open_transfer)
         self.frame_menu.add_command(label="Copy -> selected", command=self.start_copy_mode)
+        self.frame_menu.add_command(label="Copy 1:1 -> family", command=self.copy_to_family)
         self.frame_menu.add_separator()
         self.frame_menu.add_command(label="Set as parent within family", command=self.set_as_parent)
         self.frame_menu.add_command(label="Select children for parent", command=self.start_family_selection)
@@ -2823,17 +3147,28 @@ class FrameReviewWindow:
         self.frame_menu.add_command(label="Release all children", command=self.release_all_children)
         self.frame_menu.add_separator()
         self.frame_menu.add_command(label="View frame family", command=self.view_frame_family)
+        self.frame_menu.add_command(label="View all text elements in frame", command=self.view_frame_texts)
         self.tree.bind("<Button-3>", self.context_menu)
         right.columnconfigure(0, weight=1)
         right.rowconfigure(1, weight=1)
-        self.caption = ttk.Label(right, text="Select a frame", wraplength=600, padding=8)
+        self.caption = SelectableLabel(right, text="Select a frame", wraplength=600, padding=8)
         self.caption.grid(row=0, column=0, sticky="ew")
         self.preview = ttk.Label(right, anchor="center")
         self.preview.grid(row=1, column=0, sticky="nsew")
         self.preview.bind("<Double-Button-1>", lambda event: ReviewWindow.open_image(self, "context"))
-        self.note = ttk.Label(right, wraplength=600, padding=8,
+        render_controls = ttk.Frame(right, padding=(8, 0, 8, 0))
+        render_controls.grid(row=2, column=0, sticky="ew")
+        self.show_final_text_box = ttk.Checkbutton(render_controls, text="Render text", variable=self.show_final_text,
+                                                  command=owner.toggle_show_final_text)
+        self.show_final_text_box.pack(side="right", anchor="n")
+        self.render_language_box = ttk.Combobox(render_controls, textvariable=self.render_language,
+                                               values=preview_languages(self.session.document), state="readonly", width=9)
+        self.render_language_box.bind("<<ComboboxSelected>>", owner.change_render_language)
+        if preview_languages(self.session.document):
+            self.render_language_box.pack(side="right", padx=(0, 8))
+        self.note = SelectableLabel(right, wraplength=600, padding=8,
             text="Rejecting a frame disables its text tracks for their entire saved durations, including adjacent frames. Double-click the image to enlarge it.")
-        self.note.grid(row=2, column=0, sticky="ew")
+        self.note.grid(row=3, column=0, sticky="ew")
         buttons = ttk.Frame(self.window, padding=8)
         buttons.grid(row=2, column=0, sticky="ew")
         self.copy_source = None
@@ -2856,14 +3191,52 @@ class FrameReviewWindow:
         self.copy_font.configure(weight="bold")
         self.copy_notice = tk.Label(self.window,
             text='Copy mode: select frames and click "Copy to selected frames."',
-            foreground="black", background=REVIEW_OK_BACKGROUND, font=self.copy_font, padx=10, pady=8)
+            foreground="black", background="#fff176", font=self.copy_font, padx=10, pady=8)
         self.family_notice = tk.Label(self.window, foreground="black", background=REVIEW_OK_BACKGROUND,
                                       font=self.copy_font, padx=10, pady=8)
-        ttk.Button(buttons, text="Close", command=self.window.destroy).pack(side="right")
+        ttk.Button(buttons, text="Close", command=self.close).pack(side="right")
         self.undo_button = ttk.Button(buttons, text="Undo last save", command=owner.undo)
         self.undo_button.pack(side="right", padx=(0, 8))
         self.window.bind("<Destroy>", self.destroyed, add="+")
+        self.window.bind("<Configure>", self.remember_view, add="+")
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<Escape>", self.cancel_active_mode)
         self.refresh()
+
+    def remember_view(self, event=None):
+        if event is not None and event.widget is not self.window:
+            return
+        state = self.window.state()
+        if state not in ("normal", "zoomed"):
+            return  # Minimizing must not replace the last usable window state.
+        fullscreen = bool(self.window.attributes("-fullscreen"))
+        if state == "normal" and not fullscreen:
+            geometry = self.window.geometry()
+            if self.window.winfo_width() > 1 and self.window.winfo_height() > 1:
+                self._normal_geometry = geometry
+        self.owner._frame_review_view = {"geometry": self._normal_geometry,
+                                         "state": state, "fullscreen": fullscreen}
+
+    def close(self):
+        self.remember_view()
+        self.window.destroy()
+
+    def cancel_active_mode(self, event=None):
+        # Already-submitted transfers retain their normal completion handling.
+        if self._copy_busy:
+            return "break"
+        if self.copy_source is not None:
+            self.cancel_copy_mode()
+            self.owner.status.set("Frame copy cancelled.")
+        elif self.family_parent is not None:
+            self.cancel_family_selection()
+            self.owner.status.set("Family selection cancelled.")
+        elif self.similar_only.get():
+            self.similar_only.set(False)
+            self.toggle_similar()
+        elif self.family_filter is not None:
+            self.clear_family_filter()
+        return "break"
 
     def start_copy_mode(self):
         from .visual_transfer import MODES, frame_transfer_mode, frames_for_transfer, frame_regions, region_matching_settings
@@ -2930,18 +3303,26 @@ class FrameReviewWindow:
         source_name = source[1] if source and source[0] is self.session else None
         family = self.family_parent
         parent_name = family[1] if family and family[0] is self.session else None
+        previous = getattr(self, "_frame_tag_values", {})
+        current = {}
         for name in self.tree.get_children():
             tracks = [self.tracks[identifier] for identifier in self.frames[name]["track_ids"]]
             accepted = bool(tracks) and all(
                 track.get("enabled", True) and track.get("reviewed", False)
                 and track.get("review_status", "accepted") == "accepted"
                 for track in tracks)
-            tag = "copy-source" if name in (source_name, parent_name) else "accepted" if accepted else ""
-            self.tree.item(name, tags=(tag,) if tag else ())
+            excluded = not any(track.get("enabled", True) for track in tracks)
+            tag = ("copy-source" if name in (source_name, parent_name) else
+                   "excluded" if excluded else "accepted" if accepted else "")
             role = (" [child]" if name in child_map else
                     f" [parent · {len(parent_map[name])} children]" if name in parent_map else "")
             marker = " [COPY SOURCE]" if name == source_name else " [FAMILY PARENT]" if name == parent_name else ""
-            self.tree.set(name, "name", Path(name).stem + role + marker)
+            value = (tag, role, marker)
+            current[name] = value
+            if previous.get(name) != value:
+                self.tree.item(name, tags=(tag,) if tag else ())
+                self.tree.set(name, "name", Path(name).stem + role + marker)
+        self._frame_tag_values = current
 
     def start_family_selection(self):
         if self._copy_busy or not self.owner.discard_allowed():
@@ -2952,6 +3333,7 @@ class FrameReviewWindow:
         self.cancel_copy_mode()
         self.owner.show_current()
         self.family_parent = (self.session, name)
+        self.regroup_button.pack_forget()
         self.family_notice.configure(text=f"Family selection: select child frames, then click Declare children.\nParent frame: {name}")
         self.family_notice.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
         self.declare_children_button.pack(side="left", padx=(0, 8))
@@ -2963,6 +3345,8 @@ class FrameReviewWindow:
         self.family_notice.grid_remove()
         self.declare_children_button.pack_forget()
         self.cancel_family_button.pack_forget()
+        if self.copy_source is None and not self._copy_busy:
+            self.regroup_button.pack(side="left")
         self.refresh_frame_tags()
 
     def declare_children(self):
@@ -3011,6 +3395,46 @@ class FrameReviewWindow:
         except Exception as error:
             messagebox.showerror("Could not save copy mode", str(error), parent=self.window)
             return
+        self._copy_frame_batch(session, source_name, sources, frames, mode, matching)
+
+    def copy_to_family(self):
+        from .visual_frame_similarity import frame_family_map
+        from .visual_transfer import frames_for_transfer, frame_regions, region_matching_settings
+        if self._copy_busy or not self.owner.discard_allowed():
+            return
+        session = self.session
+        name = self.tree.focus()
+        families = frame_family_map(session.document)
+        family = families.get(name)
+        if family is None:
+            self.owner.status.set("The selected frame has no family.")
+            return
+        all_frames = frames_for_transfer(session.document)
+        source = next((frame for frame in all_frames if frame["name"] == name), None)
+        frames = [frame for frame in all_frames
+                  if frame["name"] != name and families.get(frame["name"]) == family]
+        if source is None or not frames:
+            return
+        self.cancel_copy_mode()
+        self.cancel_family_selection()
+        self.owner.show_current()
+        sources = copy.deepcopy(frame_regions(session.document, source))
+        matching = copy.deepcopy(region_matching_settings(session.document))
+        self._copy_frame_batch(session, name, sources, frames, "replace_layout", matching, direct=True)
+
+    def _copy_frame_batch(self, session, source_name, sources, frames, mode, matching, *, direct=False):
+        from tkinter import messagebox
+        if mode == "replace_layout":
+            from .visual_transfer import frame_regions, frame_with_active_tracks, frames_for_transfer
+            source_frame = next((frame for frame in frames_for_transfer(session.document)
+                                 if frame["name"] == source_name), None)
+            if source_frame is not None:
+                # Use the same timeline membership as rendering for the source.
+                # Keep the user's frozen choices for regions already selected.
+                known = {source["id"] for source in sources}
+                sources = [*sources, *(region for region in frame_regions(
+                    session.document, frame_with_active_tracks(session.document, source_frame))
+                    if region["id"] not in known)]
         self._copy_busy = True
         self.copy_button.configure(state="disabled")
         self.cancel_copy_button.configure(state="disabled")
@@ -3028,14 +3452,19 @@ class FrameReviewWindow:
             if self.window.winfo_exists():
                 self.cancel_copy_mode()
             self.owner.refresh_list(force=True)
-            self.owner.status.set(f"Copied {source_name} to {len(frames)} selected frames. Undo last save reverses this batch.")
+            destination = "family frames (1:1)" if direct else "selected frames"
+            review_status = " Source and destination review marked Done." if mode == "replace_layout" else ""
+            self.owner.status.set(f"Copied {source_name} to {len(frames)} {destination}.{review_status} Undo last save reverses this batch.")
 
+        options = {"direct": True} if direct else {}
+        if mode == "replace_layout":
+            options["complete_review"] = True
         if self.owner.async_saves:
             self.owner.transfer_frames_async(sources, frames, mode, completed,
-                                             allow_ambiguous=True, matching=matching)
+                                             allow_ambiguous=True, matching=matching, **options)
         else:
             try:
-                count = session.transfer_frames(sources, frames, mode, allow_ambiguous=True, matching=matching)
+                count = session.transfer_frames(sources, frames, mode, allow_ambiguous=True, matching=matching, **options)
             except Exception as error:
                 completed(None, error)
             else:
@@ -3077,7 +3506,7 @@ class FrameReviewWindow:
             return "break"
         self.owner.set_frame_filter(name)
         self.owner.root.lift()
-        self.window.destroy()
+        self.close()
         return "break"
 
     def stop_similar(self):
@@ -3151,10 +3580,23 @@ class FrameReviewWindow:
             self.tree.selection_set(name)
         self.tree.focus(name)
         self.show_frame()
-        self.frame_menu.entryconfigure(0,label="Reject all text in selected frames" if len(self.tree.selection()) > 1
+        if self.family_parent is not None:
+            try:
+                self.family_menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                self.family_menu.grab_release()
+            return "break"
+        self.frame_menu.entryconfigure(1,label="Reject all text in selected frames" if len(self.tree.selection()) > 1
                                        else "Reject all text in this frame")
+        self.frame_menu.entryconfigure(0, label="Accept all text in selected frames" if len(self.tree.selection()) > 1
+                                       else "Accept all text in this frame")
+        self.frame_menu.entryconfigure(self.frame_menu.index("end"),
+            label="View all text elements in selected frames" if len(self.tree.selection()) > 1
+                  else "View all text elements in frame")
         from .visual_frame_similarity import frame_parent_map
         child_map, parent_map = frame_parent_map(self.session.document)
+        self.frame_menu.entryconfigure("Copy 1:1 -> family", state="normal" if not self._copy_busy and (
+            name in child_map or parent_map.get(name)) else "disabled")
         self.frame_menu.entryconfigure("Set as parent within family", state="normal" if name in child_map else "disabled")
         self.frame_menu.entryconfigure("Release from parent", state="normal" if any(
             selected in child_map for selected in self.tree.selection()) else "disabled")
@@ -3208,6 +3650,7 @@ class FrameReviewWindow:
         family = frame_family_map(self.session.document).get(name)
         if family is None:
             return
+        self.owner.clear_selected_frames_filter(refresh=False)
         self.stop_similar()
         self.similar_only.set(False)
         self.family_filter = family
@@ -3215,7 +3658,15 @@ class FrameReviewWindow:
         self.hide_similar.set(False)
         self.filter.set("All frames")
         self.search.set("")
-        self.refresh()
+        self.owner.refresh_list(force=True, filters_changed=True)
+
+    def view_frame_texts(self):
+        selected = self.tree.selection()
+        if not selected or not self.owner.discard_allowed():
+            return
+        self.owner.set_selected_frames_filter(selected)
+        self.owner.root.lift()
+        self.close()
 
     def clear_family_filter(self):
         selected_frame = self.tree.focus() or next(iter(self.tree.selection()), None)
@@ -3228,28 +3679,34 @@ class FrameReviewWindow:
 
     def _show_family_filter(self, family):
         if family is None:
+            self.family_filter_controls.pack_forget()
             self.family_filter_label.pack_forget()
             self.family_separator.pack_forget()
             self.clear_family_button.pack_forget()
             return
         self.family_filter_label.configure(text=f"Family: {Path(family).stem}")
-        self.family_separator.pack(side="right")
-        self.family_filter_label.pack(side="right")
-        self.clear_family_button.pack(side="right", padx=(5, 0))
+        for control in (self.family_separator, self.family_filter_label, self.clear_family_button):
+            control.pack_forget()
+        self.family_filter_controls.pack(side="right", after=self.hide_children_box, anchor="s")
+        self.family_separator.pack(side="left", anchor="s")
+        self.family_filter_label.pack(side="left", anchor="s")
+        self.clear_family_button.pack(side="left", anchor="s", padx=(5, 0))
 
     def destroyed(self, event):
         if event.widget is self.window:
+            self.clear_thumbnail_requests()
+            self._thumbnail_executor.shutdown(wait=False, cancel_futures=True)
+            if self._search_refresh_job is not None:
+                self.window.after_cancel(self._search_refresh_job)
+                self._search_refresh_job = None
             self.stop_similar()
         if event.widget is self.window and self._thumbnail_job is not None:
             self.window.after_cancel(self._thumbnail_job)
             self._thumbnail_job = None
 
     def image_path(self, frame):
-        if not frame.get("image"):
-            return None
-        path = Path(frame["image"])
-        return next((candidate for candidate in (self.session.review_directory/frame["name"], path,
-                    self.session.path.parent/path) if candidate.is_file()), None)
+        from .visual_review_frames import review_frame_path
+        return review_frame_path(self.session, frame)
 
     def select_all(self, event=None):
         self.tree.selection_set(self.tree.get_children())
@@ -3261,12 +3718,29 @@ class FrameReviewWindow:
         if chosen and self.tree.exists(chosen):
             self.tree.see(chosen)
 
+    def schedule_search_refresh(self):
+        if self._search_refresh_job is not None:
+            self.window.after_cancel(self._search_refresh_job)
+        self._search_refresh_job = self.window.after(500, self._run_search_refresh)
+
+    def _run_search_refresh(self):
+        self._search_refresh_job = None
+        self.refresh()
+
     def refresh(self, reveal_selection=True):
+        if self._search_refresh_job is not None:
+            self.window.after_cancel(self._search_refresh_job)
+            self._search_refresh_job = None
         self.session = self.owner.session
         from .visual_frame_similarity import frame_parent_map, frame_family_map
         child_frames, _ = frame_parent_map(self.session.document)
         family_map = frame_family_map(self.session.document)
-        self.frames = {item["name"]: item for item in frame_index(self.session.document)}
+        self.owner.search_frame_membership()
+        signature = self.owner._search_frame_signature
+        if getattr(self, "_frame_index_signature", None) != signature:
+            self._frame_index_signature = signature
+            self._indexed_frames = {item["name"]: item for item in frame_index(self.session.document)}
+        self.frames = dict(self._indexed_frames)
         if self._navigation_frame is not None:
             self.frames.setdefault(self._navigation_frame["name"],self._navigation_frame)
         if self.similar_names is not None:
@@ -3279,8 +3753,10 @@ class FrameReviewWindow:
         for frame in self.frames.values():
             frame["track_ids"] = [identifier for identifier in frame["track_ids"] if identifier in self.tracks]
         selected, focused = self.tree.selection(), self.tree.focus()
-        self.tree.delete(*self.tree.get_children())
-        self._thumbnails.clear()
+        previous_rows = set(self.tree.get_children())
+        previous_values = getattr(self, "_frame_row_values", {})
+        row_values = {}
+        visible_rows = []
         search, mode = self.search.get().casefold(), self.filter.get()
         for name, frame in self.frames.items():
             if self.similar_names is not None and name not in self.similar_names:
@@ -3301,9 +3777,34 @@ class FrameReviewWindow:
             if search and not any(search in value.casefold() for value in
                     [name] + [track.get("translated_text", track["text"]) for track in tracks]):
                 continue
-            self.tree.insert("", "end", iid=name, values=(Path(name).stem,
-                            Path(family_map[name]).stem if name in family_map else "—",
-                            f"{frame['timestamp']:.2f}", len(tracks), pending))
+            family = family_map.get(name)
+            # Store raw identities for comparison; format only changed rows.
+            value_key = (family, frame['timestamp'], len(tracks), pending)
+            row_values[name] = value_key
+            visible_rows.append(name)
+            if name not in previous_rows or previous_values.get(name) != value_key:
+                values = (Path(name).stem, Path(family).stem if family else "—",
+                          f"{frame['timestamp']:.2f}", len(tracks), pending)
+                if name in previous_rows:
+                    # Keep the decorated name, selection and thumbnail intact.
+                    for column, value in zip(("family", "time", "total", "pending"), values[1:]):
+                        self.tree.set(name, column, value)
+                else:
+                    self.tree.insert("", "end", iid=name, values=values)
+        self._frame_row_values = row_values
+        removed = previous_rows - set(visible_rows)
+        if removed:
+            self.tree.delete(*removed)
+        # Reorder only when filtering adds/removes rows; ordinary edits leave
+        # thousands of existing Treeview items in place.
+        if tuple(self.tree.get_children()) != tuple(visible_rows):
+            self.tree.set_children("", *visible_rows)
+        for name in removed:
+            self._thumbnails.pop(name, None)
+            future = self._thumbnail_futures.pop(name, None)
+            if future is not None:
+                future.cancel()
+            self._thumbnail_failed.discard(name)
         children = self.tree.get_children()
         self.count.configure(text=f"{len(children)} frames")
         self.refresh_frame_tags()
@@ -3324,40 +3825,85 @@ class FrameReviewWindow:
         if self._thumbnail_job is None and self.window.winfo_exists():
             self._thumbnail_job = self.window.after(80, self.load_thumbnails)
 
+    def clear_thumbnail_requests(self):
+        for future in self._thumbnail_futures.values():
+            future.cancel()
+        self._thumbnail_futures.clear()
+        self._thumbnail_failed.clear()
+
     def load_thumbnails(self):
-        from PIL import Image, ImageTk
+        from PIL import ImageTk
+        from types import SimpleNamespace
+        from .visual_review_frames import load_frame_thumbnail
         self._thumbnail_job = None
         if not self.window.winfo_exists():
             return
-        visible = set()
-        # Identify rows at viewport coordinates; do not scan thousands of samples.
+        visible = []
+        # Identify viewport rows, then walk only nearby displayed siblings. This
+        # follows filtering/sorting without scanning thousands of frame records.
         for y in range(0, self.tree.winfo_height(), 20):
             name = self.tree.identify_row(y)
-            if name:
-                visible.add(name)
-        for name in set(self._thumbnails)-visible:
+            if name and name not in visible:
+                visible.append(name)
+        requested = visible[:]
+        if visible:
+            above, below = visible[0], visible[-1]
+            for _ in range(15):
+                above = self.tree.prev(above) if above else ""
+                below = self.tree.next(below) if below else ""
+                requested.extend(name for name in (above, below) if name)
+        retained = set(requested)
+        for name in set(self._thumbnails)-retained:
             if self.tree.exists(name):
                 self.tree.item(name, image="")
             del self._thumbnails[name]
-        for name in visible-set(self._thumbnails):
-            path = self.image_path(self.frames[name])
-            if path is None:
+        for name, future in list(self._thumbnail_futures.items()):
+            # Requeue waiting work in current viewport priority order. A running
+            # decode stays off Tk; results outside the new buffer are discarded.
+            if name not in retained:
+                future.cancel()
+                del self._thumbnail_futures[name]
+            elif not future.done() and future.cancel():
+                del self._thumbnail_futures[name]
+        self._thumbnail_failed.intersection_update(retained)
+        for name in requested:
+            future = self._thumbnail_futures.get(name)
+            if future is None or not future.done():
                 continue
             try:
-                with Image.open(path) as source:
-                    image = source.convert("RGB")
-                image.thumbnail((90, 55))
+                image = future.result()
                 self._thumbnails[name] = ImageTk.PhotoImage(image, master=self.window)
                 self.tree.item(name, image=self._thumbnails[name])
-            except (OSError, ValueError):
-                pass
+            except Exception:
+                self._thumbnail_failed.add(name)
+            del self._thumbnail_futures[name]
+        # Workers use a frozen source description and never access Tk widgets.
+        snapshot = SimpleNamespace(path=self.session.path, review_directory=self.session.review_directory,
+                                   document={"source": copy.deepcopy(self.session.document["source"]),
+                                             "processing": {"ocr_save_review_frames": self.session.document.get(
+                                                 "processing", {}).get("ocr_save_review_frames", "all")}})
+        for name in requested:
+            if name in self._thumbnails or name in self._thumbnail_futures or name in self._thumbnail_failed:
+                continue
+            self._thumbnail_futures[name] = self._thumbnail_executor.submit(
+                load_frame_thumbnail, snapshot, copy.deepcopy(self.frames[name]))
+        if self._thumbnail_futures:
+            self.schedule_thumbnails()
 
-    def show_frame(self, event=None):
+    def show_clicked_frame(self, event):
+        name = self.tree.identify_row(event.y)
+        if name in self.frames:
+            # Extended selection keeps focus as its range anchor. Preview the
+            # clicked row without moving that anchor or the frozen family parent.
+            # Let any queued TreeviewSelect event finish before updating preview.
+            self.window.after_idle(lambda: self.show_frame(frame_name=name) if self.tree.exists(name) else None)
+
+    def show_frame(self, event=None, *, frame_name=None):
         from PIL import Image, ImageTk
         self.final_text_preview.invalidate()
         self._current_image_data = {}
         self.similar_switch.configure(state="normal" if self.similar_only.get() or len(self.tree.selection()) == 1 else "disabled")
-        name = self.tree.focus()
+        name = self.tree.focus() if frame_name is None else frame_name
         if name not in self.frames or not self.tree.get_children():
             self.caption.configure(text="No frames in this view")
             self.preview.configure(image="", text="No frame selected")
@@ -3378,13 +3924,8 @@ class FrameReviewWindow:
         path = self.image_path(frame)
         self._current_image_paths = {"context": path}
         try:
-            if path is None:
-                from .visual_transfer_ui import frame_image
-                image = frame_image(self.session,frame)
-                self._current_image_data["context"] = image.copy()
-            else:
-                with Image.open(path) as source:
-                    image = source.convert("RGB")
+            from .visual_transfer_ui import frame_image
+            image = frame_image(self.session,frame)
             caption = self.caption.cget("text")
 
             def display(image, note=""):
@@ -3399,10 +3940,26 @@ class FrameReviewWindow:
             display(image)
             if self.show_final_text.get():
                 self.caption.configure(text=caption + "\nRendering final text…")
-                self.final_text_preview.request(image, self.session.document, name, frame["timestamp"], display)
+                self.final_text_preview.request(image, self.session.document, name, frame["timestamp"], display,
+                                                language=self.render_language.get() or None)
         except (OSError, ValueError) as error:
             self.preview.configure(image="", text=str(error))
             self.preview.image = None
+
+    def accept(self):
+        from tkinter import messagebox
+        selected = self.tree.selection()
+        if not selected or self._copy_busy or not self.owner.discard_allowed():
+            return
+        identifiers = self.owner.selected_frame_track_ids(set(selected))
+        if not identifiers:
+            return
+        try:
+            self.session.decide_many(sorted(identifiers), "accepted", "text")
+        except Exception as error:
+            messagebox.showerror("Could not save review", str(error), parent=self.window)
+            return
+        self.owner.refresh_list(force=True)
 
     def reject(self):
         from tkinter import messagebox
