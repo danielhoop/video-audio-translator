@@ -185,6 +185,8 @@ def validate_diarization(config: dict, config_path: Path | None) -> None:
 
 
 def validate_review(config: dict) -> None:
+    from .config_mirror import validate_review_defaults
+    validate_review_defaults(config.get("visual-review", {}))
     from .transcript_review import DEFAULTS, valid_review_setting
 
     settings = config.get("transcript-review", {})

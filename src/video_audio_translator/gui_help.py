@@ -2,6 +2,7 @@
 
 
 COMMAND_TITLES = {
+    "mirror-config": "Mirror settings between JSON files",
     "run": "Create a translated video or audio file",
     "transcribe": "Transcribe spoken audio to text and subtitles",
     "diarize": "Identify speakers within a recording",
@@ -21,6 +22,9 @@ COMMAND_TITLES = {
 
 
 COMMAND_HELP = {
+    "mirror-config": ("Copy matching configuration settings from Input into an existing Output JSON. "
+                      "Use config.json as Output to make the settings defaults for later commands, or another "
+                      "visual JSON to share review and merging settings. Text, translations and frame contents are preserved."),
     "run": (
         "Use this to create a translated version of an original video/audio file in one workflow. "
         "The wizard guides you through transcription, translation, pronunciation preparation, speech synthesis, "

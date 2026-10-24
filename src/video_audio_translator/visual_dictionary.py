@@ -122,6 +122,7 @@ def dictionary_settings(config):
 class DictionaryReview:
     def __init__(self, config, *, config_path=None, auto_install=None):
         self.settings = dictionary_settings(config)
+        self.review_defaults = config.get("visual-review", {})
         self.config_path, self.auto_install = config_path, auto_install
         self.loaded = {}
         self._cached_assessment = lru_cache(maxsize=50000)(self.assess)
@@ -207,7 +208,8 @@ class DictionaryReview:
         from .visual_review_settings import review_thresholds
         from .language_config import document_extensions
         extensions = document_extensions(document)
-        thresholds = review_thresholds(document, {"dictionary-review": self.settings})
+        thresholds = review_thresholds(document, {"dictionary-review": self.settings,
+                                                  "visual-review": self.review_defaults})
         return dict(document, tracks=[track if track.get("copy_backup", False) or track.get("merge_hidden", False) else
                                       self.assess_track(track, document["source_language"], document.get("target_language"), thresholds, extensions)
                                       for track in document["tracks"]],

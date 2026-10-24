@@ -185,6 +185,30 @@ backend. Editing stays on the merged record until Continue merge; normal
 Discard edits restores its saved editor baseline. Cancellation preserves completed
 merges and respects the existing pending-save and unsaved-edit handling.
 
+`visual_merge_cli.auto_merge_document` uses the same plan and merge implementation
+without Tk. It starts from all enabled, non-hidden regions in chronological order,
+directly after OCR and before frame-family grouping. Both overlap axes, their units,
+hyphen removal and dictionary checks are CLI parameters under
+`defaults.translate-video-text`; auto-merge defaults true. Detection rounds px values
+only in memory. `--merge-existing PATH` is an exclusive JSON-only mode, preserving
+normal overwrite checks, source fingerprints, atomic publication and existing IDs.
+Repeating a pass does not duplicate already active merges. Translation grouping and
+inference include hidden merged constituents and excluded regions, preserving their
+visibility/inclusion flags; copy backups remain archival and explicit review gating
+still applies. Raw OCR checkpoints remain independent of merge settings.
+
+`config_mirror` maps configuration namespaces rather than copying arbitrary movie
+fields. Visual `processing.settings`, `dictionary_review` and whitelisted
+`visual_review` controls map to application `video-translation`, `dictionary-review`
+and `visual-review`. Merging controls also map bidirectionally to hyphenated
+`defaults.translate-video-text` arguments. Generic settings/configuration/defaults
+blocks copy matching leaves recursively. Render-language choices, frame IDs/groups,
+text, translations and inclusion decisions never participate in the mapping.
+`mirror-config` requires an existing destination, validates the result, checks its
+original fingerprint and atomically publishes with tri-state overwrite approval.
+Review sessions and new OCR outputs fill absent preferences from `visual-review`;
+saved per-JSON preferences win. The launcher exposes a CLI-backed mirror-config form.
+
 `visual_pivot.select_translation_source` resolves `--source-language` against
 the primary source and translated target metadata before translation planning.
 Selecting the target promotes `translated_text` to `text` and updates per-track

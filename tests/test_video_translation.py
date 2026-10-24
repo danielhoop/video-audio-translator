@@ -798,11 +798,12 @@ class MediaTests(unittest.TestCase):
              patch("video_audio_translator.dependencies.ensure_dependencies"):
             run_video_translation(self.args)
         result = load_visual(self.args.translation_output, self.media, "de", "fr")
-        self.assertEqual(Translator.calls, [["Die Sonne"]])
+        self.assertEqual(Translator.calls, [["Die Sonne", "Temperatur"]])
         self.assertEqual(result["tracks"][0]["translated_text"], "Le Soleil")
         self.assertEqual(result["tracks"][0]["text"], "Die Sonne")
         self.assertEqual(result["tracks"][0]["raw_text"], doc["tracks"][0].get("raw_text", doc["tracks"][0]["text"]))
-        self.assertTrue(all("translated_text" not in t for t in result["tracks"][1:]))
+        self.assertEqual(result["tracks"][1]["translated_text"], "Le Soleil")
+        self.assertNotIn("translated_text", result["tracks"][2])
         self.assertEqual(original.read_bytes(), reviewed_bytes)
 
         self.args.hide_text_for_review = False
@@ -812,7 +813,7 @@ class MediaTests(unittest.TestCase):
              patch("video_audio_translator.dependencies.ensure_dependencies"):
             run_video_translation(self.args)
         result = load_visual(self.args.translation_output, self.media, "de", "fr")
-        self.assertNotIn("translated_text", result["tracks"][1])
+        self.assertEqual(result["tracks"][1]["translated_text"], "Le Soleil")
         self.assertEqual(result["tracks"][2]["translated_text"], "Le Soleil")
         self.assertFalse(result["tracks"][2]["reviewed"])
         self.assertEqual(result["tracks"][2]["review_reasons"], ["low-confidence"])

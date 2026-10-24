@@ -16,7 +16,7 @@ from .gui_process import CommandProcess
 # Keep review helpers next to the stages whose artifacts they operate on.
 MAIN_WORKFLOW = ("transcribe", "diarize", "review-transcript",
                  "sync-srt-to-json", "translate", "prepare-speech", "synthesize",
-                 "translate-video-text", "group-similar-frames", "review-video-text", "mux")
+                 "translate-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
 
 
 def selectable_label(parent, **options):
@@ -771,6 +771,8 @@ class CommandForm:
         options = {"parent": self.window, "initialdir": str(self.cwd)}
         if "model-path" in name or name == "review-directory":
             value = filedialog.askdirectory(**options)
+        elif self.command == "mirror-config" and name == "output":
+            value = filedialog.askopenfilename(**options)
         elif "output" in name:
             value = filedialog.asksaveasfilename(**options)
         else:

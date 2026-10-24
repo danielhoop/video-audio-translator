@@ -4,6 +4,27 @@ import math
 from pathlib import Path
 
 
+def apply_review_defaults(document, config):
+    """Fill absent per-JSON preferences from system defaults; saved values win."""
+    import copy
+    defaults = config.get("visual-review", {})
+    if not defaults:
+        return document
+    from .config_mirror import validate_review_defaults
+    validate_review_defaults(defaults)
+    result = copy.deepcopy(document)
+    saved = result.setdefault("processing", {}).get("visual_review", {})
+    def overlay(base, values):
+        for key, value in values.items():
+            if isinstance(value, dict) and isinstance(base.get(key), dict):
+                overlay(base[key], value)
+            else:
+                base[key] = copy.deepcopy(value)
+        return base
+    result["processing"]["visual_review"] = overlay(copy.deepcopy(defaults), saved)
+    return result
+
+
 def validate_target_font(value):
     """Resolve a selected local font; blank restores configured/automatic fonts."""
     if not isinstance(value, str):
@@ -105,6 +126,7 @@ def review_thresholds(document, config=None):
     result["source_coverage_percent"] = dictionary.get("minimum_coverage_percent", DEFAULTS["source_coverage_percent"])
     result["translation_coverage_percent"] = dictionary.get("minimum_coverage_percent", DEFAULTS["translation_coverage_percent"])
     result["numeric_skip_percent"] = dictionary.get("numeric_skip_percent", DEFAULTS["numeric_skip_percent"])
+    result.update(validate_thresholds(config.get("visual-review", {}).get("thresholds", {})))
     result.update(validate_thresholds(processing.get("visual_review", {}).get("thresholds", {})))
     return validate_thresholds(result)
 

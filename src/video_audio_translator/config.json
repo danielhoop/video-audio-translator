@@ -193,9 +193,25 @@
       "pause-on-error": "auto",
       "config": null
     },
+    "mirror-config": {
+      "input": null,
+      "output": null,
+      "overwrite": null,
+      "verbose": false,
+      "pause-on-error": "auto",
+      "config": null
+    },
     "translate-video-text": {
       "input": null,
       "output": null,
+      "merge-existing": null,
+      "auto-merge": true,
+      "merge-horizontal-overlap": 20,
+      "merge-horizontal-unit": "px",
+      "merge-vertical-overlap": -5,
+      "merge-vertical-unit": "px",
+      "merge-remove-hyphen": true,
+      "merge-dictionary-check": true,
       "regroup": false,
       "mirror-back": false,
       "mirror-attributes": false,
@@ -245,6 +261,7 @@
       "sequence-length": null
     }
   },
+  "visual-review": {},
   "backends": {
     "transcribe": {
       "faster-whisper": {

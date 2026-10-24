@@ -86,8 +86,19 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual_review.add_argument("--verbose", action="store_true")
     add_dependency_arguments(visual_review)
     visual = commands.add_parser("translate-video-text", help="OCR, translate and overlay sampled video text; preserve audio.")
-    visual.add_argument("--input", type=Path, required=True, help="Original video, or existing visual JSON with --regroup.")
-    visual.add_argument("--output", type=Path, help="MP4 output; with --regroup, JSON output; with --mirror-back, existing destination JSON.")
+    visual.add_argument("--input", type=Path, help="Original video, or existing visual JSON with --regroup. Required unless --merge-existing is used.")
+    visual.add_argument("--merge-existing", type=Path, help="Merge an existing visual JSON in one pass, without OCR/translation/rendering. Updates it in place unless --output selects another JSON.")
+    visual.add_argument("--auto-merge", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
+                        help="Automatically merge matching text regions immediately after OCR (default: true).")
+    visual.add_argument("--merge-horizontal-overlap", type=float, default=20.0, help="Minimum horizontal overlap; negative means maximum gap (default: 20).")
+    visual.add_argument("--merge-horizontal-unit", choices=["px", "%"], default="px", help="Horizontal overlap unit (default: px).")
+    visual.add_argument("--merge-vertical-overlap", type=float, default=-5.0, help="Minimum vertical overlap; negative means maximum gap (default: -5).")
+    visual.add_argument("--merge-vertical-unit", choices=["px", "%"], default="px", help="Vertical overlap unit (default: px).")
+    visual.add_argument("--merge-remove-hyphen", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
+                        help="Remove attached trailing hyphens when joining merged text (default: true).")
+    visual.add_argument("--merge-dictionary-check", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
+                        help="Require dictionary acceptance before removing a merge hyphen (default: true).")
+    visual.add_argument("--output", type=Path, help="MP4 output; with --regroup or --merge-existing, JSON output; with --mirror-back, existing destination JSON.")
     visual.add_argument("--regroup", action="store_true", help="Rebuild families in an existing visual JSON without OCR, translation or rendering.")
     visual.add_argument("--mirror-back", action="store_true", help="Sync only the unique shared language's text from --input visual JSON into existing --output visual JSON; no inference.")
     visual.add_argument("--mirror-attributes", action="store_true", help="With --mirror-back, also sync inclusion/review flags, layout and parent/child relationships.")
@@ -158,6 +169,12 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     group_frames.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     group_frames.add_argument("--verbose", action="store_true")
     validate_config = commands.add_parser("validate-config", help="Validate backends, models, language routing and command defaults.")
+    mirror_config = commands.add_parser("mirror-config", help="Copy overlapping settings between JSON files or into application defaults.")
+    mirror_config.add_argument("--input", type=Path, required=True, help="JSON file containing the settings to copy.")
+    mirror_config.add_argument("--output", type=Path, required=True, help="Existing destination JSON or application config.json.")
+    mirror_config.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    mirror_config.add_argument("--verbose", action="store_true")
+    mirror_config.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
     validate_config.add_argument("--config", dest="config_path", type=Path,
                                  help="Application configuration JSON (default: packaged config.json).")
     validate_config.add_argument("--verbose", action="store_true")
@@ -405,6 +422,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.command == "mirror-config":
+        from .config_mirror import run_mirror_config
+        return run_mirror_config(args)
     if hasattr(args, "range_from"):
         requested_range(args)
     if args.command == "review-video-text":
@@ -719,7 +739,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("prepare-speech requires --input PATH.")
         if args.command == "synthesize" and "--pronunciation-map" not in supplied:
             args.pronunciation_map = None
-        if args.command not in ("review-video-text", "translate-video-text", "group-similar-frames", "translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
+        if args.command not in ("mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         return run(args, parser)
     except OperationCancelled as error:

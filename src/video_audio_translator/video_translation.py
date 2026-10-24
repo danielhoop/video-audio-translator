@@ -688,7 +688,7 @@ def translation_plans(args, document=None):
         languages.add(args.secondary_source_language)
     if document:
         languages.update(track.get("language",args.source_language) for track in document["tracks"]
-                         if track["enabled"] and not track.get("pivot_source_missing") and not track.get("merge_hidden"))
+                         if not track.get("pivot_source_missing") and not track.get("copy_backup"))
     plans = {}
     for language in sorted(languages):
         if language == args.target_language:
@@ -705,7 +705,7 @@ def translate_tracks(args, document, path, model, model_path):
     groups = {}
     passed = 0
     for track in result["tracks"]:
-        if track.get("merge_hidden"):
+        if track.get("copy_backup"):
             continue
         # A previously translated document is a reusable source, including its
         # rejected/unclear tracks. Never carry their old target text into a new render.
@@ -725,7 +725,7 @@ def translate_tracks(args, document, path, model, model_path):
             track["translation_status"] = "already-target-language"
             passed += 1
             continue
-        if not track["enabled"] or (getattr(args, "hide_text_for_review", False) and not track["reviewed"] and
+        if (getattr(args, "hide_text_for_review", False) and not track["reviewed"] and
                 set(track["review_reasons"]) & {"low-confidence","ocr-ambiguity"}):
             continue
         groups.setdefault(language,[]).append(track)
@@ -767,7 +767,7 @@ def _translate_track_group(args, document, path, model, model_path):
     result = copy.deepcopy(document)
     progress_label = f"Visual translation ({args.source_language}->{args.target_language})"
     result["stage"], result["target_language"] = "translated", args.target_language
-    eligible = [t for t in result["tracks"] if t["enabled"] and not t.get("pivot_source_missing") and not t.get("merge_hidden") and
+    eligible = [t for t in result["tracks"] if not t.get("copy_backup") and not t.get("pivot_source_missing") and
                 (not getattr(args, "hide_text_for_review", False) or t["reviewed"] or
                  not set(t["review_reasons"]) & {"low-confidence", "ocr-ambiguity"})]
     if not eligible:
@@ -874,6 +874,13 @@ def visual_output_paths(args, media):
 
 
 def run_video_translation(args):
+    if getattr(args, "merge_existing", None) is not None:
+        from .visual_merge_cli import run_merge_existing
+        return run_merge_existing(args)
+    if args.input is None:
+        raise ValueError("--input is required unless --merge-existing selects a visual JSON.")
+    from .visual_merge_cli import merge_parameters
+    merge_parameters(args)  # Reject invalid thresholds before inference or downloads.
     if (getattr(args, "mirror_attributes", False) or getattr(args, "mirror_added_deleted_regions", False)) and not getattr(args, "mirror_back", False):
         raise ValueError("--mirror-attributes and --mirror-added-deleted-regions require --mirror-back.")
     if getattr(args, "mirror_added_deleted_regions", False) and not getattr(args, "mirror_attributes", False):
@@ -1025,6 +1032,8 @@ def run_video_translation(args):
     if "ocr" in stages:
         args.active_command, args.active_device = "ocr", "cpu"
         document = analyze_video(args, media, ocr_path, model, model_path, settings, glossary)
+        from .visual_merge_cli import auto_merge_document
+        document = auto_merge_document(document, args)
         from .visual_frame_text import update_frame_text_lengths
         document = update_frame_text_lengths(document)
         from .visual_frame_similarity import group_similar_frames

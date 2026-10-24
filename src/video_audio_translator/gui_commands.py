@@ -199,6 +199,10 @@ def path_role(command, action):
         return None
     if command == "translate-video-text" and name == "input":
         return "visual-or-media"
+    if command == "mirror-config":
+        return None
+    if name == "merge-existing":
+        return "visual"
     if name in {"media"}:
         return "media"
     if name in {"audio", "translated-audio"}:

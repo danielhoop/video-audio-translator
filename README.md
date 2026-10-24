@@ -261,6 +261,7 @@ metadata does not change the download location; edit the URLs themselves.
 
 - [transcribe](#transcribe): media to timed JSON and subtitles.
 - [validate-config](#validate-config): validate backends, model settings, language routing and command defaults.
+- [mirror-config](#mirror-config): share settings between JSON files or promote them to application defaults.
 - [review-transcript](#review-transcript): inspect suspicious recognition and removed passages.
 - [sync-srt-to-json](#sync-srt-to-json): import manual subtitle corrections into JSON.
 - [diarize](#diarize): add speaker numbers to an existing transcript.
@@ -411,6 +412,38 @@ check before its other stages by default; pass `--skip validate-config` to bypas
 Pipeline language compatibility checks still apply when this stage is skipped.
 Validation checks declarations; it does not check remote file availability,
 download weights, probe GPUs or assess model quality.
+
+### mirror-config
+
+Copy overlapping configuration settings from one JSON into an existing destination.
+The main GUI includes a **mirror-config** entry with Input and Output file selectors.
+Visual JSONs share rendering, review, dictionary and merging preferences; application
+configuration files share their matching configuration sections and command defaults.
+Other JSON files can share matching `settings`, `config`, `configuration` or `defaults`
+objects. Only overlapping keys are copied, with recognized visual review settings
+also supported in older files that have not saved them yet. Movie text, translations,
+language metadata, frame groups and inclusion decisions are preserved.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | JSON containing the settings to copy. | Required |
+| `--output PATH` | Existing destination JSON or application configuration. | Required |
+| `--overwrite [true\|false]` | Approve replacement, or explicitly refuse it. | Ask interactively; otherwise fail with guidance |
+| `--config PATH` | Application configuration for command defaults. | Packaged `config.json` |
+| `--verbose` | Show error tracebacks. | Disabled |
+| `--pause-on-error auto\|never` | Pause after errors in an interactive terminal. | `auto` |
+
+```powershell
+python -m video_audio_translator mirror-config --input movie.visual.en.json --output movie.visual.fr.json --overwrite
+python -m video_audio_translator mirror-config --input movie.visual.en.json --output src/video_audio_translator/config.json --overwrite
+```
+
+Changes to the packaged `config.json` become defaults for later processes. If using
+a separate configuration file, select it with `--config PATH` or in the launcher.
+Merge controls map to `defaults.translate-video-text`; review preferences are saved
+under `visual-review`. New OCR outputs and review windows inherit those preferences,
+while existing per-JSON review settings take precedence. Mirroring validates settings
+before writing, publishes atomically, and preserves externally changed destinations.
 
 ### review-transcript
 
@@ -979,6 +1012,25 @@ and narration together requires mixing them into one track; mux does not mix.
 
 `translate-visual-text` is an alias of this command, using the same configuration defaults.
 
+Auto merge runs immediately after OCR by default, before frame grouping and translation.
+It scans enabled regions chronologically, merging connected candidates within the same
+frame when both overlap thresholds match. Merges create sequential `m-00000` elements;
+originals remain in the JSON with `merge_hidden: true` for later splitting.
+Translation includes merged elements and their hidden originals, as well as excluded
+regions; inclusion and merge visibility continue to control rendering. An explicit
+`--hide-text-for-review` still skips unresolved low-confidence/ambiguous OCR.
+
+Merge an existing OCR or translated JSON without running OCR, translation or rendering:
+
+```powershell
+python -m video_audio_translator translate-visual-text --merge-existing movie.visual.en.json --overwrite
+python -m video_audio_translator translate-visual-text --merge-existing movie.visual.en.json --output merged.json --merge-horizontal-overlap 15 --merge-vertical-overlap -8
+```
+
+The first form updates the input in place; `--output` selects another JSON. Standard
+overwrite approval applies. CLI merge settings, including configured defaults, are
+saved with the resulting JSON. Use `--auto-merge false` to disable merging after OCR.
+
 For German → English → Russian, first create and review the English visual JSON.
 Reuse it with English selected as the source language:
 
@@ -1047,7 +1099,15 @@ distribution alongside one already used for synthesis.
 | `--from TIME` | Start time in seconds or `HH:MM:SS` (fractional seconds accepted). | `0` |
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
-| `--input PATH` | Original video; with `--regroup`, existing OCR or translated visual JSON. | Required |
+| `--input PATH` | Original video; with `--regroup`, existing OCR or translated visual JSON. | Required unless `--merge-existing` is used |
+| `--merge-existing PATH` | Merge an existing visual JSON in one pass, in place or into `--output`. No OCR, translation or rendering. | Disabled |
+| `--auto-merge [true\|false]` | Automatically merge matching regions immediately after OCR. | `true` |
+| `--merge-horizontal-overlap NUMBER` | Minimum horizontal overlap; a negative value means maximum gap. Decimals accepted. | `20` |
+| `--merge-horizontal-unit px\|%` | Horizontal threshold unit; `%` uses the smaller rectangle width. | `px` |
+| `--merge-vertical-overlap NUMBER` | Minimum vertical overlap; a negative value means maximum gap. Decimals accepted. | `-5` |
+| `--merge-vertical-unit px\|%` | Vertical threshold unit; `%` uses the smaller rectangle height. | `px` |
+| `--merge-remove-hyphen [true\|false]` | Remove attached trailing hyphens during merging. | `true` |
+| `--merge-dictionary-check [true\|false]` | Require dictionary acceptance before removing a hyphen; includes the movie language config. | `true` |
 | `--output PATH` | Rendered MP4; with `--regroup`, destination JSON; with `--mirror-back`, existing JSON to update. | `<input-folder>/<stem>_generated/<stem>.visual.<target>.mp4`; regroup defaults to input |
 | `--regroup` | Rebuild saved frame families only, without OCR, translation or rendering. Normal overwrite approval applies, including in-place updates. | Disabled |
 | `--mirror-back` | Sync only the unique overlapping language's text for matching track IDs from `--input` into existing `--output`. No inference. Requires overwrite approval; cannot combine with `--regroup`. | Disabled |

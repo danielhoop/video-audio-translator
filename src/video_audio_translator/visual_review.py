@@ -144,7 +144,7 @@ def frame_index(document):
 
 
 class ReviewSession:
-    def __init__(self, path, review_directory=None):
+    def __init__(self, path, review_directory=None, config_path=None):
         from .video_translation import validate_visual
 
         self.path = Path(path).expanduser().resolve()
@@ -153,6 +153,9 @@ class ReviewSession:
             raise ValueError(f"Nonfinite JSON number: {value}")
         self.document = json.loads(raw.decode("utf-8-sig"),parse_constant=reject_constant)
         validate_visual(self.document)
+        from .backend_registry import read_config
+        from .visual_review_settings import apply_review_defaults
+        self.document = apply_review_defaults(self.document, read_config(config_path))
         self.fingerprint = hashlib.sha256(raw).hexdigest()
         self.backup_path = self.path.with_name(self.path.stem + ".review-backup.json")
         self.undo_stack = []
@@ -2281,7 +2284,7 @@ class ReviewWindow:
         if self.async_loading:
             self.load_in_background(path)
             return
-        self.install_session(ReviewSession(path, self.review_directory))
+        self.install_session(ReviewSession(path, self.review_directory, self.config_path))
 
     def load_in_background(self, path):
         import queue
@@ -2300,7 +2303,7 @@ class ReviewWindow:
         directory = self.review_directory
         def worker():
             try:
-                results.put((ReviewSession(path, directory), None))
+                results.put((ReviewSession(path, directory, self.config_path), None))
             except BaseException as error:
                 results.put((None, error if isinstance(error, Exception) else RuntimeError(str(error))))
         threading.Thread(target=worker, daemon=True, name="visual-review-open").start()
