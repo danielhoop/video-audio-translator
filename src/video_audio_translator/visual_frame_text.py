@@ -10,7 +10,7 @@ def summarize_frame_text(texts):
 
 def current_frame_lengths(tracks):
     """Length of newline-joined enabled source/current target regions, with duplicates."""
-    enabled = [track for track in tracks if track.get("enabled", True)]
+    enabled = [track for track in tracks if track.get("enabled", True) and not track.get("merge_hidden")]
     source = [track["text"] for track in enabled if track.get("text")]
     target = [track["translated_text"] for track in enabled
               if track.get("translated_text") and not track.get("_translation_request")]
@@ -22,7 +22,7 @@ def frame_text_signature(document):
     """Only editable fields that affect current summaries; raw OCR remains independent."""
     from .visual_timeline import display_spans
     return tuple((track["id"], tuple(display_spans(track)), track["text"], track.get("translated_text"), track.get("enabled", True),
-                  bool(track.get("translation_outdated")), track.get("_translation_request"))
+                  bool(track.get("translation_outdated")), track.get("_translation_request"), bool(track.get("merge_hidden")))
                  for track in document["tracks"])
 
 

@@ -219,6 +219,7 @@ class ReviewTests(unittest.TestCase):
         owner.tree.selection.return_value = ("text-000001", "text-000003", "text-000004")
         owner.tree.identify_row.return_value = "text-000003"
         owner.menu = Mock()
+        owner.menu.index.return_value = 4
         owner.context_menu(Mock(y=1, x_root=0, y_root=0))
         owner.tree.selection_set.assert_not_called()
         with patch("tkinter.messagebox.askyesno", return_value=False):

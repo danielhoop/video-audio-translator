@@ -3,6 +3,7 @@
 import copy
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -122,11 +123,21 @@ class RetranslationTests(unittest.TestCase):
             window.editor.insert("1.0","Sonne")
             with patch("video_audio_translator.visual_retranslation.translate_again",return_value=("Sun",{"backend":"marian"})) as inference:
                 window.retranslate_button.invoke()
-                root.after(200,root.quit)
+                deadline = time.monotonic() + 3
+                def wait_for_translation():
+                    if (window.translation_editor.get("1.0", "end-1c") == "Sun"
+                            or time.monotonic() >= deadline):
+                        root.quit()
+                    else:
+                        root.after(20, wait_for_translation)
+                root.after(20, wait_for_translation)
                 root.mainloop()
                 self.assertEqual(inference.call_args.args[1:3],("Sonne","de"))
+            self.assertEqual(window.translation_editor.get("1.0", "end-1c"), "Sun")
+            self.assertEqual(window.session.track("text-000001")["translated_text"], "English "*40)
+            window.accept()
             self.assertEqual(window.session.track("text-000001")["translated_text"],"Sun")
-            self.assertEqual(window.tree.set("text-000001","text"),"Sonne")
+            self.assertEqual(window.session.track("text-000001")["text"],"Sonne")
             window.undo()
             self.assertEqual(window.session.document,data)
         finally:

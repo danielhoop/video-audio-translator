@@ -121,14 +121,83 @@ defaults remain authoritative for flags omitted in the original call.
 
 ## Visual translation pivots and reverse synchronization
 
+`visual_merge` implements reversible text-region merges. New merges concatenate
+source and target blocks along the axis with less common bbox overlap in pixels
+(negative values mean gaps): vertical reads top-to-bottom, horizontal left-to-right.
+Ties read vertically, with the other coordinate and ID as deterministic tie breakers.
+This spatial ordering precedes hyphen processing. Saved merges retain their text
+when reactivated. `merged_from` stores ordered
+direct source IDs; `merged_into` links hidden constituents to their active merge.
+`merge_hidden` suppresses a record in review, effective display spans, rendering,
+similarity candidates, dictionary assessment and translation inference without
+changing its inclusion decision or deleting its text. New rectangles enclose all
+source polygons. New merge IDs start at `m-00000` and increment above the maximum
+`m-<number>` in the entire track inventory, including inactive/hidden records.
+Existing IDs and references remain stable when reactivating a saved merge.
+Display spans use the union of original intervals, retaining gaps.
+Source text and available target text are joined with normalized single spaces.
+`visual_merge_text.join_blocks` handles attached trailing hyphen/dash/tilde variants
+at block boundaries separately for source and target languages. Per-JSON
+`processing.visual_review.merge_text` stores boolean `remove_hyphen` and
+`dictionary_check_after_removal`, both default true. Recognized trailing variants
+normalize to ASCII `-`; joins never insert a space after an attached terminal hyphen,
+even when removal is disabled or rejected. `LocalMergeDictionary` reuses the existing
+configured dictionary adapter and parsed-dictionary cache with local-file/dependency
+preflight and auto-install disabled. Unsupported/unavailable dictionaries retain the
+hyphen. Outer token punctuation is excluded from lookup but retained in output.
+New merges record settings and boundary decisions in `merge_text_preparation`;
+raw OCR, constituent text and reactivated merged edits remain unchanged.
+Splitting reactivates direct constituents and hides the merge. Matching source ID
+sets reactivate the existing merge, preserving edits; nested merges split one level
+at a time. Ordered review snapshots and undo retain all records. Raw frame OCR
+summaries exclude synthetic merge observations so original OCR evidence is stable.
+Candidate filters sweep effective time intervals and require signed overlap checks
+on both axes (AND). `processing.visual_review.merge_overlap` stores `horizontal`
+and `vertical` objects, each with finite numeric `value` and `unit` (`%` or `px`). Defaults
+are horizontal `20 px` and vertical `-5 px`. A legacy shared value is ignored in
+favor of these defaults; applying Configuration saves the new structure. Positive
+values specify minimum overlap, negative values specify maximum gap, and zero
+requires positive overlap. Percentage thresholds scale by the smaller rectangle's
+extent on that axis. Settings share the configuration dialog and ordered save queue.
+Configured decimal values remain unchanged in JSON and in the configuration dialog.
+`merge_detection_overlap` creates detached detection settings with `int(round(value))`
+for pixel units; percentage units retain decimal precision. Both candidate filters
+and Auto merge use these resolved detection settings.
+Fresh translation is queued automatically after merging only when the JSON
+declares distinct source and target languages and the per-JSON boolean
+`processing.visual_review.auto_translate_after_merge` is true (default true).
+The Merging checkbox controls this for manual and guided merges. Disabled mode
+keeps saved merged translations without prompting. Requests use the existing queue.
+
+`visual_auto_merge.AutoMergePlan` freezes visible row IDs/order and their effective
+frame membership at start. It scans forward, finding connected threshold-matching
+groups confined to one frame; processed IDs are excluded without skipping unrelated
+rows between selected IDs. Both axes must match regardless of the active filter.
+Every search resolves `visual_review.merge_overlap` from
+the current document. Configuration updates recheck from the current selection,
+never resetting the cursor upwards. The review table shows the original scope
+plus newly created merges during this mode; filter-based scope is restored on exit.
+`AutoMergeController` owns selection, skip/edit/continue/cancel state, restricted
+context menus and mode buttons. Purple outlines are drawn on detached preview
+copies after final-text rendering, without changing source images or export.
+Merge/edit saves use the normal immutable queue and recorded review translation
+backend. Editing stays on the merged record until Continue merge; normal
+Discard edits restores its saved editor baseline. Cancellation preserves completed
+merges and respects the existing pending-save and unsaved-edit handling.
+
 `visual_pivot.select_translation_source` resolves `--source-language` against
 the primary source and translated target metadata before translation planning.
 Selecting the target promotes `translated_text` to `text` and updates per-track
 language plus top-level source metadata. `ocr_source_language` retains the raw
-OCR language; raw_text, observations and frame_ocr are never rewritten. Missing
-or stale enabled targets fail before inference. Excluded untranslated tracks
-retain their original language as secondary source evidence. Model planning
-does not request translation pairs solely for disabled tracks.
+OCR language; raw_text, observations and frame_ocr are never rewritten. Native
+target-language OCR regions use their source text. Review candidates are nonblocking:
+saved stale/pending targets are promoted with a console warning; missing targets
+retain original text, language and inclusion with `pivot_source_missing=true`.
+Model planning and inference skip these missing-source tracks, so rendering leaves
+their original pixels visible. `processing.visual_pivot` records included missing
+and stale/pending track IDs. Excluded untranslated tracks retain their original
+language as secondary source evidence. Model planning does not request translation
+pairs solely for disabled or missing-pivot-source tracks.
 
 `--mirror-back` dispatches before normal media/model setup. Both JSONs must pass
 visual validation and have identical source identity/range metadata and one
@@ -562,6 +631,23 @@ without repeating replacements. Reports
 add `synthesis_text`; input transcript/subtitle files remain untouched. Options
 with target `prepare_text` are never passed to native SynthesisConfig. Existing
 cache mechanisms apply without introducing a new cache version or migration.
+
+`language_config.py` owns the shared default path
+`<media-folder>/<media-stem>_generated/<media-stem>.language-config.json` for visual
+review, merge dictionaries, remembered translations and speech preparation.
+The optional `processing.language_config` path overrides discovery for a JSON.
+Sidecar writes are atomic, serialized in-process and check external modifications.
+`dictionary_extension` maps normalized language codes to word lists;
+`translation_extension` is an array of multilingual objects. GUI saves match either
+known language value, extend one matching object and reject ambiguous matches.
+Each active language value contributes tokens to dictionary coverage and merge
+hyphen checks; vocabulary participates in the review assessment cache key.
+Remembered whole-text translations override inference/cache results. `_examples`
+contains inactive examples and never contributes vocabulary or translations.
+Existing schema 1.0 pronunciation maps remain accepted. `prepare-speech` discovers
+the shared file when no map is selected; run also discovers it when pronunciation
+dictionaries exist and preparation is enabled. Standalone synthesis still requires
+an explicit map flag to rebuild prepared speech text.
 
 `pronunciation.py` loads documentary UTF-8 JSON with schema_version `1.0` and
 `languages: {normalized_language: {original_word_or_phrase: pronunciation}}`.
@@ -1322,7 +1408,12 @@ delays close/file switching. Moving to another dirty editor preserves its unsave
 text. Missing translation dependencies never read terminal input from
 the worker; only explicit review auto-install authorizes package installation.
 
-The gear dialog stores validated 0–100 decimal percentages in
+The Configuration gear dialog saves an optional absolute font file path under
+`processing.visual_review.target_font` through the same ordered save queue.
+Blank restores application/automatic font selection. Preview requests snapshot the
+saved font; export resolves explicit `--font`, then saved font, then application
+font/default candidates. Font selection is validated with Pillow before saving.
+The Review thresholds for this JSON section stores validated 0–100 decimal percentages in
 processing.visual_review.thresholds: ocr_confidence_percent, source_coverage_percent,
 translation_coverage_percent and numeric_skip_percent. Per-document values override
 application defaults on reopening and in source/target dictionary assessment. Numeric
@@ -1527,7 +1618,7 @@ Rendering defaults to `text_background_sampling: "grouped"` under
 `video-translation`. `--text-background-sampling single|grouped` overrides this
 for `translate-video-text` and `mux --with-text`. On each frame, connected
 overlaps of active rendered source bounding boxes share one style, estimated
-from all their polygon corners on the unmodified frame. Sampling pools corner
+from all their polygon corners and border midpoints on the unmodified frame. Sampling pools border
 colors before taking the channel-wise median, including the existing group-wide
 inside fallback when outside samples disagree. Isolated ordinary tracks retain
 their saved style; transferred regions retain per-frame sampling in both modes.
@@ -1535,7 +1626,8 @@ Review previews use the same helper and configuration. Groups are rebuilt each
 frame; there is no temporal color smoothing. Render reports record the selected
 mode as `text_background_sampling`.
 
-Color estimation samples deterministic patches outside four polygon corners,
+Color estimation samples eight deterministic patches per polygon: outside its
+four corners and four border midpoints (`outside-border` in style metadata),
 offset according to text height, clamps to frame bounds, quantizes colors and
 compares per-patch modes/variation. Disagreement triggers inside fallback.
 The foreground palette is ranked by sRGB relative-luminance contrast. If the
@@ -1549,7 +1641,7 @@ Export caches patches by track and sampled colors, bounded to 64 entries/32 MiB.
 This also handles newly created regions and continuous tracks shared between frames.
 The background estimate
 is a heuristic, not an inpainting/masking model; uncertainty does not prevent
-drawing the opaque box. Do not treat corner agreement as proof of a uniform
+drawing the opaque box. Do not treat border agreement as proof of a uniform
 interior. Overlapping patches are currently allowed during the feature test.
 
 Layout first tries wrapping at progressively smaller font sizes in the padded

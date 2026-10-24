@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "languages": {},
+  "dictionary_extension": {},
+  "translation_extension": [],
+  "_examples": {
+    "_comment": "Inactive examples. Copy entries into the top-level sections to enable them. The languages section retains the existing language-to-pronunciation-mappings format.",
+    "dictionary_extension": {
+      "de": ["Plasmafilament"]
+    },
+    "translation_extension": [
+      {
+        "de": "Plasmafilamenstruktur",
+        "en": "plasma filament structure",
+        "fr": "structure du filament de plasma"
+      }
+    ]
+  }
+}

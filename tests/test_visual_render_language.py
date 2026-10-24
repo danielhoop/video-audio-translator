@@ -21,6 +21,24 @@ def document():
 
 
 class PreviewLanguageTests(unittest.TestCase):
+    def test_saved_font_reaches_preview_and_explicit_export_font_wins(self):
+        from types import SimpleNamespace
+        from video_audio_translator.visual_review_render import FinalTextPreview
+        from video_audio_translator.visual_render import resolve_font
+        from video_audio_translator.visual_text import DEFAULTS
+        data = document()
+        data['processing']['visual_review'] = {'target_font': 'saved-font.ttf'}
+        preview = FinalTextPreview.__new__(FinalTextPreview)
+        preview.settings, preview.generation, preview.future = DEFAULTS, 0, object()
+        preview.request(None, data, 'sample-000001.jpg', 0, lambda *args: None)
+        self.assertEqual(preview.pending[4]['font'], 'saved-font.ttf')
+        self.assertEqual(DEFAULTS['font'], None)
+        with patch('PIL.ImageFont.truetype', side_effect=lambda path, size: SimpleNamespace(path=path)):
+            self.assertEqual(resolve_font(SimpleNamespace(font=None), DEFAULTS, data),
+                             str(Path('saved-font.ttf').resolve()))
+            self.assertEqual(resolve_font(SimpleNamespace(font=Path('override.ttf')), DEFAULTS, data),
+                             str(Path('override.ttf').resolve()))
+
     def test_source_selection_uses_corrected_text_and_ignores_pending_target(self):
         data = document()
         data["tracks"][0].update(text="Corrected source", _translation_request="pending",

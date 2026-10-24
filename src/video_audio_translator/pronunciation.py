@@ -11,31 +11,11 @@ def load_pronunciation_map(path: Path, language: str | None = None) -> dict:
     """Validate every dictionary; optionally select an exact normalized language."""
     path = path.expanduser().resolve()
 
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate JSON key {key!r}.")
-            result[key] = value
-        return result
-
     try:
-        document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-        if not isinstance(document, dict) or set(document) != {"schema_version", "languages"}:
-            raise ValueError("Expected schema_version and languages objects.")
-        if document["schema_version"] != "1.0":
-            raise ValueError("Unsupported schema_version; expected '1.0'.")
-        languages = document["languages"]
-        if not isinstance(languages, dict) or not languages:
+        from .language_config import load_language_config
+        languages = load_language_config(path).get("languages", {})
+        if not languages:
             raise ValueError("languages must be a nonempty object.")
-        for code, entries in languages.items():
-            if normalize_language(code) != code:
-                raise ValueError(f"Language {code!r} must be a normalized lowercase code.")
-            if (not isinstance(entries, dict)
-                    or any(not key.strip() or key != key.strip() or not isinstance(value, str)
-                           or not value.strip() for key, value in entries.items())):
-                raise ValueError(f"languages.{code} must map nonempty words/phrases to nonempty pronunciations; "
-                                 "keys must have no surrounding whitespace.")
         if language is None:
             return languages
         language = normalize_language(language)
@@ -80,7 +60,11 @@ def run_prepare_speech(args) -> int:
     input_path = args.input.expanduser().resolve()
     document = load_transcript(input_path)
     if args.pronunciation_map is None:
-        raise ValueError("prepare-speech requires --pronunciation-map PATH.")
+        from .language_config import language_config_path
+        candidate = language_config_path(document)
+        if not candidate.is_file():
+            raise ValueError(f"prepare-speech requires --pronunciation-map PATH or the movie language config: {candidate}")
+        args.pronunciation_map = candidate
     entries = load_pronunciation_map(args.pronunciation_map, document["language"])
     config, backend, _, _ = resolve_synthesis(args, document["language"])
     settings = synthesis_options(backend, args.backend_option)

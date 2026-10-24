@@ -467,7 +467,7 @@ class MediaTests(unittest.TestCase):
         ImageDraw.Draw(image).rectangle((50,50,250,95), fill="white")
         style = estimate_background(image, polygon, DEFAULTS)
         self.assertEqual(style["background"], [25,25,25])
-        self.assertEqual(style["method"], "outside-corners")
+        self.assertEqual(style["method"], "outside-border")
         self.assertTrue(style["flat"])
         self.assertGreater(style["contrast"], 4.5)
         pixels = np.random.default_rng(4).integers(0,256,(180,320,3),dtype=np.uint8)

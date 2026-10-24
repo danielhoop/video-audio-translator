@@ -20,9 +20,10 @@ from .visual_overlap import compose_patches
 BLOCK_OVERLAPPING_TEXT = False
 
 
-def resolve_font(args, settings):
+def resolve_font(args, settings, document=None):
     from PIL import ImageFont
-    explicit = args.font or settings["font"]
+    from .visual_review_settings import target_font
+    explicit = args.font or target_font(document or {}) or settings["font"]
     candidates = [str(Path(explicit).expanduser().resolve())] if explicit else [
         str(Path(os.environ.get("WINDIR", "C:/Windows"))/"Fonts"/"arial.ttf"),
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf",
@@ -47,10 +48,10 @@ def inspect_audio(args, video, audio):
     return track
 
 
-def preflight_render(args, media, settings):
+def preflight_render(args, media, settings, document=None):
     import av
 
-    args.resolved_visual_font = resolve_font(args, settings)
+    args.resolved_visual_font = resolve_font(args, settings, document)
     with av.open(str(media)) as video:
         if len(video.streams.video) != 1:
             raise ValueError("Visual rendering currently requires exactly one video stream.")
@@ -228,7 +229,7 @@ def frame_sampled_track(track, image, dimensions, settings, *, pixels=None):
 
 
 def frame_sampled_tracks(tracks, image, dimensions, settings, *, pixels=None):
-    """Share corner estimates within connected overlaps on this original frame.
+    """Share border estimates within connected overlaps on this original frame.
 
     Callers supply only the tracks actually rendered on the current frame.
     Ordinary isolated tracks retain their saved style; transferred tracks keep
@@ -271,6 +272,8 @@ def track_render_reason(track, *, hide_text_for_review=False):
     """Why a track must retain its original pixels, shared with review previews."""
     if track.get("copy_backup", False):
         return "hard-copy backup"
+    if track.get("merge_hidden", False):
+        return "hidden by merge/split"
     if not track["enabled"]:
         return "disabled"
     if track.get("_translation_request"):
@@ -293,7 +296,7 @@ def patch_overlap_tracks(track, layout, tracks, timestamp=None):
     from .visual_timeline import display_spans, active_at
     box = layout["bbox"]
     for other in tracks:
-        if other["id"] == track["id"] or other.get("copy_backup", False):
+        if other["id"] == track["id"] or other.get("copy_backup", False) or other.get("merge_hidden", False):
             continue
         if not any(max(a, c) < min(b, d) for a, b in display_spans(track) for c, d in display_spans(other)):
             continue
@@ -329,6 +332,7 @@ def render_video(args, media, destination, document, settings):
     from .video_translation import stage_json
 
     settings = dict(settings)
+    args.resolved_visual_font = resolve_font(args, settings, document)
     mode = getattr(args, "text_background_sampling", None) or settings.get("text_background_sampling", "grouped")
     settings["text_background_sampling"] = mode
     hide_text_for_review = getattr(args, "hide_text_for_review", False)

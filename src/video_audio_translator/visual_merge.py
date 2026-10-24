@@ -1,0 +1,180 @@
+"""Reversible visual region merges, retaining every constituent in the JSON."""
+
+import copy
+import re
+from datetime import datetime, timezone
+
+from .visual_timeline import display_spans, merge_spans, stored_spans
+
+
+def joined_text(tracks, field):
+    return " ".join(" ".join(track.get(field) or "" for track in tracks).split())
+
+
+def enclosing_box(tracks):
+    points = [point for track in tracks for point in track["polygon"]]
+    return [min(p[0] for p in points), min(p[1] for p in points),
+            max(p[0] for p in points), max(p[1] for p in points)]
+
+
+def next_merge_id(tracks):
+    numbers = [int(match.group(1)) for track in tracks
+               if (match := re.fullmatch(r"m-([0-9]+)", track["id"]))]
+    return f"m-{max(numbers, default=-1) + 1:05d}"
+
+
+def merge_reading_order(tracks):
+    """Read along the axis with less shared overlap, in source-image pixels.
+
+    Negative overlap is a gap. Equal overlaps use top-to-bottom order, then
+    left-to-right; IDs break identical-position ties independently of selection.
+    """
+    overlap = [min(track["bbox"][axis + 2] for track in tracks)
+               - max(track["bbox"][axis] for track in tracks) for axis in (0, 1)]
+    axis = 1 if overlap[1] <= overlap[0] else 0
+    return sorted(tracks, key=lambda track: (track["bbox"][axis], track["bbox"][1-axis], track["id"]))
+
+
+def merge_regions(document, identifiers, *, word_checker=None):
+    identifiers = list(dict.fromkeys(identifiers))
+    if len(identifiers) < 2:
+        raise ValueError("Select more than one element to merge.")
+    tracks = {track["id"]: track for track in document["tracks"]}
+    selected = [tracks[identifier] for identifier in identifiers]
+    if any(track.get("merge_hidden") or track.get("copy_backup") for track in selected):
+        raise ValueError("Only visible elements can be merged.")
+    previous = {track["id"]: copy.deepcopy(track) for track in selected}
+    existing = next((track for track in document["tracks"]
+                     if set(track.get("merged_from", [])) == set(identifiers)), None)
+    if existing is not None:
+        merged = copy.deepcopy(existing)
+        if not merged.get("merge_hidden"):
+            raise ValueError("These elements already have an active merged element.")
+        previous[merged["id"]] = copy.deepcopy(existing)
+    else:
+        selected = merge_reading_order(selected)
+        identifiers = [track["id"] for track in selected]
+        from .visual_merge_text import join_blocks, LocalMergeDictionary
+        from .language_config import language_config_path
+        from .visual_review_settings import merge_text_settings
+        settings = merge_text_settings(document)
+        if word_checker is None:
+            word_checker = LocalMergeDictionary(language_config=language_config_path(document))
+        prepared = {}
+        boundaries = []
+        for field in ("text", "translated_text"):
+            prepared[field], evidence = join_blocks(selected, field, source_language=document["source_language"],
+                                                    target_language=document.get("target_language"),
+                                                    settings=settings, word_checker=word_checker)
+            boundaries.extend(evidence)
+        identifier = next_merge_id(document["tracks"])
+        merged = copy.deepcopy(selected[0])
+        for key in ("review_crop", "dictionary_review", "translation_dictionary_review", "automatic_discard",
+                    "_translation_request", "last_review_translation_request", "review_translation_error",
+                    "pivot_source_missing", "merged_into", "copy_backup_state"):
+            merged.pop(key, None)
+        left, top, right, bottom = enclosing_box(selected)
+        merged.update(id=identifier, merged_from=identifiers, text=prepared["text"],
+                      merge_text_preparation={"settings": settings, "boundaries": boundaries},
+                      raw_text=joined_text(selected, "raw_text"), bbox=[left, top, right, bottom],
+                      polygon=[[left, top], [right, top], [right, bottom], [left, bottom]],
+                      start=min(track["start"] for track in selected), end=max(track["end"] for track in selected),
+                      display_spans=stored_spans(merge_spans(span for track in selected for span in display_spans(track))),
+                      confidence=min(track["confidence"] for track in selected), line_count=1, rotation=0,
+                      enabled=any(track["enabled"] for track in selected),
+                      reviewed=all(track["reviewed"] for track in selected),
+                      done=all(track.get("done", False) for track in selected), sample_background=True,
+                      review_reasons=sorted({reason for track in selected for reason in track["review_reasons"]}))
+        merged["review_status"] = ("accepted" if merged["reviewed"] and merged["enabled"] else
+                                   "rejected" if not merged["enabled"] else "pending")
+        target = prepared["translated_text"]
+        if target:
+            merged["translated_text"] = target
+            merged["translation_status"] = "merged"
+            if any(not track.get("translated_text") or track.get("translation_outdated") or
+                   track.get("_translation_request") for track in selected):
+                merged["translation_outdated"] = True
+        merged["observations"] = []
+        for timestamp in sorted({item["timestamp"] for track in selected for item in track.get("observations", [])}):
+            observations = [item for track in selected for item in track.get("observations", [])
+                            if item["timestamp"] == timestamp]
+            merged["observations"].append({"timestamp": timestamp, "sample_image": observations[0].get("sample_image"),
+                                            "raw_text": joined_text(observations, "raw_text"),
+                                            "bbox": merged["bbox"]})
+        merged.pop("review_crop", None)
+        # Undo hides the newly created merge instead of deleting its history.
+        previous[identifier] = dict(copy.deepcopy(merged), merge_hidden=True)
+    merged["merge_hidden"] = False
+    merged.setdefault("review_history", []).append({"action": "merge-elements", "source_ids": identifiers,
+                                                    "time": datetime.now(timezone.utc).isoformat()})
+    replacements = {identifier: dict(copy.deepcopy(tracks[identifier]), merge_hidden=True,
+                                      merged_into=merged["id"]) for identifier in identifiers}
+    replacements[merged["id"]] = merged
+    working = dict(document, tracks=[replacements.get(track["id"], track) for track in document["tracks"]])
+    if existing is None:
+        working["tracks"].append(merged)
+    return finish(working), previous, merged["id"]
+
+
+def split_region(document, identifier):
+    tracks = {track["id"]: track for track in document["tracks"]}
+    merged = tracks[identifier]
+    if not merged.get("merged_from") or merged.get("merge_hidden"):
+        raise ValueError("Select an active merged element to split.")
+    identifiers = merged["merged_from"]
+    if any(source_id not in tracks or tracks[source_id].get("merged_into") != identifier for source_id in identifiers):
+        raise ValueError("The merged element's original elements are no longer available for splitting.")
+    previous = {source_id: copy.deepcopy(tracks[source_id]) for source_id in [identifier, *identifiers]}
+    replacements = {identifier: dict(copy.deepcopy(merged), merge_hidden=True)}
+    for source_id in identifiers:
+        replacements[source_id] = dict(copy.deepcopy(tracks[source_id]), merge_hidden=False)
+        replacements[source_id].pop("merged_into", None)
+    replacements[identifier].setdefault("review_history", []).append({
+        "action": "split-element", "source_ids": list(identifiers), "time": datetime.now(timezone.utc).isoformat()})
+    working = dict(document, tracks=[replacements.get(track["id"], track) for track in document["tracks"]])
+    return finish(working), previous, identifiers
+
+
+def finish(document):
+    from .video_translation import validate_visual
+    from .visual_frame_text import update_frame_text_lengths
+    return update_frame_text_lengths(validate_visual(document))
+
+
+def axis_overlap_matches(box, other_box, axis, setting):
+    offset = 1 if axis == "vertical" else 0
+    overlap = min(box[offset + 2], other_box[offset + 2]) - max(box[offset], other_box[offset])
+    threshold = setting["value"]
+    if setting["unit"] == "%":
+        extent = min(box[offset + 2] - box[offset], other_box[offset + 2] - other_box[offset])
+        threshold = extent * threshold / 100
+    return overlap >= threshold and (overlap > 0 or setting["value"] < 0)
+
+
+def rectangle_overlap_matches(box, other_box, settings):
+    return all(axis_overlap_matches(box, other_box, axis, settings[axis])
+               for axis in ("horizontal", "vertical"))
+
+
+def merge_candidate_ids(document, axis):
+    """Both candidate views require both configured axes and simultaneous display."""
+    if axis not in ("vertical", "horizontal"):
+        raise ValueError("Merge candidate axis must be vertical or horizontal.")
+    from .visual_review_settings import merge_detection_overlap
+    overlap_setting = merge_detection_overlap(document)
+    tracks = document["tracks"]
+    events = sorted((time, kind, index) for index, track in enumerate(tracks)
+                    for start, end in display_spans(track)
+                    for time, kind in ((start, 1), (end, 0)))
+    active, candidates = set(), set()
+    for _, kind, index in events:
+        if not kind:
+            active.discard(index)
+            continue
+        box = tracks[index]["bbox"]
+        for other in active:
+            other_box = tracks[other]["bbox"]
+            if rectangle_overlap_matches(box, other_box, overlap_setting):
+                candidates.update((tracks[index]["id"], tracks[other]["id"]))
+        active.add(index)
+    return candidates

@@ -57,6 +57,8 @@ class FinalTextPreview:
         tracks = preview_tracks(document, language)
         dimensions = (document["source"]["width"], document["source"]["height"])
         settings = dict(self.settings)
+        from .visual_review_settings import target_font
+        settings["font"] = target_font(document) or settings["font"]
         self.pending = (self.generation, image, tracks, dimensions, settings, frame_name, timestamp, callback)
         if self.future is None:
             self._start()

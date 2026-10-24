@@ -508,7 +508,7 @@ class CommandForm:
                     "validate-config": "Validate the selected configuration before processing.",
                     "transcribe": "Create a source transcript. If skipped, choose an existing source JSON in Transcription output.",
                     "translate": "Translate the transcript. If skipped, choose an existing target JSON in Output.",
-                    "prepare-speech": "Optional: apply a pronunciation map in place. With no map, the CLI omits this step automatically.",
+                    "prepare-speech": "Optional: prepare pronunciations in place using the movie language config or a selected map.",
                     "synthesize": "Create narration. If skipped, choose existing narration in Speech output for later video assembly.",
                     "translate-video-text": "Optional: choose extract or extract-and-integrate to enable visual text processing. Default: no.",
                     "mux": "Assemble the translated video. Audio-only inputs and previews skip assembly automatically."

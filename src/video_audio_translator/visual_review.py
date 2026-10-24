@@ -18,7 +18,8 @@ REVIEW_OK_BACKGROUND = "#90ee90"
 REVIEW_EMPTY_BACKGROUND = "#ffe3e3"
 COPY_SOURCE_BACKGROUND = "#ffd966"
 REVIEW_FILTERS = ("Needs review", "Low OCR score", "Low source coverage", "Low translation coverage",
-                  "Low coverage in either", "Not reviewed", "All", "Accepted", "Rejected")
+                  "Low coverage in either", "Not reviewed", "All", "Accepted", "Rejected",
+                  "Merged", "Merge candidates (vertical)", "Merge candidates (horizontal)")
 TRANSLATION_FILTERS = ("Missing translation", "Outdated translation")
 
 
@@ -39,7 +40,7 @@ def matches_translation_filter(document, track, mode):
 
 
 def needs_review(track):
-    return bool(track.get("enabled", True) and not track.get("done", False) and
+    return bool(not track.get("merge_hidden") and track.get("enabled", True) and not track.get("done", False) and
                 not track.get("reviewed", False) and
                 (set(track.get("review_reasons", [])) - INFORMATIONAL_REASONS or track.get("unclear")))
 
@@ -104,7 +105,7 @@ def reference_preview(text):
 def frame_references(track, *, include_inactive=False):
     """Every saved frame that observed a track, including its initial frame."""
     from .visual_timeline import active_at
-    if track.get("copy_backup", False):
+    if track.get("copy_backup", False) or track.get("merge_hidden", False):
         return {}
     references = {}
     initial = track.get("review_frame", {})
@@ -171,6 +172,23 @@ class ReviewSession:
     def languages(self):
         return list(dict.fromkeys(v for v in (self.document.get("source_language"),
                                              self.document.get("secondary_source_language")) if v))
+
+    def merge_selected(self, identifiers):
+        from .visual_merge import merge_regions
+        from .visual_merge_text import LocalMergeDictionary
+        if not hasattr(self, "_merge_word_checker"):
+            from .language_config import language_config_path
+            config_path = self.save_queue.translations.config_path if self.save_queue else None
+            self._merge_word_checker = LocalMergeDictionary(config_path, language_config_path(self.document))
+        working, previous, identifier = merge_regions(self.document, identifiers, word_checker=self._merge_word_checker)
+        self.commit_frame_transfer(working, previous, propagate=False)
+        return identifier
+
+    def split_element(self, identifier):
+        from .visual_merge import split_region
+        working, previous, identifiers = split_region(self.document, identifier)
+        self.commit_frame_transfer(working, previous, propagate=False)
+        return identifiers
 
     def _commit(self):
         if self.save_queue is not None:
@@ -530,15 +548,35 @@ class ReviewSession:
             raise
         self.undo_stack.append([(identifier, previous), *propagated])
 
-    def save_review_thresholds(self, values, child_matching=None):
+    def save_review_thresholds(self, values, child_matching=None, target_font=None, merge_overlap=None, merge_text=None,
+                               auto_translate_after_merge=None):
         from .visual_review_settings import validate_thresholds, apply_ocr_threshold, review_thresholds
         if child_matching is not None:
             from .visual_transfer import validate_region_matching
             child_matching = validate_region_matching(child_matching)
         values = {**review_thresholds(self.document), **validate_thresholds(values)}
+        if target_font is not None:
+            from .visual_review_settings import validate_target_font
+            target_font = validate_target_font(target_font)
+        if merge_overlap is not None:
+            from .visual_review_settings import validate_merge_overlap
+            merge_overlap = validate_merge_overlap(merge_overlap)
+        if merge_text is not None:
+            from .visual_review_settings import validate_merge_text
+            merge_text = validate_merge_text(merge_text)
+        if auto_translate_after_merge is not None and type(auto_translate_after_merge) is not bool:
+            raise ValueError("Auto translate after merge must be true or false.")
         original = self.document
         self.document = dict(original, processing=copy.deepcopy(original.get("processing", {})))
         self.document["processing"].setdefault("visual_review", {})["thresholds"] = values
+        if target_font is not None:
+            self.document["processing"]["visual_review"]["target_font"] = target_font
+        if merge_overlap is not None:
+            self.document["processing"]["visual_review"]["merge_overlap"] = merge_overlap
+        if merge_text is not None:
+            self.document["processing"]["visual_review"]["merge_text"] = merge_text
+        if auto_translate_after_merge is not None:
+            self.document["processing"]["visual_review"]["auto_translate_after_merge"] = auto_translate_after_merge
         if child_matching is not None:
             self.document["processing"]["visual_review"]["child_track_matching"] = child_matching
         self.document = apply_ocr_threshold(self.document, values)
@@ -890,6 +928,9 @@ class ReviewSession:
                 track = self.track(identifier)
                 track.clear()
                 track.update(saved)
+        if any(saved and (saved.get("merged_from") or "merge_hidden" in saved) for _, saved in track_entries):
+            from .visual_frame_text import update_frame_text_lengths
+            self.document = update_frame_text_lengths(self.document)
         try:
             self._commit()
         except BaseException:
@@ -937,6 +978,8 @@ class ReviewWindow:
         from tkinter import ttk
 
         self.root, self.session, self.identifier = root, None, None
+        from .visual_auto_merge import AutoMergeController
+        self.auto_merge = AutoMergeController(self)
         self._review_backup_paths = set()
         self._frame_browser = None
         self.config_path,self.auto_install = config_path,auto_install is True
@@ -984,9 +1027,11 @@ class ReviewWindow:
         self.settings_button = ttk.Button(header, text="✿", width=3, command=self.open_thresholds)
         self.settings_button.pack(side="right", padx=4)
         from .visual_transfer_ui import tooltip
-        tooltip(self.settings_button, "Review thresholds for this JSON")
+        tooltip(self.settings_button, "Configuration")
         info = ttk.Button(header, text="ⓘ", width=3, command=self.translation_help)
         info.pack(side="right")
+        self.auto_merge_button = ttk.Button(header, text="Auto merge", command=self.auto_merge.start)
+        self.auto_merge_button.pack(side="right", padx=(0, 6))
         info.bind("<Enter>", lambda event: self.show_tooltip(info))
         info.bind("<Leave>", lambda event: self.hide_tooltip())
         info.bind("<FocusIn>", lambda event: self.show_tooltip(info))
@@ -1084,6 +1129,7 @@ class ReviewWindow:
             self.tree.column(column, width=55, stretch=False, anchor="center")
         self.tree.tag_configure("needs-review", foreground="#000000")
         self.tree.tag_configure("okay", foreground="#000000", background=REVIEW_OK_BACKGROUND)
+        self.tree.tag_configure("excluded", foreground="#000000", background=REVIEW_EMPTY_BACKGROUND)
         self.tree.grid(row=3, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         scroll.grid(row=3, column=1, sticky="ns")
@@ -1149,6 +1195,7 @@ class ReviewWindow:
         self.render_language_box.bind("<<ComboboxSelected>>", self.change_render_language)
         self.original = ttk.Frame(right)
         self.original.pack(fill="x", pady=5)
+        self.original.columnconfigure(0, weight=1)
         from tkinter import font as tkfont
         self.reference_font = tkfont.nametofont("TkDefaultFont").copy()
         self.reference_font.configure(weight="bold", underline=True)
@@ -1179,9 +1226,24 @@ class ReviewWindow:
         self.language_var = tk.StringVar()
         self.language_box = ttk.Combobox(controls, textvariable=self.language_var, width=10, state="readonly")
         self.language_box.pack(side="left")
+        self.auto_merge_edit_button = ttk.Button(self.original, text="Merge & edit",
+                                                 command=lambda: self.auto_merge.merge(True))
+        self.auto_merge_edit_button.grid(row=1, column=1, sticky="e", padx=(8, 0))
+        self.continue_merge_button = ttk.Button(self.original, text="Continue merge", command=self.auto_merge.continue_edit)
+        self.continue_merge_button.grid(row=1, column=1, sticky="e", padx=(8, 0))
+        self.auto_merge_continue_button = ttk.Button(self.original, text="Merge & continue", command=self.auto_merge.merge)
+        self.auto_merge_continue_button.grid(row=3, column=1, sticky="e", padx=(8, 0))
+        self.auto_merge_return_button = ttk.Button(self.original, text="Return to elements",
+                                                  command=self.auto_merge.return_to_elements)
+        self.auto_merge_return_button.grid(row=4, column=1, sticky="e", padx=(8, 0))
+        self.auto_merge_skip_button = ttk.Button(controls, text="Don't merge", command=self.auto_merge.skip)
+        self.auto_merge_cancel_line = ttk.Frame(right)
+        ttk.Button(self.auto_merge_cancel_line, text="Cancel merge", command=self.auto_merge.cancel).pack(side="right")
         self.included_var = tk.BooleanVar(value=False)
         editors = ttk.Frame(right)
+        self.editor_container = editors
         editors.pack(fill="both", expand=True, pady=(5, 0))
+        self.auto_merge.update_controls()
         self.field_hint = SelectableLabel(editors, text="", wraplength=620)
         self.field_hint.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         self.field_hint.grid_remove()
@@ -1205,6 +1267,11 @@ class ReviewWindow:
                    command=self.remove_line_breaks).pack(side="left", padx=(8, 0))
         self.translation_editor = tk.Text(editors, height=3, width=30, wrap="word", undo=True)
         self.translation_editor.grid(row=2, column=1, sticky="nsew", padx=(6, 0), pady=(2, 0))
+        from .visual_language_config_ui import editor_menu
+        for widget, field in ((self.editor, "text"), (self.translation_editor, "translated_text")):
+            widget.bind("<Button-3>", lambda event, widget=widget, field=field: editor_menu(self, widget, field, event))
+            if root.tk.call("tk", "windowingsystem") == "aqua":
+                widget.bind("<Control-Button-1>", lambda event, widget=widget, field=field: editor_menu(self, widget, field, event))
         buttons = ttk.Frame(left)
         buttons.grid(row=5, column=0, columnspan=2, sticky="ew", pady=8)
         self.review_actions = buttons
@@ -1373,6 +1440,8 @@ class ReviewWindow:
 
     @staticmethod
     def track_tag(track):
+        if not track.get("enabled", True):
+            return "excluded"
         return "okay" if track.get("done", False) else "needs-review"
 
     @classmethod
@@ -1741,6 +1810,7 @@ class ReviewWindow:
         try:
             from .visual_retranslation import translate_again
             document = {
+                "source": copy.deepcopy(self.session.document.get("source", {})),
                 "processing": copy.deepcopy(self.session.document.get("processing", {})),
                 "source_language": self.session.document.get("source_language"),
                 "target_language": self.session.document.get("target_language"),
@@ -1895,6 +1965,8 @@ class ReviewWindow:
             return self.context_menu(event)
 
     def context_menu(self, event):
+        if getattr(self, "auto_merge", None) and self.auto_merge.active:
+            return self.auto_merge.popup(event)
         row = self.tree.identify_row(event.y)
         self._context_track_id = row or self.identifier
         if row:
@@ -1909,11 +1981,87 @@ class ReviewWindow:
                 self.show_current()
         if self.tree.selection():
             menu = self.copy_text_menu if getattr(self, "_copy_text_source", None) is not None else self.menu
+            if menu is self.menu:
+                self.update_merge_menu()
             try:
                 menu.tk_popup(event.x_root, event.y_root)
             finally:
                 menu.grab_release()
         return "break"
+
+    def update_merge_menu(self):
+        from tkinter import TclError
+        for label in ("Merge selected", "Split element"):
+            try:
+                self.menu.delete(label)
+            except TclError:
+                pass
+        position = self.menu.index("Copy -> selected") + 1
+        if len(self.tree.selection()) > 1:
+            self.menu.insert_command(position, label="Merge selected", command=self.merge_selected)
+            position += 1
+        identifier = getattr(self, "_context_track_id", None) or self.identifier
+        if self.session and identifier and self.session.track(identifier).get("merged_from"):
+            self.menu.insert_command(position, label="Split element", command=self.split_element)
+
+    def merge_selected(self):
+        from tkinter import messagebox
+        if not self.session or self._opening_check:
+            return
+        identifiers = list(self.tree.selection())
+        if len(identifiers) < 2:
+            return
+        rows = list(self.tree.get_children())
+        if not self.save_edits_before_navigation():
+            return
+        try:
+            self.ensure_save_worker()
+            identifier = self.session.merge_selected(identifiers)
+        except Exception as error:
+            messagebox.showerror("Could not merge elements", str(error), parent=self.root)
+            return
+        # Keep manual merges in their original list slot until explicit review,
+        # including while background translation and saves refresh the table.
+        held = set(getattr(self, "_manual_merge_ids", ())) - set(identifiers)
+        held.add(identifier)
+        self._manual_merge_ids = held
+        first = next(index for index, row in enumerate(rows) if row in identifiers)
+        self._manual_merge_order = [row for row in rows if row not in identifiers]
+        self._manual_merge_order.insert(first, identifier)
+        self.refresh_list(preferred=identifier, force=True)
+        self.status.set(f"Merged {len(identifiers)} elements into {identifier}; originals retained in JSON.")
+        from .visual_review_settings import auto_translate_after_merge
+        if has_translation_languages(self.session.document) and auto_translate_after_merge(self.session.document):
+            try:
+                track = self.session.track(identifier)
+                self.session.request_translation(identifier, track["text"],
+                                                 track.get("language", self.session.document["source_language"]))
+            except Exception as error:
+                messagebox.showerror("Could not queue translation", str(error), parent=self.root)
+                return
+            self.refresh_list(preferred=identifier, force=True)
+            self.status.set(f"Merged element {identifier} saved; fresh translation queued.")
+
+    def split_element(self):
+        from tkinter import messagebox
+        if not self.session or self._opening_check:
+            return
+        identifier = getattr(self, "_context_track_id", None) or self.identifier
+        if not identifier or not self.save_edits_before_navigation():
+            return
+        try:
+            self.ensure_save_worker()
+            originals = self.session.split_element(identifier)
+        except Exception as error:
+            messagebox.showerror("Could not split element", str(error), parent=self.root)
+            return
+        if self.filter_var.get() == "Merged" or self.filter_var.get().startswith("Merge candidates ("):
+            self.filter_var.set("All")
+        self.refresh_list(preferred=originals[0], force=True)
+        visible = [source_id for source_id in originals if self.tree.exists(source_id)]
+        if visible:
+            self.tree.selection_set(visible)
+        self.status.set(f"Restored {len(originals)} original elements; {identifier} retained in JSON.")
 
     def open_similar_texts(self, identifier=None, source_ids=None):
         if not self.session or self._opening_check or not self.save_edits_before_navigation():
@@ -2118,6 +2266,7 @@ class ReviewWindow:
         except Exception as error:
             messagebox.showerror("Could not save review", str(error), parent=self.root)
             return
+        self._manual_merge_ids = set(getattr(self, "_manual_merge_ids", ())) - set(identifiers)
         self.refresh_after_decision([key for key, _ in self.session.undo_stack[-1]])
         verb = "Queued" if self.session.save_queue else "Saved"
         self.status.set(f"{verb} {len(identifiers)} selected texts: {action}. " + self.status.get())
@@ -2178,6 +2327,11 @@ class ReviewWindow:
         self._load_poll = self.root.after(50, poll)
 
     def install_session(self, candidate):
+        self._manual_merge_ids = set()
+        self._manual_merge_order = []
+        if getattr(self, "auto_merge", None):
+            self.auto_merge.plan = None
+            self.auto_merge.update_controls()
         self._copy_text_source = None
         self.status_label.configure(**self._status_label_colors)
         self.copy_text_button.grid_remove()
@@ -2271,6 +2425,10 @@ class ReviewWindow:
 
     def open_file(self):
         from tkinter import filedialog, messagebox
+        if getattr(self, "auto_merge", None) and self.auto_merge.active:
+            self.auto_merge.cancel()
+            if self.auto_merge.active:
+                return
         if not self.discard_allowed():
             return
         path = filedialog.askopenfilename(parent=self.root, title="Open visual-text JSON", filetypes=[("Visual JSON", "*.json")])
@@ -2323,6 +2481,9 @@ class ReviewWindow:
 
     def selected_frame_name(self, identifier=None):
         identifier = identifier or self.identifier
+        auto = getattr(self, "auto_merge", None)
+        if auto and auto.active and auto.plan.frame in auto.plan.membership.get(identifier, set()):
+            return auto.plan.frame
         if not self.session or not identifier:
             return None
         names = self.search_frame_membership().get(identifier,[])
@@ -2461,6 +2622,8 @@ class ReviewWindow:
             return
         if not force and not self.discard_allowed():
             return
+        auto = getattr(self, "auto_merge", None)
+        auto_scope = auto.scope() if auto else None
         import math
         try:
             threshold = float(self.confidence_threshold.get())
@@ -2499,6 +2662,8 @@ class ReviewWindow:
                 if (not references.isdisjoint(child_frame_names) and
                         not any(name in parent_frames or name not in grouped_frames for name in references)):
                     hidden_children.add(track["id"])
+        if auto_scope is not None:
+            scoped_ids, hidden_children, search = auto_scope, set(), ""
         try:
             matches_search = track_search(search, match_case=self.search_match_case.get(),
                                           whole_word=self.search_whole_word.get(),regex=self.search_regex.get())
@@ -2509,7 +2674,12 @@ class ReviewWindow:
         preferred = preferred or self.identifier
         self._loading = True
         self.tree.delete(*self.tree.get_children())
-        mode = self.filter_var.get()
+        mode = "All" if auto_scope is not None else self.filter_var.get()
+        merge_candidates = None
+        if mode in ("Merge candidates (vertical)", "Merge candidates (horizontal)"):
+            from .visual_merge import merge_candidate_ids
+            merge_candidates = merge_candidate_ids(self.session.document,
+                                                   "vertical" if mode.endswith("(vertical)") else "horizontal")
         ocr_threshold = self.current_thresholds()["ocr_confidence_percent"]
         extra_frames = frame_membership if search else {}
         def sort_key(track):
@@ -2534,40 +2704,55 @@ class ReviewWindow:
         self.tree.configure(displaycolumns=columns)
         for column, title in self.table_headings():
             self.tree.heading(column, text=title + ((" ▼" if self.sort_reverse else " ▲") if column == self.sort_column else ""))
-        ordered_tracks = sorted(self.session.document["tracks"], key=sort_key, reverse=self.sort_reverse)
+        ordered_tracks = (sorted(self.session.document["tracks"], key=auto.sort_key) if auto_scope is not None else
+                          sorted(self.session.document["tracks"], key=sort_key, reverse=self.sort_reverse))
+        held = set(getattr(self, "_manual_merge_ids", ())) if auto_scope is None else set()
+        held.intersection_update(track["id"] for track in ordered_tracks
+                                 if not track.get("merge_hidden") and not track.get("copy_backup"))
+        if auto_scope is None:
+            self._manual_merge_ids = held
+        if held:
+            positions = {identifier: index for index, identifier in
+                         enumerate(getattr(self, "_manual_merge_order", ()))}
+            ordered_tracks.sort(key=lambda track: positions.get(track["id"], len(positions)))
         for track in ordered_tracks:
-            if track.get("copy_backup", False):
+            if track.get("copy_backup", False) or track.get("merge_hidden", False):
                 continue
-            if scoped_ids is not None and track["id"] not in scoped_ids:
-                continue
-            if mode in TRANSLATION_FILTERS and not matches_translation_filter(self.session.document, track, mode):
-                continue
-            if track["id"] in hidden_children:
-                continue
-            if self.family_filter is not None and self.family_filter not in track_families.get(track["id"], set()):
-                continue
-            if mode == "Low OCR score" and track["confidence"] * 100 >= ocr_threshold:
-                continue
-            low_source = self.low_coverage(track.get("dictionary_review"))
-            low_target = self.low_coverage(track.get("translation_dictionary_review"))
-            if ((mode == "Low source coverage" and not low_source) or
-                    (mode == "Low translation coverage" and not low_target) or
-                    (mode == "Low coverage in either" and not (low_source or low_target))):
-                continue
-            if ((self.confidence_mode.get() == "Below" and track["confidence"] >= threshold/100) or
-                    (self.confidence_mode.get() == "At least" and track["confidence"] < threshold/100)):
-                continue
-            status = track.get("review_status", "accepted" if track["reviewed"] and track["enabled"] else
-                               "rejected" if not track["enabled"] else "pending")
-            if ((mode == "Needs review" and not needs_review(track)) or
-                    (mode == "Not reviewed" and track["reviewed"]) or
-                    (mode == "Accepted" and status != "accepted") or
-                    (mode == "Rejected" and status != "rejected")):
-                continue
-            if search and not any(matches_search(value) for value in
-                                  (track["id"], track["text"],track.get("translated_text",""),
-                                   *frame_references(track), *extra_frames.get(track["id"],[]))):
-                continue
+            if track["id"] not in held:
+                if mode == "Merged" and not track.get("merged_from"):
+                    continue
+                if merge_candidates is not None and track["id"] not in merge_candidates:
+                    continue
+                if scoped_ids is not None and track["id"] not in scoped_ids:
+                    continue
+                if mode in TRANSLATION_FILTERS and not matches_translation_filter(self.session.document, track, mode):
+                    continue
+                if track["id"] in hidden_children:
+                    continue
+                if auto_scope is None and self.family_filter is not None and self.family_filter not in track_families.get(track["id"], set()):
+                    continue
+                if mode == "Low OCR score" and track["confidence"] * 100 >= ocr_threshold:
+                    continue
+                low_source = self.low_coverage(track.get("dictionary_review"))
+                low_target = self.low_coverage(track.get("translation_dictionary_review"))
+                if ((mode == "Low source coverage" and not low_source) or
+                        (mode == "Low translation coverage" and not low_target) or
+                        (mode == "Low coverage in either" and not (low_source or low_target))):
+                    continue
+                if auto_scope is None and ((self.confidence_mode.get() == "Below" and track["confidence"] >= threshold/100) or
+                        (self.confidence_mode.get() == "At least" and track["confidence"] < threshold/100)):
+                    continue
+                status = track.get("review_status", "accepted" if track["reviewed"] and track["enabled"] else
+                                   "rejected" if not track["enabled"] else "pending")
+                if ((mode == "Needs review" and not needs_review(track)) or
+                        (mode == "Not reviewed" and track["reviewed"]) or
+                        (mode == "Accepted" and status != "accepted") or
+                        (mode == "Rejected" and status != "rejected")):
+                    continue
+                if search and not any(matches_search(value) for value in
+                                      (track["id"], track["text"],track.get("translated_text",""),
+                                       *frame_references(track), *extra_frames.get(track["id"],[]))):
+                    continue
             matching_frame = self._matching_search_frame(track, search, matches_search, extra_frames.get(track["id"], []))
             if matching_frame is None and self.selected_frames_filter is not None:
                 matching_frame = next((name for name in frame_membership.get(track["id"], ())
@@ -2607,7 +2792,9 @@ class ReviewWindow:
 
     def refresh_after_decision(self, identifiers, preferred=None):
         """Prune resolved Needs review rows without rebuilding unrelated table items."""
-        if getattr(self, "_copy_text_source", None) is not None:
+        if (getattr(self, "_copy_text_source", None) is not None or
+                getattr(self, "_manual_merge_ids", None) or
+                (getattr(self, "auto_merge", None) and self.auto_merge.active)):
             self.refresh_list(preferred=preferred, force=True)
             return
         identifiers = set(identifiers)
@@ -2650,13 +2837,23 @@ class ReviewWindow:
             self._frame_browser.refresh()
 
     def select(self, event=None):
-        if self._loading or not self.tree.selection():
+        if self._loading:
+            return
+        auto = getattr(self, "auto_merge", None)
+        if not self.tree.selection():
+            if auto:
+                auto.selection_changed()
+            return
+        if auto and auto.editing:
+            auto.selection_changed()
             return
         selected = self.tree.selection()
         chosen = self.tree.focus()
         if chosen not in selected:
             chosen = self.identifier if self.identifier in selected else selected[0]
         if chosen == self.identifier:
+            if auto:
+                auto.selection_changed()
             return
         if not self.save_edits_before_navigation():
             self._loading = True
@@ -2665,6 +2862,8 @@ class ReviewWindow:
             return
         self.identifier = chosen
         self.show_current()
+        if auto:
+            auto.selection_changed()
 
     def show_current(self):
         from PIL import Image
@@ -2709,7 +2908,9 @@ class ReviewWindow:
             self._current_image_paths["context"] = None
         context_frame = None
         name = self.selected_frame_name()
+        auto = getattr(self, "auto_merge", None)
         if name and (self._current_image_paths["context"] is None or
+                     (auto and auto.active) or
                      self.search.get().strip().casefold() in (name.casefold(),Path(name).stem.casefold())):
             context_frame = next((frame for frame in self._search_frames if frame["name"] == name),None)
             if context_frame:
@@ -2792,6 +2993,10 @@ class ReviewWindow:
                         image = source.convert("RGB")
                 label.set_image(image)
                 if label is self.context_label:
+                    if track.get("merged_from") and self._current_image_paths["crop"] is None:
+                        crop = image.crop(tuple(track["bbox"]))
+                        self.crop_label.set_image(crop)
+                        self._current_image_data["crop"] = crop
                     self._context_original = image
                     self._context_frame_name = name
                     preview_frame = context_frame or next(
@@ -2809,19 +3014,23 @@ class ReviewWindow:
         if image is None:
             return
         self.context_caption.configure(text=self._context_caption)
-        self._current_image_data["context"] = image
-        self.context_label.set_image(image)
+        self.display_context_image(image)
         if not self.show_final_text.get():
             return
         self.context_caption.configure(text=self._context_caption + " · Rendering final text…")
 
         def ready(rendered, note):
-            self._current_image_data["context"] = rendered
-            self.context_label.set_image(rendered)
+            self.display_context_image(rendered)
             self.context_caption.configure(text=self._context_caption + " · " + note)
 
         self.final_text_preview.request(image, self.session.document, self._context_frame_name,
                                         self._context_timestamp, ready, language=self.render_language.get() or None)
+
+    def display_context_image(self, image):
+        auto = getattr(self, "auto_merge", None)
+        display = auto.annotate(image) if auto else image
+        self._current_image_data["context"] = display
+        self.context_label.set_image(display)
 
     def open_image(self, kind):
         path = getattr(self, "_current_image_paths", {}).get(kind)
@@ -2874,6 +3083,9 @@ class ReviewWindow:
         from tkinter import messagebox
         if not self.session or not self.identifier:
             return
+        auto = getattr(self, "auto_merge", None)
+        if action == "accepted" and auto and auto.active:
+            advance = False
         children = self.tree.get_children()
         index = children.index(self.identifier)
         following = children[index+1] if index+1 < len(children) else None
@@ -2894,6 +3106,9 @@ class ReviewWindow:
             messagebox.showerror("Could not save review", str(error), parent=self.root)
             return
         self._pending_inclusion = None
+        held = set(getattr(self, "_manual_merge_ids", ()))
+        held.discard(identifier)
+        self._manual_merge_ids = held
         self.refresh_after_decision([key for key, _ in self.session.undo_stack[-1]],
                                     preferred=following if advance else identifier)
         verb = "Queued" if self.session.save_queue else "Saved"
@@ -3002,6 +3217,10 @@ class ReviewWindow:
         return True
 
     def close(self):
+        if getattr(self, "auto_merge", None) and self.auto_merge.active:
+            self.auto_merge.cancel()
+            if self.auto_merge.active:
+                return
         if self.discard_allowed():
             self.after_pending_saves(self._finish_close)
 

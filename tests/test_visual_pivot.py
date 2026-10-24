@@ -26,12 +26,42 @@ def english_document():
 
 
 class PivotTests(unittest.TestCase):
+    def test_mixed_ocr_target_pivot_uses_native_text_and_current_translations(self):
+        data = english_document()
+        data["secondary_source_language"] = "en"
+        native = data["tracks"][2]
+        native.update(language="en", text="Native English", translated_text="Old English",
+                      translation_outdated=True, _translation_request="old-request")
+        del data["tracks"][1]["translated_text"]
+        before = copy.deepcopy(data)
+        pivot = select_translation_source(data, "en")
+        self.assertEqual(pivot["tracks"][0]["text"], "English s1")
+        self.assertEqual(pivot["tracks"][2]["text"], "Native English")
+        self.assertNotIn("translation_outdated", pivot["tracks"][2])
+        self.assertNotIn("_translation_request", pivot["tracks"][2])
+        self.assertEqual(pivot["secondary_source_language"], "de")
+        self.assertEqual(pivot["tracks"][1]["language"], "de")
+        self.assertEqual(data, before)
+        args = build_parser().parse_args(["translate-video-text", "--input", "movie.mp4",
+                                         "--source-language", "en", "--target-language", "ru"])
+        args.secondary_source_language = "de"
+        with patch("video_audio_translator.video_translation.model_config", return_value={"directory": "models/test"}):
+            self.assertEqual(set(translation_plans(args, pivot)), {"en"})
+        data["tracks"][0]["translation_outdated"] = True
+        with patch("sys.stderr") as warning:
+            select_translation_source(data, "en")
+        self.assertTrue(warning.write.called)
+
     def test_video_command_reuses_target_language_json_and_publishes_pivot(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             media, english, russian = root/"movie.mp4", root/"movie.visual.en.json", root/"movie.visual.ru.json"
             media.write_bytes(b"media identity; no decoding required")
             document = english_document()
+            document["secondary_source_language"] = "en"
+            document["tracks"][0]["translation_outdated"] = True
+            del document["tracks"][2]["translated_text"]
+            document["tracks"][3].update(language="en", text="Native English")
             document["source"].update(file_identity(media))
             english.write_text(json.dumps(document), encoding="utf-8")
             parser = build_parser()
@@ -42,7 +72,7 @@ class PivotTests(unittest.TestCase):
                 self.assertEqual(source["tracks"][0]["text"], "English s1")
                 result = copy.deepcopy(source)
                 for track in result["tracks"]:
-                    if track["enabled"]:
+                    if track["enabled"] and not track.get("pivot_source_missing"):
                         track["translated_text"] = "Русский"
                 return result
             with patch("video_audio_translator.video_translation._translate_track_group", side_effect=translated), \
@@ -54,6 +84,8 @@ class PivotTests(unittest.TestCase):
             result = validate_visual(json.loads(russian.read_text(encoding="utf-8")))
             self.assertEqual((result["source_language"], result["target_language"]), ("en", "ru"))
             self.assertEqual(result["tracks"][0]["translated_text"], "Русский")
+            self.assertTrue(result["tracks"][2]["enabled"])
+            self.assertNotIn("translated_text", result["tracks"][2])
             self.assertEqual(json.loads(english.read_text(encoding="utf-8")), document)
 
     def test_pivot_translates_english_and_preserves_ocr(self):
@@ -81,12 +113,26 @@ class PivotTests(unittest.TestCase):
                 self.assertEqual(new[key], old[key])
         self.assertEqual(original, before)
 
-    def test_missing_or_stale_enabled_translation_blocks_pivot(self):
+    def test_missing_or_stale_enabled_translation_warns_without_blocking_pivot(self):
         for key, value in (("translated_text", None), ("translation_outdated", True), ("_translation_request", "pending")):
             data = english_document()
             data["tracks"][0][key] = value
-            with self.assertRaisesRegex(ValueError, "no current en translation"):
-                select_translation_source(data, "en")
+            before = copy.deepcopy(data)
+            with patch("sys.stderr") as warning:
+                pivot = select_translation_source(data, "en")
+            self.assertTrue(warning.write.called)
+            self.assertEqual(data, before)
+            track = pivot["tracks"][0]
+            self.assertTrue(track["enabled"])
+            if key == "translated_text":
+                self.assertTrue(track["pivot_source_missing"])
+                self.assertEqual(track["language"], "de")
+                self.assertEqual(pivot["processing"]["visual_pivot"]["missing_translation_tracks"], [track["id"]])
+            else:
+                self.assertEqual(track["text"], "English s1")
+                self.assertNotIn("_translation_request", track)
+                self.assertNotIn("translation_outdated", track)
+            validate_visual(pivot)
         with self.assertRaisesRegex(ValueError, "metadata"):
             select_translation_source(english_document(), "fr")
 

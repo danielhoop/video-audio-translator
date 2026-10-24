@@ -146,7 +146,7 @@ class DictionaryReview:
             self.loaded[language] = _load_dictionary(entry["engine"], directory / entry["name"], stats)
         return self.loaded[language]
 
-    def assess(self, text, language, numeric_skip_percent=None):
+    def assess(self, text, language, numeric_skip_percent=None, extensions=()):
         result = {"language": language, "text": text, "coverage_percent": None,
                   "recognized_words": 0, "assessed_words": 0, "unknown_words": []}
         if not self.settings["enabled"]:
@@ -154,16 +154,18 @@ class DictionaryReview:
         numeric_skip_percent = self.settings["numeric_skip_percent"] if numeric_skip_percent is None else numeric_skip_percent
         if text and 100 * sum(c.isdigit() for c in text) / len(text) > numeric_skip_percent:
             return dict(result, status="numeric-text")
-        if language not in self.settings["dictionaries"]:
+        if language not in self.settings["dictionaries"] and not extensions:
             return dict(result, status="unsupported-language")
         words = dictionary_words(text)
         if not words:
             return dict(result, status="no-words")
-        dictionary = self.dictionary(language)
-        unknown = [word for word in words if len(word) > self.settings["maximum_word_length"]
-                   or not dictionary.accepts(word)]
+        custom = set(extensions)
+        remaining = [word for word in words if unicodedata.normalize("NFC", word).casefold() not in custom]
+        dictionary = self.dictionary(language) if remaining and language in self.settings["dictionaries"] else None
+        unknown = [word for word in remaining if len(word) > self.settings["maximum_word_length"]
+                   or dictionary is None or not dictionary.accepts(word)]
         count = len(words) - len(unknown)
-        entry = self.settings["dictionaries"][language]
+        entry = self.settings["dictionaries"].get(language, {"engine": "language-config", "name": "extensions"})
         return dict(result, status="assessed", engine=entry["engine"], dictionary=entry["name"],
                     revision=entry.get("revision"),
                     coverage_percent=100 * count / len(words), recognized_words=count,
@@ -174,16 +176,20 @@ class DictionaryReview:
         return (evidence["status"] == "assessed" and
                 evidence["coverage_percent"] < evidence.get("minimum_coverage_percent", self.settings["minimum_coverage_percent"]))
 
-    def assess_track(self, track, source_language, target_language=None, thresholds=None):
+    def assess_track(self, track, source_language, target_language=None, thresholds=None, extensions=None):
         """Return a new track; keep explicit review decisions and original OCR intact."""
         result = dict(track)
+        extensions = extensions or {}
         thresholds = thresholds or {"source_coverage_percent": self.settings["minimum_coverage_percent"],
                                     "translation_coverage_percent": self.settings["minimum_coverage_percent"],
                                     "numeric_skip_percent": self.settings["numeric_skip_percent"]}
-        result["dictionary_review"] = dict(self._cached_assessment(track["text"], track.get("language", source_language), thresholds["numeric_skip_percent"]),
+        language = track.get("language", source_language)
+        result["dictionary_review"] = dict(self._cached_assessment(track["text"], language, thresholds["numeric_skip_percent"],
+                                                                  tuple(sorted(extensions.get(language, ())))),
                                           minimum_coverage_percent=thresholds["source_coverage_percent"])
         if track.get("translated_text") and target_language:
-            result["translation_dictionary_review"] = dict(self._cached_assessment(track["translated_text"], target_language, thresholds["numeric_skip_percent"]),
+            result["translation_dictionary_review"] = dict(self._cached_assessment(track["translated_text"], target_language, thresholds["numeric_skip_percent"],
+                                                                                 tuple(sorted(extensions.get(target_language, ())))),
                                                           minimum_coverage_percent=thresholds["translation_coverage_percent"])
         else:
             result.pop("translation_dictionary_review", None)
@@ -199,8 +205,10 @@ class DictionaryReview:
 
     def assess_document(self, document):
         from .visual_review_settings import review_thresholds
+        from .language_config import document_extensions
+        extensions = document_extensions(document)
         thresholds = review_thresholds(document, {"dictionary-review": self.settings})
-        return dict(document, tracks=[track if track.get("copy_backup", False) else
-                                      self.assess_track(track, document["source_language"], document.get("target_language"), thresholds)
+        return dict(document, tracks=[track if track.get("copy_backup", False) or track.get("merge_hidden", False) else
+                                      self.assess_track(track, document["source_language"], document.get("target_language"), thresholds, extensions)
                                       for track in document["tracks"]],
                     processing=dict(document.get("processing", {}), dictionary_review=self.settings))

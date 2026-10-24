@@ -13,11 +13,12 @@ class ReviewTranslations:
     def apply(self, document, progress=None):
         from .visual_retranslation import translate_again
         tracks, errors = [], []
-        total = sum(bool(track.get("_translation_request")) for track in document["tracks"])
+        total = sum(bool(track.get("_translation_request")) for track in document["tracks"]
+                    if not track.get("copy_backup") and not track.get("merge_hidden"))
         completed = 0
         for track in document["tracks"]:
             request = track.get("_translation_request")
-            if not request or track.get("copy_backup", False):
+            if not request or track.get("copy_backup", False) or track.get("merge_hidden", False):
                 tracks.append(track)
                 continue
             completed += 1

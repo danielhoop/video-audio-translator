@@ -18,7 +18,7 @@ def merge_spans(spans):
 
 
 def display_spans(track):
-    if track.get("copy_backup", False):
+    if track.get("copy_backup", False) or track.get("merge_hidden", False):
         return []
     if "display_spans" in track:
         return [(span["start"], span["end"]) for span in track["display_spans"]]
@@ -49,6 +49,14 @@ def stored_spans(spans):
 
 
 def validate_display_spans(track, duration):
+    if "merge_hidden" in track and type(track["merge_hidden"]) is not bool:
+        raise ValueError("Visual merge_hidden must be boolean.")
+    if "merged_from" in track and (not isinstance(track["merged_from"], list)
+                                   or len(track["merged_from"]) < 2
+                                   or any(not isinstance(identifier, str) or identifier == track.get("id")
+                                          for identifier in track["merged_from"])
+                                   or len(set(track["merged_from"])) != len(track["merged_from"])):
+        raise ValueError("Visual merged_from must contain at least two unique original element IDs.")
     if "copy_backup" in track and type(track["copy_backup"]) is not bool:
         raise ValueError("Visual copy_backup must be boolean.")
     if "display_spans" not in track:

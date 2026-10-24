@@ -647,7 +647,7 @@ needs no inference libraries, model weights, downloads or audio generation.
 | Argument | Description | Default |
 | --- | --- | --- |
 | `--input PATH` | Timed transcript or translation JSON. | Required |
-| `--pronunciation-map PATH` | Dictionary selected by the input JSON's resolved narration language. | Required unless configured |
+| `--pronunciation-map PATH` | Language config selected by the input JSON's resolved narration language. | Movie's `.language-config.json`, unless configured explicitly |
 | `--synth-model NAME` | Select the model pronunciation profile used for precedence. | Selected by language |
 | `--backend-option KEY=VALUE` | Backend settings; pronunciation overrides take precedence over map/profile entries. Repeatable. | No overrides |
 | `--voice IDS` / `--speaker-voice NUMBER=VOICE` | Validate voice choices for the selected model; no voices are loaded. | Model voice defaults / no speaker overrides |
@@ -808,7 +808,9 @@ python -m video_audio_translator synthesize --input media/documentary_generated/
 ```
 
 `run` accepts the same `--pronunciation-map PATH` and inherits its default from
-`defaults.synthesize.pronunciation-map`. It inserts `prepare-speech` after translation,
+`defaults.synthesize.pronunciation-map`. If neither is supplied, it discovers the
+movie's shared `.language-config.json` at the default path described below when
+that file contains pronunciation dictionaries. It inserts `prepare-speech` after translation,
 adding `synthesis_text` directly to the translated JSON without an overwrite prompt,
 then passes that same JSON to synthesis without passing the map.
 With `--skip prepare-speech`, synthesis requires saved `synthesis_text` in that JSON;
@@ -986,9 +988,11 @@ python -m video_audio_translator translate-video-text --input media/documentary.
 
 The resulting `documentary.visual.ru.json` stores English as corrected source text
 and Russian as target text. Raw German OCR, observations and frame OCR remain
-unchanged. Enabled regions need current, nonempty English translations; complete
-pending/stale translations first. Excluded regions without English retain their
-original source language and remain excluded. Use the same time-range arguments
+unchanged. Review candidates do not block this command. Outdated or pending English
+translations are reused with a console warning. Regions without saved English text
+retain their original language and inclusion decision, skip translation, and leave
+the original video text visible without a target overlay. Native English regions
+use their source text. Use the same time-range arguments
 as the existing visual JSON when processing a range.
 
 After editing English text in the Russian file, sync back:
@@ -1078,7 +1082,7 @@ distribution alongside one already used for synthesis.
 | `--translation-device cpu\|cuda` | Text translation hardware. | `cpu` |
 | `--batch-size N` | Maximum translation batch size. | `4` |
 | `--font PATH` | Font with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
-| `--text-background-sampling single\|grouped` | Share one median background across all corners of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
+| `--text-background-sampling single\|grouped` | Share one median background across the corners and border midpoints of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
 | `--hide-text-for-review [true\|false]` | Restore review filtering: skip low-confidence/ambiguous unaccepted OCR during translation and hide overlays with unresolved blocking review flags. Bare flag means `true`. | `false` |
 | `--glossary PATH` | UTF-8 JSON object mapping exact recognized blocks to accepted source-language corrections. | None |
 | `--skip STAGE` | Reuse saved artifacts; repeat for `ocr`, `translate`, `render`. Skipped backends are not initialized. | None |
@@ -1194,6 +1198,20 @@ and `+`, `|`, `=`, `÷`, `×`. Internal apostrophes stay within words; embedded
 `@`, `#`, `%` remain visible to the dictionary as potential OCR errors.
 Outer punctuation/symbols are ignored. Pure numbers are not assessed words.
 Names and technical terms can still be unknown; this check preserves the text.
+The movie's shared language file is
+`<movie-folder>/<movie-name>_generated/<movie-name>.language-config.json`.
+It contains optional pronunciation `languages`, `dictionary_extension` (language
+codes mapped to word lists), and `translation_extension` (multilingual objects,
+such as `{"de":"Plasmafilament","en":"plasma filament","fr":"filament de plasma"}`).
+Right-click selected text in either review editor to **Add to dictionary**.
+In a translated JSON, right-click without selecting text to **Remember translation**;
+phrases open an editable source/target dialog with **Save** and **Discard**.
+Adding another language extends the matching object, preserving its other languages.
+Both extension sections contribute words to dictionary checks, including hyphen
+removal during merging. Remembered translations are reused for matching whole text.
+The file is created on the first saved entry. The template
+[examples/movie.language-config.json](examples/movie.language-config.json)
+contains inactive examples under `_examples`, since JSON does not support comments.
 Low coverage adds `low-dictionary-coverage` to **Needs review**. The separate source
 and translation coverage filters show low scores. The GUI shows counts and unknown words. Translation
 remains available for this flag so its result can help review. By default,
@@ -1296,7 +1314,8 @@ replacement text end the previous overlay. Text shorter than the sampling interv
 still be missed. Decrease the interval when brief labels matter. Video decoding
 and final encoding still process the video stream.
 
-Background estimation prioritizes patches just outside polygon corners, groups
+Background estimation samples eight areas per polygon: its four corners and the
+midpoint of each of its four borders. It prioritizes patches just outside, groups
 similar colors to tolerate compression, and falls back to inside patches when
 outside patches disagree. Exact background matching is optional: the opaque box
 uses the estimate even on complex backgrounds. The configured foreground palette
@@ -1363,7 +1382,9 @@ The opening dictionary check runs in the background before displaying review row
 **Source dict.** and **Translation dict.** show separate percentages; the latter
 column appears when translations exist. `—` means unassessed/skipped, whereas `0%`
 means assessed with no recognized words. Low values carry `!`. Items needing
-review use black text; okay items use black text on a light green background. Explicitly accepted items can
+review use black text; okay items use black text on a light green background.
+Text elements with **Included** off use the same pale red background as excluded
+frames, taking precedence over the Done color. Explicitly accepted items can
 be okay even when their dictionary score remains low.
 Click the column headings to sort. Filters **Low source coverage**, **Low translation
 coverage** and **Low coverage in either** also let you inspect previously reviewed
@@ -1484,6 +1505,72 @@ and decision for every selected row as one operation. Unsaved editor changes
 are not included in bulk actions; discard them or save them individually first.
 Accepted/rejected filters show completed decisions; **Undo last save** reverses
 the last decision or whole batch in this session.
+Select multiple text rows and right-click **Merge selected** below **Copy -> selected**
+to combine their rectangles and text. Source text and available translations are
+joined in spatial order with single spaces, except at attached trailing hyphens.
+When vertical overlap is smaller, text joins from top to bottom; when horizontal
+overlap is smaller, it joins from left to right. Overlap is compared in pixels
+across the selected rectangles, with gaps treated as negative overlap. Equal
+overlaps use top-to-bottom order, then left-to-right.
+Manual merges keep the current filters and replace the selected rows at the first
+selected row's position. The merged row stays visible, even if it no longer matches
+the filters, until you explicitly accept/save it; filtering then applies normally.
+In **Configuration → Merging**, **Remove hyphen** and **Dictionary check after removal**
+both default to enabled. At a block boundary, a dash/tilde attached to the last word
+is normalized to `-`, and the next block joins without a space. Removal checks the
+last word without its hyphen plus the next block's first word against the appropriate
+language dictionary. For example, `exam–` + `ple` becomes `example` if accepted,
+otherwise `exam-ple`. Disabling removal retains the normal hyphen; disabling the
+dictionary check permits removal without validation. Only locally available dictionaries
+are used; unavailable dictionaries retain the hyphen. Source and translation text
+use their respective languages. Recognized variants are `- ‐ ‑ ‒ – — − ﹘ ﹣ － ~ ∼ 〜 ～`.
+Original regions stay in the JSON,
+hidden from review and export. **Configuration → Merging → Auto translate after merge**
+defaults to enabled. For a dual-language JSON it automatically queues fresh
+translation after merging without asking. Turn it off to keep the combined saved
+translations. Source-only JSONs do not trigger translation.
+Right-click a merged region and choose **Split element** to restore its originals.
+The merged record stays hidden in the JSON; merging exactly the same originals
+again reactivates it, including saved edits. Merge and split support undo.
+New merges use IDs `m-00000`, `m-00001`, and so on, continuing above the highest
+existing numbered ID, including hidden merges. Reactivated merges keep their ID.
+The **Merged** filter lists active merged regions. Both **Merge candidates (vertical)**
+and **Merge candidates (horizontal)** require the horizontal and vertical conditions
+to match together. Candidates must appear at overlapping times. In
+**Configuration → Merging**, set **Horizontal overlap** (default **20 px**) and
+**Vertical overlap** (default **-5 px**), each with a decimal input and **%** / **px**
+dropdown. Decimal points or commas are accepted. Pixel values are rounded to whole
+pixels for detection; saved values and percentage thresholds keep their decimals.
+Positive values specify minimum overlap; negative values
+specify maximum distance between elements, for example **-5 px** allows a gap of
+up to 5 pixels. Percentages use the smaller rectangle's height for vertical
+candidates or width for horizontal candidates. Zero requires positive overlap.
+Both settings are saved with this JSON. Other table filters still apply.
+
+**Auto merge**, left of the information icon in the header, guides you through
+the currently visible list downwards from the selected element. With multiple
+selections it starts at the uppermost selected row; with no selection, at the top.
+Earlier rows are not considered. Its opening notice explains that
+the current filter matters: only those visible rows and their original order are
+used during that process. Candidates must share a frame and satisfy both overlap
+conditions, regardless of the active filter. The proposed group is selected
+and scrolled into view, with a purple combined rectangle on the context preview,
+including when **Render text** is enabled. Adjusting the selection redraws the box;
+all selected elements must belong to the same frame.
+
+Use **Merge & edit** to merge and pause at the new element, then **Continue merge**
+to save edits and move on. **Discard edits** restores that element's saved text.
+**Merge & continue** merges and moves on immediately; dual-language JSONs queue
+translation when **Auto translate after merge** is enabled. **Don't merge** skips the selected group. **Cancel merge**
+asks for confirmation and keeps merges already saved. The process context menu
+contains these actions only; during editing it offers **Continue merge** and
+**Cancel merge**. Merge overlap settings can change in **Configuration** while the
+process runs. The latest settings are used from the current selection downwards;
+earlier rows are not revisited. The initial visible scope remains fixed until the
+process finishes or is cancelled.
+If you select away from every current candidate, **Return to elements** appears
+below **Merge & continue**. It restores the candidate selection and scrolls to
+its uppermost element.
 When an action encounters unsaved editor changes, the prompt asks **Save edits
 before continuing?** Choose **Yes** to save, **No** to discard and continue, or
 **Cancel** to keep editing. Save failures keep the edits and stop the action.
@@ -1606,7 +1693,13 @@ moves all its children to the chosen parent. Existing children of the chosen
 parent are retained. Declaring children immediately copies the parent's text,
 translation, inclusion/review decisions, Done flag and rectangle positions
 to matching text tracks in every child, using the separate child-track matching
-settings in the main window's gear dialog. Existing child tracks retain their own
+settings in the main window's **Configuration** gear dialog. **General** lets you
+choose the visual target font file for this JSON. Use **Browse** to select a `.ttf`
+or `.otf` file; a family name such as `Times New Roman` cannot be entered directly.
+Leave it blank for the configured or automatic font. Previews and video export
+use the saved font; an explicit `--font` overrides it for export. **Merging** groups
+the overlap and hyphen settings. **Review thresholds for this JSON** contains the
+review cutoffs and child matching rules. Existing child tracks retain their own
 stored style as a baseline. Child propagation and **Transfer everything 1:1**
 sample background and contrasting foreground colors separately from each destination
 picture in both preview and video export, including newly created regions and shared tracks.

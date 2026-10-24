@@ -165,8 +165,6 @@ def validate_arguments(arguments, config=None):
                 raise ValueError("Choose an input file.")
         if namespace.command in {"run", "translate"} and not getattr(namespace, "target_language", None):
             raise ValueError("Choose a target language; it is never inferred.")
-        if namespace.command == "prepare-speech" and not getattr(namespace, "pronunciation_map", None):
-            raise ValueError("Choose a pronunciation map.")
     # Do not inspect models, load inference packages, or perform CLI operations here.
     return namespace
 

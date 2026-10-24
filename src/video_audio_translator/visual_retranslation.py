@@ -45,6 +45,13 @@ def translate_again(document, source_text, source_language, config_path=None, au
 
     if not isinstance(source_text,str) or not source_text.strip():
         raise ValueError("Enter nonempty source text before translating.")
+    from .language_config import remembered_translation, language_config_path
+    remembered = remembered_translation(document, source_text, source_language, document.get("target_language"))
+    if remembered is not None:
+        if progress:
+            progress("Using the movie's remembered translation…")
+        return remembered, {"backend": "language-config", "path": str(language_config_path(document)),
+                            "source": source_language, "target": document.get("target_language"), "remembered": True}
     recipe = translation_recipe(document,source_language)
     if progress:
         progress("Checking the recorded model and translation dependencies…")

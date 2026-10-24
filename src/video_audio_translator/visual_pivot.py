@@ -1,6 +1,7 @@
 """Language-aware visual translation pivots and explicit reverse synchronization."""
 
 import copy
+import sys
 
 from .models import normalize_language
 
@@ -25,7 +26,15 @@ def language_fields(document):
 def select_translation_source(document, language):
     """Promote the selected target language without changing raw OCR evidence."""
     language = normalize_language(language)
-    field = language_fields(document).get(language)
+    # Mixed OCR may already contain the saved target as its secondary source.
+    # An explicit pivot selects native source text for those regions and the
+    # saved translation for all other regions; no global field choice is needed.
+    mixed_target = (document.get("stage") == "translated"
+                    and normalize_language(document["target_language"]) == language
+                    and document.get("secondary_source_language")
+                    and normalize_language(document["secondary_source_language"]) == language
+                    and normalize_language(document["source_language"]) != language)
+    field = "translated_text" if mixed_target else language_fields(document).get(language)
     if field is None:
         raise ValueError("Visual JSON does not contain --source-language in its language metadata.")
     if field == "text":
@@ -37,17 +46,25 @@ def select_translation_source(document, language):
     result["source_language"] = language
     result.pop("secondary_source_language", None)
     retained_languages = set()
+    missing, unreviewed = [], []
     for track in result["tracks"]:
-        value = track.get(field)
-        if not value or track.get("_translation_request") or track.get("translation_outdated"):
+        native = normalize_language(track.get("language", original)) == language
+        value = track.get("text" if native else field)
+        if not value:
+            # Preserve inclusion and original-language evidence, but do not send
+            # this text to a model for the selected pivot language.
+            track["pivot_source_missing"] = True
+            track.pop(field, None)
             if track["enabled"]:
-                raise ValueError(f"Track {track['id']} has no current {language} translation; review it before pivoting.")
-            # Rejected untranslated regions remain historical source evidence.
+                missing.append(track["id"])
             retained_languages.add(track.get("language", original))
             continue
+        if not native and track["enabled"] and (track.get("_translation_request") or track.get("translation_outdated")):
+            unreviewed.append(track["id"])
         track["text"], track["language"] = value, language
+        track.pop("pivot_source_missing", None)
         for key in ("dictionary_review", "translation_dictionary_review", "translation_status",
-                    "translation_outdated", "review_translation_error", "last_review_translation_request"):
+                    "translation_outdated", "_translation_request", "review_translation_error", "last_review_translation_request"):
             track.pop(key, None)
     if len(retained_languages) > 1:
         raise ValueError("Rejected regions contain multiple untranslated languages; complete their translations before pivoting.")
@@ -55,7 +72,13 @@ def select_translation_source(document, language):
         result["secondary_source_language"] = retained_languages.pop()
     result["ocr_source_language"] = document.get("ocr_source_language", original)
     result.setdefault("processing", {})["visual_pivot"] = {
-        "source_language": original, "pivot_language": language, "source_field": field}
+        "source_language": original, "pivot_language": language, "source_field": field,
+        "missing_translation_tracks": missing, "unreviewed_translation_tracks": unreviewed}
+    if missing or unreviewed:
+        print(f"Warning: Visual pivot continuing with review candidates: {len(unreviewed)} included regions "
+              f"use saved {language} translations marked outdated/pending; {len(missing)} included regions "
+              f"have no {language} translation and will retain original video text (no target overlay).",
+              file=sys.stderr)
     # Historical translation model settings must never service new review edits.
     result["processing"].pop("translation", None)
     return result

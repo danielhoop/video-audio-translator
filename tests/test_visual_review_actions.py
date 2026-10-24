@@ -112,6 +112,27 @@ class QueuedTranslationTests(unittest.TestCase):
         self.assertEqual(saved['tracks'][0]['translated_text'], 'Sun')
         self.assertEqual(saved['tracks'][0]['review_history'], self.session.track('text-000001')['review_history'])
 
+    def test_font_configuration_is_persisted_without_changing_text_or_decisions(self):
+        from types import SimpleNamespace
+        from video_audio_translator.visual_render import resolve_font
+        from video_audio_translator.visual_text import DEFAULTS
+        font = str(Path(resolve_font(SimpleNamespace(font=None), DEFAULTS)).resolve())
+        previous = copy.deepcopy(self.session.document['tracks'])
+        self.session.save_review_thresholds({}, target_font=font)
+        self.finish()
+        saved = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['processing']['visual_review']['target_font'], font)
+        for old, current in zip(previous, saved['tracks']):
+            for key in ('id', 'text', 'translated_text', 'enabled', 'reviewed', 'review_status'):
+                self.assertEqual(current.get(key), old.get(key))
+        self.assertEqual(resolve_font(SimpleNamespace(font=None), DEFAULTS, saved), font)
+        with self.assertRaisesRegex(ValueError, 'Font file not found'):
+            self.session.save_review_thresholds({}, target_font=str(self.path.parent / 'missing.ttf'))
+        self.assertEqual(self.session.document['processing']['visual_review']['target_font'], font)
+        self.session.save_review_thresholds({}, target_font='')
+        self.finish()
+        self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['processing']['visual_review']['target_font'], '')
+
     def test_new_source_edit_wins_over_older_inflight_translation(self):
         entered, release = threading.Event(), threading.Event()
         def translate(doc, source, *args, **kwargs):

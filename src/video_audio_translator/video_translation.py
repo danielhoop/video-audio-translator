@@ -687,7 +687,8 @@ def translation_plans(args, document=None):
     if args.secondary_source_language and document is None:
         languages.add(args.secondary_source_language)
     if document:
-        languages.update(track.get("language",args.source_language) for track in document["tracks"] if track["enabled"])
+        languages.update(track.get("language",args.source_language) for track in document["tracks"]
+                         if track["enabled"] and not track.get("pivot_source_missing") and not track.get("merge_hidden"))
     plans = {}
     for language in sorted(languages):
         if language == args.target_language:
@@ -704,12 +705,18 @@ def translate_tracks(args, document, path, model, model_path):
     groups = {}
     passed = 0
     for track in result["tracks"]:
+        if track.get("merge_hidden"):
+            continue
         # A previously translated document is a reusable source, including its
         # rejected/unclear tracks. Never carry their old target text into a new render.
         track.pop("translated_text", None)
         track.pop("translation_status", None)
         track.pop("translation_outdated", None)
         track.pop("translation_dictionary_review", None)
+        if track.get("pivot_source_missing"):
+            track.pop("_translation_request", None)
+            track["translation_status"] = "missing-pivot-source"
+            continue
         language = track.get("language",args.source_language)
         if language == args.target_language:
             # A literal copy needs no inference or OCR-review approval. Keep
@@ -760,7 +767,7 @@ def _translate_track_group(args, document, path, model, model_path):
     result = copy.deepcopy(document)
     progress_label = f"Visual translation ({args.source_language}->{args.target_language})"
     result["stage"], result["target_language"] = "translated", args.target_language
-    eligible = [t for t in result["tracks"] if t["enabled"] and
+    eligible = [t for t in result["tracks"] if t["enabled"] and not t.get("pivot_source_missing") and not t.get("merge_hidden") and
                 (not getattr(args, "hide_text_for_review", False) or t["reviewed"] or
                  not set(t["review_reasons"]) & {"low-confidence", "ocr-ambiguity"})]
     if not eligible:
@@ -780,8 +787,16 @@ def _translate_track_group(args, document, path, model, model_path):
     cache = VisualCache(path.with_suffix(".translation-cache.jsonl"), identity, args.resume)
     backend = None
     unique = {normalized_text(t["text"]): None for t in eligible}
+    from .language_config import load_language_config, language_config_path, remembered_translation
+    movie_config = load_language_config(language_config_path(document), missing_ok=True)
+    remembered_blocks = 0
     missing = []
     for text in unique:
+        remembered = remembered_translation(document, text, args.source_language, args.target_language, config=movie_config)
+        if remembered is not None:
+            unique[text] = remembered
+            remembered_blocks += 1
+            continue
         key = digest({"text": text, "identity": identity})
         if key in cache.records:
             value = cache.records[key]
@@ -827,6 +842,7 @@ def _translate_track_group(args, document, path, model, model_path):
         for track in eligible:
             track["translated_text"] = unique[normalized_text(track["text"])]
         result["processing"]["translation"] = {"unique_blocks": len(unique), "reused_blocks": reused, "identity": identity,
+            "remembered_blocks": remembered_blocks,
             "retranslation": {"backend":model["backend"],"model_path":str(model_path.resolve()),
                               "source":args.source_language,"target":args.target_language,
                               "target_prefix":model.get("target_prefix",""),"device":args.translation_device,
@@ -1005,7 +1021,7 @@ def run_video_translation(args):
     if "render" in stages:
         ensure_packages({"av": ("av", "av>=11"), "Pillow": ("PIL", "Pillow>=11,<13")}, args.auto_install)
         from .visual_render import preflight_render
-        preflight_render(args, media, settings)
+        preflight_render(args, media, settings, document=document)
     if "ocr" in stages:
         args.active_command, args.active_device = "ocr", "cpu"
         document = analyze_video(args, media, ocr_path, model, model_path, settings, glossary)

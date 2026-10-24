@@ -65,6 +65,11 @@ def run_pipeline(args, parser) -> int:
             and ("mux" not in enabled or args.max_segments is not None)):
         print("Mux is disabled: the video will receive translated visual text and retain original audio. "
               "Translated narration will not be attached.", file=sys.stderr, flush=True)
+    if args.pronunciation_map is None and "prepare-speech" in enabled and args.input is not None:
+        from .language_config import default_language_config_path, load_language_config
+        candidate = default_language_config_path(args.input)
+        if candidate.is_file() and load_language_config(candidate).get("languages"):
+            args.pronunciation_map = candidate
     if args.pronunciation_map is None:
         enabled.discard("prepare-speech")
     if "validate-config" in enabled:

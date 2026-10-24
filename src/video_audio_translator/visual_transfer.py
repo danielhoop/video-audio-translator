@@ -62,6 +62,8 @@ def frame_regions(document, frame, *, tracks_by_id=None):
         if identifier not in tracks:
             continue
         track = tracks[identifier]
+        if track.get("merge_hidden"):
+            continue
         observation = next((item for item in track.get("observations", [])
                             if item.get("timestamp") == frame["timestamp"]), None)
         region = copy.deepcopy(track)
@@ -79,6 +81,8 @@ def frames_for_transfer(document):
     raw_by_time = defaultdict(dict)
     tracks = {track["id"]:track for track in document["tracks"]}
     for track in document["tracks"]:
+        if track.get("merged_from"):
+            continue  # Synthetic merges must not duplicate the raw OCR evidence.
         for observation in track.get("observations", []):
             timestamp = observation.get("timestamp")
             if track["id"] not in by_time[timestamp]:
@@ -517,7 +521,8 @@ def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matchi
             number += 1
         identifier = f"transfer-{number:06d}"
         target = copy.deepcopy(source)
-        for key in ("match_raw_text", "match_frame_name", "review_crop", "observations", "review_history", "automatic_discard"):
+        for key in ("match_raw_text", "match_frame_name", "review_crop", "observations", "review_history", "automatic_discard",
+                    "merged_from", "merged_into", "merge_hidden"):
             target.pop(key,None)
         target.update(id=identifier, start=start, end=end, raw_text="", review_image=frame.get("image"),
                       review_frame={"timestamp":start,"image":frame.get("image")},

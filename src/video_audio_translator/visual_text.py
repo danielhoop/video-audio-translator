@@ -255,7 +255,7 @@ def readable_colors(background, palette, minimum):
 
 
 def estimate_background(image, polygon, settings, *, pixels=None, polygons=None):
-    """Deterministic patches outside polygon corners, then inside if inconsistent."""
+    """Sample corners and border midpoints outside, then inside if inconsistent."""
     import numpy as np
 
     if pixels is None:
@@ -272,10 +272,11 @@ def estimate_background(image, polygon, settings, *, pixels=None, polygons=None)
     def patches(direction):
         results = []
         for points, center, offset, radius in regions:
-            for point in points:
+            midpoints = (points + np.roll(points, -1, axis=0)) / 2
+            for point in np.concatenate((points, midpoints)):
                 vector = point - center
                 vector /= max(1, np.linalg.norm(vector))
-                # Whole patch is outside, rather than straddling the polygon corner.
+                # Offset sampling patches away from the text boundary.
                 x, y = np.rint(point + direction * vector * (offset + radius)).astype(int)
                 x0, x1 = max(0, x-radius), min(image.width, x+radius+1)
                 y0, y1 = max(0, y-radius), min(image.height, y+radius+1)
@@ -300,7 +301,7 @@ def estimate_background(image, polygon, settings, *, pixels=None, polygons=None)
         return [int(v) for v in color], valid, spread
 
     color, flat, spread = summarize(patches(1))
-    method = "outside-corners"
+    method = "outside-border"
     if not flat:
         color, flat, spread = summarize(patches(-1))
         method = "inside-fallback"
