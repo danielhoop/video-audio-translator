@@ -5,6 +5,7 @@ import inspect
 import json
 import math
 import re
+from contextvars import ContextVar
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,65 @@ from typing import Any
 from .options import BackendOption, matches_type, validate_option_range
 
 
+_CONFIG_SOURCES = ContextVar("video_audio_translator_config_sources", default=None)
+
+
+def set_config_sources(global_path, project_path, precedence):
+    return _CONFIG_SOURCES.set((global_path, project_path, tuple(precedence)))
+
+
+def reset_config_sources(token):
+    _CONFIG_SOURCES.reset(token)
+
+
+def config_precedence():
+    sources = _CONFIG_SOURCES.get()
+    return sources[2] if sources else ("arguments", "metadata", "project", "global")
+
+
+def read_config_layers():
+    sources = _CONFIG_SOURCES.get()
+    if not sources:
+        return {"global": read_global_config(), "project": {}}
+    global_path, project_path, _ = sources
+    project = _read_config_file(project_path) if project_path else {}
+    return {"global": read_global_config(global_path), "project": project}
+
+
+def _merge_config(global_config, project_config):
+    merged = dict(global_config)
+    for key, value in project_config.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_config(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 def read_config(path: Path | None = None, *, strict: bool = False) -> dict:
+    sources = _CONFIG_SOURCES.get()
+    if sources:
+        global_path, project_path, precedence = sources
+        if path is None or (global_path is not None and Path(path).expanduser().resolve() == Path(global_path).expanduser().resolve()):
+            config = read_global_config(global_path, strict=strict)
+            if project_path:
+                project = _read_config_file(project_path, strict=strict)
+                if precedence.index("project") < precedence.index("global"):
+                    return _merge_config(config, project)
+                return _merge_config(project, config)
+            return config
+    return _read_config_file(path, strict=strict)
+
+
+def read_global_config(path: Path | None = None, *, strict: bool = False) -> dict:
+    """Read selected global config over packaged config so omitted entries inherit."""
+    config = _read_config_file(None, strict=strict)
+    if path is not None:
+        config = _merge_config(config, _read_config_file(path, strict=strict))
+    return config
+
+
+def _read_config_file(path: Path | None = None, *, strict: bool = False) -> dict:
     text = (path.expanduser().read_text(encoding="utf-8-sig") if path is not None else
             files("video_audio_translator").joinpath("config.json").read_text(encoding="utf-8"))
     def unique_object(pairs):

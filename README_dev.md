@@ -31,6 +31,11 @@ out of version control. Existing exclusions cover `models/`, `media/`, and
 
 ## Separate desktop launcher
 
+`gui_commands.form_actions` ranks settings for display independently of CLI parser
+order: files/ranges, languages/devices, common processing controls, specialized
+options, then backend/model/configuration/diagnostic controls. Command generation
+still uses `actions` in parser order; pipeline pages retain their stage assignments.
+
 `gui_settings.py` resolves the startup working directory in this order: explicit
 bootstrap argument, existing saved directory, startup cwd. Source dialogs use
 the current source's folder, otherwise working-directory `media/` if present,
@@ -392,8 +397,10 @@ segment's speaker/language; the initial fallback is the first affected original
 segment. Discard stale word/recognition details on reconstructed segments.
 Rebuild document.text and record correction provenance under processing.
 Default JSON destination is the input transcript itself (the SRT's JSON sibling
-unless --transcript overrides it). Shared tri-state overwrite approval is required
-before replacing it; --output can select a distinct destination.
+unless --transcript overrides it). When overwrite is unset and the resolved output
+equals that transcript, the command authorizes in-place replacement automatically.
+Explicit false still refuses replacement. A distinct destination retains shared
+tri-state overwrite approval; --output can select that destination.
 Stage normalized input SRT alongside the JSON publication, then replace the input
 SRT atomically after JSON publication. Each replacement is atomic; the pair is not
 a transaction. SRT normalization is authorized by the command itself; overwrite
@@ -432,9 +439,18 @@ when rendering compact segments; missing words means no word-based splitting.
 
 Packaged defaults live in
 [`src/video_audio_translator/config.json`](src/video_audio_translator/config.json)
-and are included as package data. `--config PATH` selects an alternate
+and are included as package data. `--global-config PATH` selects an alternate
 configuration. Relative directories resolve against cwd, including for alternate
 configs. Stage-specific model-path arguments override directories.
+
+All subcommands resolve configuration values in this order by default:
+explicit CLI arguments, command-owned input JSON metadata, optional partial
+`--project-config PATH`, then global configuration. `--config-precedence` accepts
+all four source names exactly once, separated by hyphens or commas. Missing values
+fall through per setting. A selected global config is overlaid on packaged config;
+project config is then layered against it according to the requested order. Input
+metadata defaults live only under `processing.command_defaults.<command>` unless a
+command has an established, explicitly mapped metadata contract.
 
 The same file contains all public CLI defaults under `defaults.<command>`.
 Use hyphenated keys matching the first CLI spelling, without `--`, such as
@@ -444,10 +460,10 @@ registered names, paths as strings, and repeatable argument arrays before settin
 defaults. Missing/invalid entries keep compiled defaults; explicit CLI values win.
 Required arguments become optional only when a valid configured value is present.
 In particular, target language defaults are allowed, but null/absent/invalid values
-keep the original requirement. --config is a bootstrap selector, not a recursively
+keep the original requirement. --global-config is a bootstrap selector, not a recursively
 configurable default. A selected config must still have valid JSON and structural
 backend/model declarations; fallback of a CLI default does not repair a broken
-adapter declaration. --config is available after every subcommand.
+adapter declaration. --global-config is available after every subcommand.
 
 Apply standalone command defaults first. `run` inherits their validated values
 through `RUN_DEFAULT_SOURCES` in cli_defaults.py: transcription controls come from
@@ -456,7 +472,7 @@ synthesize. Its defaults block contains only arguments unique to orchestration.
 Namespaced overrides (such as synthesis-device) inherit the corresponding stage
 value when unset. Shared setup/resume/overwrite settings remain specific to each
 stage unless explicitly overridden for run.
-This refactor uses only config.json and --config: no legacy filename or flag alias.
+This refactor uses only config.json and --global-config: no legacy filename or flag alias.
 
 `validate-config` performs strict configuration validation even though ordinary
 CLI parsing retains its documented fallback behavior for invalid defaults. It
@@ -556,6 +572,28 @@ files; PyTorch `.pt` and GGUF weights are incompatible with this adapter.
 
 ### Translation language pairs
 
+`translation_cleanup.py` implements the global/project `translation-cleanup`
+object with ordered `fixed` and `regex` search/replace arrays. Fixed matches are
+literal; regex uses Python `re.sub` including replacement backreferences. Validation
+requires nonempty searches/string replacements, compiles patterns and validates
+references without inference imports. Cleanup producing empty text is rejected.
+The packaged fixed example converts `&quot;` to `"`; regex examples convert
+`&lt; &lt;`/`&gt; &gt;` and variable-space forms to `«`/`»`;
+there is no blanket entity decoding or implicit whitespace normalization.
+
+Ordinary and multilingual translation checkpoints retain raw model responses.
+Cleanup runs once at export, so changing only cleanup rules can reuse the original
+inference checkpoint. Exported segments contain `translation_model_text` (original
+model response) and cleaned `text`; source/timing and embedded originals are untouched.
+`processing.translation_cleanup` records the effective rules. This processing-only
+configuration is separate from model identity; it does not invalidate raw caches.
+Visual caches similarly retain raw strings, with cleanup applied when assigning
+model-generated `translated_text`; copied targets/remembered user text are exempt.
+Visual tracks and review retranslation provenance retain `translation_model_text`.
+Speech-review Apply propagates the raw response in the sentence-correction audit
+and, for an entire translated segment, in that segment's backup field. Even an
+unchanged cleaned sentence can receive a new raw backup without rebuilding its SRT.
+
 Resolve a pair-specific override first, then the templates:
 
 ```json
@@ -597,7 +635,116 @@ The Marian adapter requires config/tokenizer files, source/target SentencePiece
 models, vocabulary, and PyTorch or safetensors weights. It loads with
 `local_files_only=True`. Current Transformers support is restricted to 4.x.
 
+The paragraph-versus-sentence Marian experiment, edge cases, complete local model
+outputs and conservative interval-mapping findings are documented in
+[Paragraph translation research](doc/research-paragraph-translation.md).
+The follow-up comparison of rare and numbered sentence separators is documented in
+[Sentence separator research](doc/research-sentence-separators.md). Both experiments
+use synthetic text and local model settings; neither changes the production
+translation strategy.
+
 ### Synthesis
+
+`number_harmonization.py` parses localized numeric tokens before verbalization,
+using canonical decimal strings and `Decimal` rather than floats. Global/project
+configuration follows the normal source precedence; movie language-config settings
+and reviewed overrides are merged last. The Russian and Ukrainian adapters render
+canonical values directly into words in one pass. Other frontends receive numeric
+text formatted with the configured target-language decimal separator. The resolved
+numeric settings participate in cache identity only for passages containing digits;
+there is no cache version change. Original JSON/SRT text is preserved.
+
+`prepare_passage_texts` prepares the complete selected input in memory before
+engine construction, cache reads, audio writers or generation. It batches all
+uncurated/curated passages separately to preserve the existing adapter contract.
+Previews retain the original prefix grouping and also prepare/check the remaining
+movie text. Explicit time ranges still bound the checked input. Backend setup and
+required model data files may be needed for frontend/character-map validation;
+preflight never constructs synthesis weights. Silero's `synthesize_prepared`
+consumes the checked text directly, as Piper already does.
+
+`synthesis_warnings.py` checks every final backend-prepared passage, including
+saved `synthesis_text`, explicit pronunciation overrides and cached passages.
+The per-model language boolean `requires_spoken_numbers` (default false; true for
+Silero ru and Piper uk) enables residual Unicode-digit diagnostics. Native numeral
+frontends remain exempt. `validate-config` validates this capability without
+optional inference imports. Diagnostic-only metadata is excluded from model and
+language clip-cache signatures to preserve existing audio-cache identities.
+Findings use code `UNSPOKEN_DIGITS` and include passage/source IDs/timestamps,
+tokens, original text and the final prepared sentence. An append-only UTF-8
+`<audio-stem>.warnings.log` is written before inference so findings survive later
+engine failures. Each dated check records its scope and clean/not-applicable
+status as well; existing log history is retained. Completed timing reports store
+`processing.warnings.synthesize`, the log path and complete-input/rendered passage
+counts under `speech_preparation_check`. `--stop-on-prep-error` defaults true in
+synthesize/run; the owner default is `defaults.synthesize.stop-on-prep-error`.
+Residual digits abort before inference/cache/audio work and are logged as errors.
+With explicit false they remain warnings: a final stderr summary follows all
+synthesis progress/overlap output and is repeated at pipeline completion.
+Backend validation failures/invalid text always abort and log `PREPARATION_ERROR`;
+false does not authorize silently discarding unsupported text. The flag is absent
+from audio-cache identity and routed to the main GUI's synthesis settings page.
+Log write failure is visible but does not discard successful audio/report outputs.
+
+The pronunciation review list also includes ambiguous numeric tokens, stored in
+`number_candidates` in the language config. Manual interpretations are persisted
+under `number-harmonization.overrides.<target>` as canonical strings; null overrides
+preserve original tokens. Numeric candidates never become pronunciation-map entries,
+preventing double interpretation of three-digit decimal fractions. Both application
+and movie settings are validated without loading optional inference libraries.
+
+Review candidates retain an ordered `contexts` array containing every occurrence's
+`start`/`end` timestamps, `segment_id`, character span, and source/translated sentences.
+Repeats inside one segment retain separate character spans. First-occurrence scalar
+fields remain available for older readers; re-identification replaces occurrence
+metadata while retaining user pronunciation, numeric interpretation and ignore
+decisions. The GUI defaults to context 1 and offers numbered context selection.
+
+`sentence_edits.py` plans confirmed language-aware corrections across sibling
+schema-1.0 transcripts, translation source references and embedded originals for
+the same media. Replacements preserve segment IDs/timing; source sentences spanning
+several original segments distribute replacement words proportionally over those
+segments. Changed text invalidates word timings, stored subtitle cues and prepared
+speech. Retained translations of changed source text receive `translation_outdated`.
+SRT regeneration tracks affected owners and overlapping cues, retaining unrelated
+subtitle text/formatting. Publication checks original bytes, backs up originals
+under `.speech-review-backups`, and atomically replaces individual files, rolling
+back its own writes on failure. This is not a filesystem-wide transaction.
+Declined propagation stores `contexts[].local_sentence_edits` with original/text
+provenance; re-identification preserves these local-only sentence corrections.
+Confirmed propagation also rechecks existing candidates with the shared pure
+detector against the updated target text before saving the review config. Absent
+entries are removed, surviving occurrences and first timestamps are refreshed,
+and review decisions are retained. Source-only mentions do not keep a target
+candidate alive. Candidate removal/reindexing preserves selection by kind/word
+identity and then visible neighbor order, including Save/automatic navigation and
+Translate again Apply. Failed persistence leaves the original review list intact;
+declined propagation keeps local-only context corrections and the unchanged file's
+candidate. New words are added only through explicit identification.
+
+`speech_review_translation.py` reuses the recorded backend/model/options/device,
+with configured translation defaults as fallback, in the existing serialized
+preview worker. The translator caches its engine by resolved model/settings/pair.
+Adapters may implement `translate_with_context(text, before=..., after=...)`;
+sentence-only adapters use the ordinary token-safe `source_pieces`/`translate_batch`
+path. Context is never concatenated into Marian input, avoiding neighboring output
+being mistaken for the selected sentence. Editable popup Apply authorizes immediate
+propagation; stale-source results are rejected. Model/dependency consent uses the
+worker's Tk-thread consent queue and never restarts the review window.
+
+`speech_review_preview.py` provides a serialized background worker, original-media
+streaming playback and a reusable TTS session. PyAV seeks to source-segment links
+and accounts for original range offsets and selected audio tracks; sounddevice
+receives mono sample buffers directly. Neither original playback nor TTS previews
+write audio files. The preview session shares `prepare_speech_text` with
+prepare-speech and builds the current language config in memory from unsaved review
+rows. Backend preparation and numeric overrides are applied before synthesis.
+The model identity excludes per-call voice/speed and review-text edits, retaining
+one loaded session until the model/device/backend configuration changes or the
+window closes. Worker context propagation preserves project configuration sources;
+queue-delivered consent and progress events keep Tk access on its owning thread.
+Optional playback dependencies are declared under `speech-review.dependencies`.
+Numeric rows include all tokens and a separate `accepted` review decision.
 
 `synthesize.default_models_by_language` selects a registry entry by normalized
 output language; `synthesize.default_model` is the fallback. Explicit CLI or
@@ -853,6 +1000,36 @@ at one unless memory use has been considered. No silent device fallback.
 
 ## Data contracts and output publication
 
+`stage_warnings.py` owns application warning provenance. Result documents use
+`processing.warnings.<stage>` arrays of records with stable content-derived `id`,
+`code`, `message` and optional source artifact/segment IDs, timestamps and evidence.
+The collector is scoped with ContextVar rather than parsing arbitrary engine stdout.
+Transcription review/removal, transliteration fallback, checkpoint cleanup,
+synthesis residual digits/drift/overlap, visual pivot review and narration overruns
+use the shared warning API. Fatal exceptions remain errors, not warning results.
+
+`warning_stage` wraps transcription, diarization, ordinary/multilingual translation,
+pronunciation/speech preparation, synthesis, visual processing and mux. It inherits
+the input JSON, narration report, visual metadata and pipeline chain, resets only
+the executing stage's bucket, and merges by stable ID. Shared findings from merged
+inputs appear once; differing contexts retain separate records. Embedded original
+transcripts retain their canonical warning groups. `processing.warnings` is the
+only supported warning format; there are no legacy-field or string-entry adapters.
+Explicit parent buckets, including empty arrays, override historical embedded
+groups so resolved findings cannot be resurrected by reading an original transcript.
+An existing unreviewed transliteration fallback is reassessed on each run rather
+than disappearing just because its Cyrillic value was cached.
+
+Normal publishers attach warnings before atomic JSON publication. Finalization
+also captures late cleanup/overlap warnings and updates only warning metadata,
+comparing original bytes before replacement to preserve concurrent external edits.
+Subtitles, audio and source text are untouched. The pipeline forwards the merged
+in-memory map between stages and emits a final grouped summary after all engine
+output; standalone entry points emit their own final summary. Summaries and full
+records append to output-adjacent `.warnings.log` files. Existing visual render
+reports receive metadata; media-only mux creates no synthetic result JSON.
+Warning metadata stays outside audio-cache/model identity.
+
 Canonical artifacts are UTF-8 JSON, schema version `1.0`; SRT is a review/export
 format. Timestamps are seconds from the start of the decoded audio stream.
 Generated final JSON documents and reports use compact separators with no pretty
@@ -1086,6 +1263,13 @@ preserved in translated JSON, and copied into the synthesis report. Standalone
 mux reads the report beside the M4A; explicit --audio-stream overrides metadata,
 otherwise fall back to 0 if absent. Validate report task, audio/media paths and
 track type/range; mismatched paths require an explicit override after moving files.
+Standalone mux resolves language from `--language`/configured defaults, then the
+adjacent synthesis report's `language`, then legacy English fallback when absent.
+The shipped `defaults.mux.language` is null. Validate inferred report task/audio
+path; use one resolved language for filenames, stream metadata, visual JSON checks
+and ranged mux recursion. An explicit audio-track override does not disable language
+inference. A rendered/renamed video still needs an explicit replacement track when
+its path differs from the synthesis source; language inference checks the audio path.
 Pipeline mux also reads metadata when no track override was explicitly supplied,
 so skipped stages can reuse narration from a nonzero original track. Separate
 music/narration tracks are preserved as alternatives, not mixed for simultaneous
@@ -1166,13 +1350,15 @@ resumed percentages are excluded from the current-run processing rate. Each
 translation language pair has its own timer. Wall-clock elapsed time is distinct
 from the audio/video timeline. Downloads count bytes, muxing uses retained stream
 and replacement audio time ranges, synthesis counts passages and pipeline updates
-count completed stages. Existing output throttling remains in place.
+count completed stages. Percentage updates print only when the completed integer
+percentage increases, per operation/language pair/file, including cached work.
+Unknown totals print one unknown-progress line and then completion.
 
 `visual_progress.py` reports OCR/rendering progress using elapsed picture time,
 not frame counts (which can be unreliable with variable frame rates). OCR prefers
 video stream duration, then frame/rate metadata or container duration, bounded by
-the preview limit. Missing duration yields unknown percentage/ETA updates. Video updates
-are throttled to five seconds and increasing integer percentages, capped at 99%
+the preview limit. Missing duration yields one unknown percentage/ETA update. Video updates
+require increasing integer percentages, capped at 99%
 until explicit completion; rendering completes after encoding/muxing/publication.
 Translation reports unique-block percentages and initializes from reused blocks,
 including a visible 100% when all translations are cached.
@@ -1243,6 +1429,8 @@ truncate accepted tracks. `0` disables the filter. Aggregate
 different cutoff can reuse inference. Existing final JSON is not filtered by a
 skipped OCR stage. Content-hashed crop names and explicit `review_crop` /
 `review_image` fields make references direct and preserve old crops when IDs shift.
+Image references store filenames only; `processing.review_directory` stores their
+shared root directory once. Review and thumbnail loading resolve images from that root.
 Each OCR track also records `review_frame` with the sample timestamp, source PTS,
 time base and context image path. The GUI shows a sortable Frame column, so tracks
 from the same analyzed sample can be selected together and rejected in one batch.
@@ -1432,11 +1620,17 @@ delays close/file switching. Moving to another dirty editor preserves its unsave
 text. Missing translation dependencies never read terminal input from
 the worker; only explicit review auto-install authorizes package installation.
 
-The Configuration gear dialog saves an optional absolute font file path under
+The Configuration gear dialog saves an optional configured font name or absolute file path under
 `processing.visual_review.target_font` through the same ordered save queue.
 Blank restores application/automatic font selection. Preview requests snapshot the
 saved font; export resolves explicit `--font`, then saved font, then application
 font/default candidates. Font selection is validated with Pillow before saving.
+The `models.fonts` registry maps case-insensitive family names to `path` and an
+optional HTTPS `url`. Paths resolve against cwd. Downloads reuse `ensure_model`
+and its staged publication, missing/empty-file checks and consent controls;
+`validate-config` validates registry structure without downloading or loading Pillow.
+Review metadata retains canonical names, while render reports record resolved files.
+GUI downloads run on a worker after confirmation; previews only use local fonts.
 The Review thresholds for this JSON section stores validated 0–100 decimal percentages in
 processing.visual_review.thresholds: ocr_confidence_percent, source_coverage_percent,
 translation_coverage_percent and numeric_skip_percent. Per-document values override
@@ -1961,6 +2155,16 @@ Validation checks span ordering, finiteness and video bounds. Preview and export
 both use the same intervals, including gaps; export reports list effective spans.
 `frame_index` uses a timeline event sweep to make ordinary frame search,
 selected-frame filtering and rendering agree. Cache signatures include spans.
+
+Per-track `hidden_spans` stores ordered, finite, bounded `{start, end}` visibility
+exclusions separately from `display_spans`. `display_spans()` subtracts these for
+preview/export and frame character counts; review membership explicitly requests
+`include_hidden=True`, retaining hidden occurrences for restoration. The checkbox
+uses the displayed sample's timestamp through the next sample, capped by the
+configured sampling interval and video duration. Changes use the ordered save
+queue and one undo entry without family propagation or changing `enabled`, text,
+translation, timing or OCR evidence. Unhiding subtracts only that sample window
+from the exclusions. These frame-local exclusions are not text-transfer fields.
 
 For the matching modes, selected-frame copying freezes the focused source regions
 and rectangle matching settings, then applies the chosen `MODES` transfer mode to

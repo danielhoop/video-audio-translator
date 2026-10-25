@@ -50,6 +50,10 @@ class ReviewTranslations:
                     self.reported.add(key)
             else:
                 result.update(translated_text=translated, translation_status="translated")
+                if 'translation_model_text' in provenance:
+                    result['translation_model_text'] = provenance['translation_model_text']
+                else:
+                    result.pop('translation_model_text', None)
                 result.pop("translation_outdated", None)
                 result.pop("review_translation_error", None)
                 result.pop("translation_dictionary_review", None)

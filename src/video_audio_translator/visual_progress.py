@@ -28,18 +28,20 @@ class VideoProgress:
         self.label = label
         self.duration = duration if duration is not None and math.isfinite(duration) and duration > 0 else None
         self.last_percent = -1
-        self.last_report = -math.inf
+        self.reported_unknown = False
         self.started = time.monotonic()
 
     def update(self, elapsed, detail, *, complete=False):
         now = time.monotonic()
         elapsed = max(0.0, elapsed)
         percent = 100 if complete else min(99, int(elapsed * 100 / self.duration)) if self.duration else None
-        if not complete:
-            if now-self.last_report < 5 or (percent is not None and percent <= self.last_percent):
-                return
+        if percent is not None and percent <= self.last_percent:
+            return
+        if percent is None and self.reported_unknown:
+            return
         if percent is None:
             status = f"{elapsed:.1f}s | duration unknown"
+            self.reported_unknown = True
         else:
             if not complete:
                 percent = max(self.last_percent, percent)
@@ -47,4 +49,3 @@ class VideoProgress:
             status = timeline
             self.last_percent = percent
         print(format_progress(percent, now-self.started, self.label, f"{status} | {detail}"), file=sys.stderr, flush=True)
-        self.last_report = now

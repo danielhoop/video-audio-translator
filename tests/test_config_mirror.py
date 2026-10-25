@@ -17,6 +17,19 @@ from video_audio_translator.config_mirror import mirror_settings, run_mirror_con
 from video_audio_translator.visual_review import ReviewSession
 
 
+class TransliterationMirrorTests(unittest.TestCase):
+    def test_transliteration_maps_mirror_both_directions(self):
+        movie = {"schema_version": "1.0", "languages": {}, "transliteration_maps": [
+            {"source": ["de"], "target": ["ru"], "map": {"H": "h"}}]}
+        app = read_config()
+        app["transliteration_maps"] = [
+            {"source": ["de"], "target": ["ru"], "map": {"H": "Х"}}]
+        result, paths = mirror_settings(movie, app)
+        self.assertEqual(result["transliteration_maps"][0]["map"]["H"], "h")
+        result, paths = mirror_settings(app, movie)
+        self.assertEqual(result["transliteration_maps"][0]["map"]["H"], "Х")
+
+
 class ConfigMirrorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

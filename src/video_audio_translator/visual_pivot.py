@@ -75,10 +75,11 @@ def select_translation_source(document, language):
         "source_language": original, "pivot_language": language, "source_field": field,
         "missing_translation_tracks": missing, "unreviewed_translation_tracks": unreviewed}
     if missing or unreviewed:
-        print(f"Warning: Visual pivot continuing with review candidates: {len(unreviewed)} included regions "
+        from .stage_warnings import warn
+        warn('VISUAL_PIVOT_REVIEW', f"Visual pivot continuing with review candidates: {len(unreviewed)} included regions "
               f"use saved {language} translations marked outdated/pending; {len(missing)} included regions "
               f"have no {language} translation and will retain original video text (no target overlay).",
-              file=sys.stderr)
+             unreviewed_tracks=unreviewed, missing_translation_tracks=missing)
     # Historical translation model settings must never service new review edits.
     result["processing"].pop("translation", None)
     return result
@@ -187,6 +188,8 @@ def run_mirror_back(args):
     overwrite = check_outputs((output,), source, None, args.overwrite)
     if output.read_bytes() != fingerprint:
         raise ValueError("Mirror-back destination changed while preparing the update; retry after saving/closing review.")
-    save_json(output, result, overwrite)
+    from .stage_warnings import attach_warnings
+    save_json(output, attach_warnings(result), overwrite)
+    args.result_translation_json = output
     print(f"Mirrored visual text: {output}")
     return 0

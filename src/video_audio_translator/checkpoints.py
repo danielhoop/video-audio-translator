@@ -90,8 +90,8 @@ class _CheckpointJournal:
         try:
             self.flush(force=True)
         except Exception as error:
-            print(f"Warning: could not save the latest pending checkpoint records: {error}",
-                  file=sys.stderr, flush=True)
+            from .stage_warnings import warn
+            warn('CHECKPOINT_SAVE_FAILED', f"Could not save the latest pending checkpoint records: {error}")
 
     def finish(self) -> None:
         self.flush(force=True)

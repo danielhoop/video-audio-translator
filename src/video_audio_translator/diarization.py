@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .diarization_runtime import ensure_runtime
 from .models import ensure_model, model_config, model_filenames
+from .stage_warnings import warning_stage
 from .output import check_outputs, output_paths, write_outputs
 from .gpu_errors import gpu_call
 
@@ -216,6 +217,7 @@ def annotate_transcript(document: dict, audio, args, folder: Path) -> dict:
     return result
 
 
+@warning_stage('diarize')
 def run_diarization(args) -> int:
     from .media import decode_audio
     from .translation import load_transcript

@@ -180,19 +180,24 @@ def download_model(task: str, destination: Path | None = None,
                 if "text/html" in response.headers.get("Content-Type", "").lower():
                     raise ValueError(f"Server returned an HTML page instead of model file {name}.")
                 received = 0
-                download_started = last_report = time.monotonic()
+                download_started = time.monotonic()
+                last_percent = 0
+                reported_unknown = False
                 with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.",
                                                  suffix=".download", delete=False) as handle:
                     temporary = Path(handle.name)
                     while chunk := response.read(1024 * 1024):
                         handle.write(chunk)
                         received += len(chunk)
-                        if time.monotonic() - last_report >= 5:
-                            percent = min(99, received*100/total) if total else None
+                        percent = min(99, received*100//total) if total else None
+                        if (percent is not None and percent > last_percent) or (percent is None and not reported_unknown):
                             print(format_progress(percent, time.monotonic()-download_started, "Download",
                                   f"{name}: {received / 1024**2:.1f} MiB"),
                                   file=sys.stderr, flush=True)
-                            last_report = time.monotonic()
+                            if percent is None:
+                                reported_unknown = True
+                            else:
+                                last_percent = percent
                 if not received or (total and total != received):
                     raise ValueError(f"Incomplete download for {name}: received {received} of {total} bytes.")
             if overwrite or replace_empty:

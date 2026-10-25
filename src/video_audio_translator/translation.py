@@ -11,6 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import __version__
+from .stage_warnings import warning_stage, warn, inherit_warnings
 from .progress import format_progress
 from .backend_registry import backend_class
 from .options import describe_type, parse_options
@@ -53,6 +54,7 @@ def load_transcript(path: Path) -> dict:
         if start < previous_start or start < 0 or end < start:
             raise ValueError(f"Source segments must have valid chronological timing: {identifier}.")
         previous_start = start
+    inherit_warnings(document)
     return document
 
 
@@ -149,6 +151,7 @@ def translation_units(segments: list[dict], backend, source_language: str | None
     return units
 
 
+@warning_stage('translate')
 def run_translation(args) -> int:
     if args.device not in ("cpu", "cuda"):
         raise ValueError("Translation supports --device cpu or --device cuda.")
@@ -160,6 +163,8 @@ def run_translation(args) -> int:
     if not args.target_language:
         raise ValueError("--target-language is required. Specify an output language, for example --target-language en.")
     input_path = args.input.expanduser().resolve()
+    from .translation_cleanup import TranslationCleanup
+    cleanup = TranslationCleanup.from_config(args.config_path)
     document = load_transcript(input_path)
     from .time_range import select_document
 
@@ -254,6 +259,9 @@ def run_translation(args) -> int:
               "Rerun the same translation command to resume. In run, skip earlier completed stages.",
               file=sys.stderr, flush=True)
         raise
+    # Checkpoints retain raw model text. Apply current cleanup once on export,
+    # including resumed units, without invalidating inference checkpoints.
+    translated = cleanup.segments(translated)
     output = {
         "schema_version": "1.0", "created_at": datetime.now(timezone.utc).isoformat(),
         "language": target_language, "source_language": source_language,
@@ -261,6 +269,7 @@ def run_translation(args) -> int:
         "source": document.get("source"), "speakers": document.get("speakers", []),
         "original_transcription": document,
         "processing": {
+            "translation_cleanup": cleanup.configuration,
             "task": "translate", "backend": adapter.name, "device": args.device,
             "backend_configuration": adapter.configuration,
             "gpu": getattr(args, "gpu_info", None),
@@ -282,7 +291,7 @@ def run_translation(args) -> int:
     try:
         checkpoint_path.unlink()
     except OSError as error:
-        print(f"Warning: outputs were saved, but checkpoint cleanup failed: {error}", file=sys.stderr)
+        warn('CHECKPOINT_CLEANUP_FAILED', f"Outputs were saved, but checkpoint cleanup failed: {error}")
     if args.device == "cuda" and adapter.configuration.get("runtime") == "pytorch":
         # Release PyTorch's cached VRAM before a subsequent ONNX synthesis stage.
         del backend

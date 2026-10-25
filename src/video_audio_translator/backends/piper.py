@@ -10,6 +10,9 @@ from ..piper_text import prepare_text, pronunciation_overrides, validate_profile
 
 
 class PiperBackend:
+    harmonizes_numbers = True
+    number_settings = None
+    number_language = "uk"
     sample_rate = 22050
     options = {}  # Typed native settings and defaults are declared in config.json.
 
@@ -46,15 +49,17 @@ class PiperBackend:
         native = configured_model_file(directory, cls.model_configuration)
         config = json.loads(Path(str(native) + ".json").read_text(encoding="utf-8"))
         if config.get("phoneme_type", "espeak") != "text":
-            if pronunciations_applied:
-                return list(texts)
-            return [pronunciation_overrides(text, settings.get("pronunciation_overrides", {})) for text in texts]
+            from ..number_harmonization import harmonize_numbers
+            return [harmonize_numbers(text if pronunciations_applied else pronunciation_overrides(
+                        text, settings.get("pronunciation_overrides", {})), cls.number_language, cls.number_settings)
+                    for text in texts]
         prepared, spelled = [], set()
         for index, text in enumerate(texts, 1):
             try:
                 result, tokens = prepare_text(text, cls.model_configuration.get("text_normalization"),
                                               config["phoneme_id_map"], settings.get("pronunciation_overrides"),
-                                              pronunciations_applied=pronunciations_applied)
+                                              pronunciations_applied=pronunciations_applied,
+                                              number_settings=cls.number_settings)
             except ValueError as error:
                 raise ValueError(f"Piper passage {index}: {error}") from error
             prepared.append(result)
@@ -104,7 +109,8 @@ class PiperBackend:
     def synthesize(self, text: str, *, voice: str | None = None, speed: float | None = None):
         if self.engine.config.phoneme_type.value == "text":
             text, _ = prepare_text(text, self.model_configuration.get("text_normalization"),
-                                   self.engine.config.phoneme_id_map, self.pronunciations)
+                                   self.engine.config.phoneme_id_map, self.pronunciations,
+                                   number_settings=self.number_settings)
         else:
             text = pronunciation_overrides(text, self.pronunciations)
         return self.synthesize_prepared(text, voice=voice, speed=speed)

@@ -21,7 +21,7 @@ class FrameThumbnailTests(unittest.TestCase):
                 processing = {} if mode is None else {"ocr_save_review_frames": mode}
                 session = SimpleNamespace(path=Path("review.json"), review_directory=Path("review"),
                                           document={"source": {"path": "video.mp4"}, "processing": processing})
-                frame = {"name": "child.jpg", "image": "review/child.jpg", "timestamp": 2}
+                frame = {"name": "child.jpg", "image": "child.jpg", "timestamp": 2}
                 disk = MagicMock()
                 disk.__enter__.return_value = Image.new("RGB", (90, 55), "red")
                 container = MagicMock()
@@ -38,6 +38,7 @@ class FrameThumbnailTests(unittest.TestCase):
                 if mode in ("all", None):
                     self.assertEqual(image.getpixel((0, 0)), (255, 0, 0))
                     disk_open.assert_called_once()
+                    self.assertEqual(disk_open.call_args.args[0], Path('review/child.jpg'))
                     video_open.assert_not_called()
                 else:
                     self.assertEqual(image.getpixel((0, 0)), (0, 0, 255))
@@ -54,7 +55,7 @@ class FrameThumbnailTests(unittest.TestCase):
         session = SimpleNamespace(path=Path("review.json"), review_directory=Path("review"),
                                   document={"source": {"path": "video.mp4"},
                                             "processing": {"ocr_save_review_frames": "all"}})
-        frame = {"name": "child.jpg", "image": "review/child.jpg", "timestamp": 2}
+        frame = {"name": "child.jpg", "image": "child.jpg", "timestamp": 2}
         container = MagicMock()
         container.__enter__.return_value = container
         container.streams.video = [SimpleNamespace(time_base=1)]

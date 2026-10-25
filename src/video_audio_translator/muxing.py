@@ -9,6 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .models import normalize_language
+from .stage_warnings import warning_stage, warn
 from .synthesis import publish, temporary_path
 from .output import check_outputs
 from .visual_progress import VideoProgress
@@ -111,18 +112,43 @@ def narration_range_start(audio_path):
     return float(value)
 
 
+def narration_language(args, audio_path):
+    """Use the narration's saved language unless the caller overrides it."""
+    if getattr(args, "language", None) is not None:
+        return normalize_language(args.language)
+    report_path = audio_path.with_suffix(".json")
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(report, dict) or report.get("task") != "synthesize":
+            raise ValueError(f"Expected a synthesis report at {report_path}. "
+                             "Specify --language explicitly to set the narration language.")
+        recorded_audio = report.get("audio_path")
+        if (recorded_audio and Path(recorded_audio).expanduser().resolve() != audio_path
+                and getattr(args, "audio_stream", None) is None):
+            raise ValueError(f"Synthesis report audio path does not match the supplied narration: {report_path}. "
+                             "Specify --audio-stream or --language explicitly if the file has moved.")
+        language = report.get("language")
+        if language is not None:
+            if not isinstance(language, str):
+                raise ValueError(f"Invalid narration language in {report_path}; specify --language explicitly.")
+            return normalize_language(language)
+    return "en"
+
+
+@warning_stage('mux')
 def run_mux(args) -> int:
     import av
 
     video_path = args.input.expanduser().resolve()
     audio_path = args.audio.expanduser().resolve()
-    language = normalize_language(args.language)
-    output_path = video_output_path(video_path, audio_path.parent, language, args.output)
     for path in (video_path, audio_path):
         if not path.is_file():
             raise ValueError(f"Input file not found: {path}")
     if video_path == audio_path:
         raise ValueError("The original video and replacement audio must be different files.")
+    language = narration_language(args, audio_path)
+    args.language = language  # Preserve the resolved language through ranged mux recursion.
+    output_path = video_output_path(video_path, audio_path.parent, language, args.output)
     from .time_range import has_range
 
     if has_range(args) and (args.output is None or getattr(args, "default_output", False)):
@@ -168,8 +194,8 @@ def run_mux(args) -> int:
             if video_ends and narration.duration is not None and narration.time_base is not None:
                 overrun = origin + narration_start + narration.duration * narration.time_base - max(video_ends)
                 if overrun > 0.1:
-                    print(f"Warning: narration extends {float(overrun):.1f}s past the picture. "
-                          "All audio is preserved; the video is not extended.", file=sys.stderr, flush=True)
+                    warn('NARRATION_PAST_PICTURE', f"Narration extends {float(overrun):.1f}s past the picture. "
+                         "All audio is preserved; the video is not extended.", overrun_seconds=float(overrun))
             with av.open(str(temporary), mode="w", format="mp4", options={"movflags": "+faststart"}) as output:
                 output.metadata.update(video.metadata)
                 original_mapping = {}

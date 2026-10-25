@@ -5,9 +5,6 @@ import unicodedata
 from decimal import Decimal, InvalidOperation
 
 
-NUMBER = r"-?[0-9]+(?:[.,][0-9]+)?"
-
-
 def validate_replacements(values: dict, label: str, *, allow_empty: bool = False) -> None:
     if (not isinstance(values, dict)
             or any(not isinstance(key, str) or not key.strip() or not isinstance(value, str)
@@ -56,7 +53,7 @@ def number_words(token: str) -> str:
 
 
 def prepare_text(text: str, profile: dict | None, alphabet, overrides: dict | None = None,
-                 *, pronunciations_applied: bool = False) -> tuple[str, set[str]]:
+                 *, pronunciations_applied: bool = False, number_settings=None) -> tuple[str, set[str]]:
     """Return synthesis-only text and Latin tokens that were spelled out."""
     base = profile.get("pronunciation_overrides", {}) if profile else {}
     validate_replacements(overrides or {}, "pronunciation_overrides")
@@ -64,11 +61,30 @@ def prepare_text(text: str, profile: dict | None, alphabet, overrides: dict | No
     merged = {key.casefold(): (key, value) for key, value in base.items()}
     merged.update({key.casefold(): (key, value) for key, value in (overrides or {}).items()})
     replacements = dict(merged.values())
-    prepared = unicodedata.normalize("NFKC", text)
+    prepared = text
     if not pronunciations_applied:
         prepared = pronunciation_overrides(prepared, replacements)
     spelled = set()
     if profile:
+        from .number_harmonization import harmonize_numbers
+
+        def speak_number(canonical, is_percent):
+            spoken = number_words(canonical)
+            if not is_percent:
+                return " " + spoken + " "
+            value = abs(Decimal(canonical))
+            if value != value.to_integral_value():
+                suffix = "відсотка"
+            else:
+                last = int(value % 100)
+                suffix = ("відсотків" if 11 <= last <= 14 else
+                          "відсоток" if last % 10 == 1 else
+                          "відсотки" if last % 10 in (2, 3, 4) else "відсотків")
+            return spoken + " " + suffix
+
+        prepared = re.sub(r"(?<=[0-9])[-–—](?=[0-9])", " — ", prepared)
+        prepared = harmonize_numbers(prepared, "uk", number_settings, render=speak_number)
+        prepared = unicodedata.normalize("NFKC", prepared)
         # The native text frontend only decomposes Unicode. This model's map
         # contains lowercase Ukrainian letters, punctuation and accent marks.
         prepared = prepared.lower()
@@ -91,26 +107,7 @@ def prepare_text(text: str, profile: dict | None, alphabet, overrides: dict | No
             return " " + " ".join(profile["latin_letter_names"][letter] for letter in token) + " "
 
         prepared = re.sub(r"[a-z]+", spell, prepared)
-        # Recognize grouped thousands and numeric ranges before matching signs.
-        prepared = re.sub(r"(?<![0-9])[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+(?![0-9])",
-                          lambda match: re.sub(r"\s", "", match.group()), prepared)
-        prepared = re.sub(r"(?<=[0-9])[-–—](?=[0-9])", " — ", prepared)
-
-        def percent(match):
-            token = match.group(1)
-            value = abs(Decimal(token.replace(",", ".")))
-            if value != value.to_integral_value():
-                suffix = "відсотка"
-            else:
-                last = int(value % 100)
-                suffix = ("відсотків" if 11 <= last <= 14 else
-                          "відсоток" if last % 10 == 1 else
-                          "відсотки" if last % 10 in (2, 3, 4) else "відсотків")
-            return number_words(token) + " " + suffix
-
-        prepared = re.sub(r"(" + NUMBER + r")\s*%", percent, prepared)
-        prepared = re.sub(NUMBER, lambda match: " " + number_words(match.group()) + " ", prepared)
-    prepared = unicodedata.normalize("NFD", re.sub(r"\s+", " ", prepared).strip())
+    prepared = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", re.sub(r"\s+", " ", prepared).strip()))
     unknown = sorted(set(prepared) - set(alphabet))
     if unknown:
         details = ", ".join(f"{char!r} (U+{ord(char):04X})" for char in unknown)

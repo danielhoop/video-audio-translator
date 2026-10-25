@@ -139,7 +139,8 @@ def frame_index(document):
         entry.update(record)
         entry["track_ids"] = tracks_by_time.get(record["timestamp"], entry["track_ids"])
     from .visual_timeline import timeline_membership
-    timeline_membership(list(frames.values()), document["tracks"])
+    # Hidden occurrences remain editable/restorable in review.
+    timeline_membership(list(frames.values()), document["tracks"], include_hidden=True)
     return sorted(frames.values(), key=lambda item: (item["timestamp"], item["name"]))
 
 
@@ -148,6 +149,7 @@ class ReviewSession:
         from .video_translation import validate_visual
 
         self.path = Path(path).expanduser().resolve()
+        self.config_path = config_path
         raw = self.path.read_bytes()
         def reject_constant(value):
             raise ValueError(f"Nonfinite JSON number: {value}")
@@ -192,6 +194,37 @@ class ReviewSession:
         working, previous, identifiers = split_region(self.document, identifier)
         self.commit_frame_transfer(working, previous, propagate=False)
         return identifiers
+
+    def set_hidden_in_frame(self, identifier, name, hidden):
+        from .visual_timeline import frame_window, merge_spans, stored_spans, subtract_spans
+        frames = frame_index(self.document)
+        frame = next((frame for frame in frames if frame["name"] == name), None)
+        if frame is None or identifier not in frame["track_ids"]:
+            raise ValueError("Select a frame containing this text before changing its visibility.")
+        window = frame_window(self.document, frames, name)
+        if window[1] <= window[0]:
+            raise ValueError("This sample has no display interval.")
+        previous = copy.deepcopy(self.track(identifier))
+        spans = [(span["start"], span["end"]) for span in previous.get("hidden_spans", [])]
+        spans = merge_spans([*spans, window]) if hidden else subtract_spans(spans, [window])
+        working = dict(self.document, tracks=[copy.deepcopy(track) if track["id"] == identifier else track
+                                             for track in self.document["tracks"]])
+        working.pop("frame_text_lengths", None)
+        track = next(track for track in working["tracks"] if track["id"] == identifier)
+        if spans:
+            track["hidden_spans"] = stored_spans(spans)
+        else:
+            track.pop("hidden_spans", None)
+        if track == previous:
+            return
+        track.setdefault("review_history", []).append({
+            "action": "hide-in-frame" if hidden else "show-in-frame", "frame": name,
+            "start": window[0], "end": window[1], "time": datetime.now(timezone.utc).isoformat()})
+        from .video_translation import validate_visual
+        validate_visual(working)
+        from .visual_frame_text import update_frame_text_lengths
+        working = update_frame_text_lengths(working)
+        self.commit_frame_transfer(working, {identifier: previous}, propagate=False)
 
     def _commit(self):
         if self.save_queue is not None:
@@ -560,7 +593,7 @@ class ReviewSession:
         values = {**review_thresholds(self.document), **validate_thresholds(values)}
         if target_font is not None:
             from .visual_review_settings import validate_target_font
-            target_font = validate_target_font(target_font)
+            target_font = validate_target_font(target_font, config_path=getattr(self, "config_path", None))
         if merge_overlap is not None:
             from .visual_review_settings import validate_merge_overlap
             merge_overlap = validate_merge_overlap(merge_overlap)
@@ -607,6 +640,8 @@ class ReviewSession:
         propagated = []
         try:
             track.update(text=source_text.strip(),language=language,translated_text=translated_text.strip(),translation_status="translated")
+            if 'translation_model_text' in provenance:
+                track['translation_model_text'] = provenance['translation_model_text']
             track.pop("translation_outdated", None)
             track.setdefault("review_history",[]).append({"action":"retranslate","time":datetime.now(timezone.utc).isoformat(),
                 "previous_text":previous["text"],"previous_translation":previous.get("translated_text"),
@@ -798,7 +833,7 @@ class ReviewSession:
         return len(previous)
 
     def decide_editors(self, identifier, action, source, translation, language, auto_translate=False,
-                       translation_edited=None):
+                       translation_edited=None, translation_provenance=None):
         """Save both editor values in one publication and one undo entry."""
         previous = copy.deepcopy(self.track(identifier))
         source_changed = (source.strip() != previous["text"] or
@@ -817,6 +852,8 @@ class ReviewSession:
                 if translation.strip() and (target_changed or not source_changed):
                     self._apply_decision(identifier, action, translation, "translated_text")
                     track = self.track(identifier)
+                    if translation_provenance and isinstance(translation_provenance.get('translation_model_text'), str):
+                        track['translation_model_text'] = translation_provenance['translation_model_text']
                     track["translation_status"] = "reviewed"
                     track.pop("translation_outdated", None)
                 elif auto_translate:
@@ -914,6 +951,8 @@ class ReviewSession:
         current = copy.deepcopy(self.document["tracks"]) if self.save_queue is None else None
         track_entries = [(identifier, saved) for identifier, saved in previous
                          if identifier != "__visual_review_processing__"]
+        visibility_changed = any("hidden_spans" in self.track(identifier) or (saved and "hidden_spans" in saved)
+                                 for identifier, saved in track_entries)
         metadata_entry = next((saved for identifier, saved in previous
                                if identifier == "__visual_review_processing__"), None)
         self._begin_edit(identifier for identifier, _ in track_entries)
@@ -931,7 +970,7 @@ class ReviewSession:
                 track = self.track(identifier)
                 track.clear()
                 track.update(saved)
-        if any(saved and (saved.get("merged_from") or "merge_hidden" in saved) for _, saved in track_entries):
+        if visibility_changed or any(saved and (saved.get("merged_from") or "merge_hidden" in saved) for _, saved in track_entries):
             from .visual_frame_text import update_frame_text_lengths
             self.document = update_frame_text_lengths(self.document)
         try:
@@ -950,10 +989,9 @@ class ReviewSession:
         from .visual_review_frames import review_frame_mode
         def resolve(value, fallback):
             if value:
-                path = Path(value)
-                for candidate in (self.review_directory/str(value).replace("\\", "/").rsplit("/",1)[-1], path, self.path.parent/path):
-                    if candidate.is_file():
-                        return candidate
+                path = self.review_directory / value
+                if path.is_file():
+                    return path
             return fallback if fallback.is_file() else None
 
         crop = resolve(track.get("review_crop"), self.review_directory/f"{track['id']}.png")
@@ -1243,6 +1281,7 @@ class ReviewWindow:
         self.auto_merge_cancel_line = ttk.Frame(right)
         ttk.Button(self.auto_merge_cancel_line, text="Cancel merge", command=self.auto_merge.cancel).pack(side="right")
         self.included_var = tk.BooleanVar(value=False)
+        self.hidden_in_frame_var = tk.BooleanVar(value=False)
         editors = ttk.Frame(right)
         self.editor_container = editors
         editors.pack(fill="both", expand=True, pady=(5, 0))
@@ -1303,6 +1342,10 @@ class ReviewWindow:
                                         command=self.toggle_done, state="disabled")
         self.done_box.pack(side="left", padx=(0, 8))
         self.included_box.pack(side="left", padx=(0, 8))
+        self.hidden_in_frame_box = ttk.Checkbutton(
+            review_flags, text="Hidden in this frame", variable=self.hidden_in_frame_var,
+            command=self.toggle_hidden_in_frame, state="disabled")
+        self.hidden_in_frame_box.pack(side="left", padx=(0, 8))
         ttk.Button(edit_actions, text="Undo last save", command=self.undo).pack(side="left")
         self.discard_button = ttk.Button(edit_actions, text="Discard edits", command=self.show_current)
         self.discard_button.pack(side="left", padx=(4, 0))
@@ -1382,6 +1425,35 @@ class ReviewWindow:
         if dirty:
             self.refresh_coverage_cells()
         self.status.set(f"{'Include' if included else 'Exclude'} change for {identifier} will save when you leave this text.")
+
+    def update_hidden_in_frame(self, name=None):
+        if not hasattr(self, "hidden_in_frame_box"):
+            return
+        from .visual_timeline import hidden_at
+        frame = next((frame for frame in getattr(self, "_search_frames", []) if frame["name"] == name), None)
+        available = bool(self.session and self.identifier and frame and self.identifier in frame["track_ids"])
+        self.hidden_in_frame_box.configure(state="normal" if available else "disabled")
+        self.hidden_in_frame_var.set(bool(available and hidden_at(self.session.track(self.identifier), frame["timestamp"])))
+
+    def toggle_hidden_in_frame(self):
+        if not self.session or not self.identifier:
+            return
+        from tkinter import messagebox
+        name = self.selected_frame_name()
+        hidden = bool(self.hidden_in_frame_var.get())
+        try:
+            self.session.set_hidden_in_frame(self.identifier, name, hidden)
+        except Exception as error:
+            self.update_hidden_in_frame(name)
+            messagebox.showerror("Could not change frame visibility", str(error), parent=self.root)
+            return
+        # Keep unsaved editor contents and pending inclusion changes intact.
+        self.final_text_preview.invalidate()
+        self.update_final_text_preview()
+        browser = getattr(self, "_frame_browser", None)
+        if browser is not None and browser.window.winfo_exists():
+            browser.refresh()
+        self.status.set(f"{self.identifier} {'hidden' if hidden else 'restored'} in {name}; other frames unchanged.")
 
     def toggle_done(self):
         if not self.session or not self.identifier:
@@ -1819,6 +1891,7 @@ class ReviewWindow:
                 "target_language": self.session.document.get("target_language"),
             }
             identifier = self.identifier
+            self._translation_model_request = (self.session, identifier, source.strip(), language)
             self._retranslation_future = self._retranslation_executor.submit(
                 translate_again, document, source, language, self.config_path, self.auto_install)
             self._translation_busy = True
@@ -1838,7 +1911,10 @@ class ReviewWindow:
         self._retranslation_future = None
         self._translation_busy = False
         try:
-            translated, _provenance = future.result()
+            translated, provenance = future.result()
+            request = getattr(self, '_translation_model_request', None)
+            if request:
+                self._translation_model_result = (*request, provenance)
             self.translation_editor.delete("1.0", "end")
             self.translation_editor.insert("1.0", translated)
             self.translation_editor.edit_modified(False)
@@ -2492,6 +2568,8 @@ class ReviewWindow:
         names = self.search_frame_membership().get(identifier,[])
         if self.selected_frames_filter is not None:
             selected_names = [name for name in names if name in self.selected_frames_filter]
+            if len(selected_names) == 1:
+                return selected_names[0]
             if selected_names:
                 names = selected_names
         if self.family_filter is not None:
@@ -2887,6 +2965,7 @@ class ReviewWindow:
         self._current_image_data = {}
         if not self.session or not self.identifier:
             self._current_image_paths = {}
+            self.update_hidden_in_frame()
             self.included_var.set(False)
             self.done_var.set(False)
             self.included_box.configure(state="disabled")
@@ -2911,10 +2990,9 @@ class ReviewWindow:
             self._current_image_paths["context"] = None
         context_frame = None
         name = self.selected_frame_name()
+        self.update_hidden_in_frame(name)
         auto = getattr(self, "auto_merge", None)
-        if name and (self._current_image_paths["context"] is None or
-                     (auto and auto.active) or
-                     self.search.get().strip().casefold() in (name.casefold(),Path(name).stem.casefold())):
+        if name:
             context_frame = next((frame for frame in self._search_frames if frame["name"] == name),None)
             if context_frame:
                 self._current_image_paths["context"] = review_frame_path(self.session, context_frame)
@@ -2954,7 +3032,8 @@ class ReviewWindow:
         if current_frame:
             from .visual_frame_text import current_frame_lengths
             members = set(current_frame["track_ids"])
-            lengths = current_frame_lengths(region for region in self.session.document["tracks"] if region["id"] in members)
+            lengths = current_frame_lengths((region for region in self.session.document["tracks"] if region["id"] in members),
+                                            timestamp=current_frame["timestamp"])
             self.metadata.configure(text=self.metadata.cget("text") +
                 f"\nFrame characters: source {lengths['source_text_length']} · current translation {lengths['translation_text_length']}")
         discarded = track.get("automatic_discard")
@@ -3103,7 +3182,8 @@ class ReviewWindow:
                 self.ensure_save_worker()
             self.session.decide_editors(identifier, action, source, translation, language,
                                         auto_translate=auto_translate,
-                                        translation_edited=translation_changed)
+                                        translation_edited=translation_changed,
+                                        **self.current_translation_provenance(identifier, source, language))
             self._translation_busy = any(track.get("_translation_request") for track in self.session.document["tracks"])
         except Exception as error:
             messagebox.showerror("Could not save review", str(error), parent=self.root)
@@ -3177,6 +3257,12 @@ class ReviewWindow:
         self.tree.see(self.identifier)
         self.show_current()
 
+    def current_translation_provenance(self, identifier, source, language):
+        pending = getattr(self, '_translation_model_result', None)
+        if pending and pending[:4] == (self.session, identifier, source.strip(), language):
+            return {'translation_provenance': pending[4]}
+        return {}
+
     def save_edits_before_navigation(self, *, refresh=True):
         """Persist changed editor contents before moving to another item."""
         from tkinter import messagebox
@@ -3199,7 +3285,8 @@ class ReviewWindow:
             self.session.decide_editors(
                 identifier, action, source, translation, language,
                 auto_translate=auto_translate,
-                translation_edited=translation_changed)
+                translation_edited=translation_changed,
+                **self.current_translation_provenance(identifier, source, language))
         except Exception as error:
             from tkinter import messagebox
             messagebox.showerror("Could not save edits", str(error), parent=self.root)
@@ -4139,7 +4226,7 @@ class FrameReviewWindow:
         role = (f" · child of {child_frames[name]}" if name in child_frames else
                 f" · parent of {len(parent_frames[name])} children" if name in parent_frames else "")
         from .visual_frame_text import current_frame_lengths
-        lengths = current_frame_lengths(tracks)
+        lengths = current_frame_lengths(tracks, timestamp=frame["timestamp"])
         self.caption.configure(text=f"{name}{role} · {frame['timestamp']:.2f}s · {len(tracks)} text tracks · "
                                f"{sum(needs_review(track) for track in tracks)} unresolved · "
                                f"source {lengths['source_text_length']} / current translation {lengths['translation_text_length']} chars")

@@ -2,7 +2,9 @@
 
 import copy
 import json
+import math
 import os
+import re
 import tempfile
 import threading
 import unicodedata
@@ -26,6 +28,8 @@ def language_config_path(document):
 
 def empty_language_config():
     return {"schema_version": "1.0", "languages": {}, "dictionary_extension": {}, "translation_extension": [],
+            "transliteration_maps": [], "pronunciation_candidates": [],
+            "number-harmonization": {}, "number_candidates": [],
             "_examples": {"_comment": "Inactive examples. Copy entries into the top-level sections to enable them.",
                           "dictionary_extension": {"de": ["Plasmafilament"]},
                           "translation_extension": [{"de": "Plasmafilamenstruktur", "en": "plasma filament structure",
@@ -38,7 +42,8 @@ def _language(code):
 
 
 def validate_language_config(document):
-    allowed = {"schema_version", "languages", "dictionary_extension", "translation_extension", "_examples", "_comment"}
+    allowed = {"schema_version", "languages", "dictionary_extension", "translation_extension",
+               "transliteration_maps", "pronunciation_candidates", "number-harmonization", "number_candidates", "_examples", "_comment"}
     if not isinstance(document, dict) or set(document) - allowed or document.get("schema_version") != "1.0":
         raise ValueError("Expected language-config schema_version '1.0' and supported language sections.")
     languages = document.get("languages", {})
@@ -66,6 +71,57 @@ def validate_language_config(document):
             _language(code)
             if not isinstance(text, str) or not text.strip() or text != text.strip():
                 raise ValueError("Remembered translations must be nonempty and have no surrounding whitespace.")
+    maps = document.get("transliteration_maps", [])
+    from .config_mirror import validate_transliteration_maps
+    validate_transliteration_maps(maps)
+    from .number_harmonization import validate_settings as validate_numbers
+    validate_numbers(document.get("number-harmonization", {}))
+    candidates = document.get("pronunciation_candidates", [])
+    numbers = document.get("number_candidates", [])
+    if not isinstance(candidates, list) or not isinstance(numbers, list):
+        raise ValueError("pronunciation_candidates and number_candidates must be arrays.")
+    for candidate in candidates + numbers:
+        if (not isinstance(candidate, dict) or set(candidate) - {"word", "first_start", "pronunciation", "latin_pronunciation", "transliteration_status", "ignored", "kind", "source_sentence", "target_sentence", "contexts", "accepted", "ambiguous"}
+                or any(key in candidate and type(candidate[key]) is not bool for key in ("accepted", "ambiguous"))
+                or any(candidate.get(key) is not None and not isinstance(candidate[key], str)
+                       for key in ("source_sentence", "target_sentence"))
+                or candidate.get("kind", "word") not in ("word", "number")
+                or ("ignored" in candidate and not isinstance(candidate["ignored"], bool))
+                or not isinstance(candidate.get("word"), str) or not candidate["word"].strip()
+                or isinstance(candidate.get("first_start"), bool) or not isinstance(candidate.get("first_start"), (int, float))
+                or (candidate.get("pronunciation") is not None and not isinstance(candidate["pronunciation"], str))
+                or (candidate.get("latin_pronunciation") is not None and not isinstance(candidate["latin_pronunciation"], str))
+                or (candidate.get("latin_pronunciation") is not None and candidate["latin_pronunciation"] != candidate["latin_pronunciation"].strip())
+                or candidate.get("transliteration_status", "pending") not in ("pending", "manual", "fallback")):
+            raise ValueError("Each pronunciation candidate needs word, first_start, pronunciation and a valid status.")
+        if "pronunciation" not in candidate or "transliteration_status" not in candidate:
+            raise ValueError("Each pronunciation candidate must explicitly store pronunciation and transliteration_status.")
+        if "contexts" in candidate:
+            contexts = candidate["contexts"]
+            if not isinstance(contexts, list) or not contexts:
+                raise ValueError("Candidate contexts must be a nonempty array of occurrences.")
+            for context in contexts:
+                if (not isinstance(context, dict) or set(context) - {
+                        "start", "end", "segment_id", "character_start", "character_end", "source_sentence", "target_sentence", "local_sentence_edits"}
+                        or type(context.get("start")) not in (int, float)
+                        or not math.isfinite(context["start"]) or context["start"] < 0
+                        or context.get("segment_id") is not None and not isinstance(context["segment_id"], str)
+                        or context.get("source_sentence") is not None and not isinstance(context["source_sentence"], str)
+                        or not isinstance(context.get("target_sentence"), str)):
+                    raise ValueError("Each candidate context needs a valid start and source/translated sentence text.")
+                local = context.get("local_sentence_edits", {})
+                if (not isinstance(local, dict) or set(local) - {"source_sentence", "target_sentence"}
+                        or any(not isinstance(edit, dict) or set(edit) != {"original", "text"}
+                               or not isinstance(edit["original"], str) or not isinstance(edit["text"], str)
+                               for edit in local.values())):
+                    raise ValueError("Local sentence edits must retain original and edited text.")
+                if "end" in context and (type(context["end"]) not in (int, float) or not math.isfinite(context["end"])
+                                         or context["end"] < context["start"]):
+                    raise ValueError("Candidate context end must be finite and not precede its start.")
+                if "character_start" in context or "character_end" in context:
+                    if (type(context.get("character_start")) is not int or type(context.get("character_end")) is not int
+                            or not 0 <= context["character_start"] < context["character_end"] <= len(context["target_sentence"])):
+                        raise ValueError("Candidate context character positions must select text in its translated sentence.")
     return document
 
 

@@ -50,7 +50,8 @@ def review_from_cli(values):
 
 
 def _application(document):
-    return isinstance(document.get('defaults'), dict) and isinstance(document.get('backends'), dict)
+    return ('schema_version' not in document and any(key in document for key in
+            ('defaults', 'backends', 'synthesize', 'transliteration_maps', 'number-harmonization', 'video-translation', 'dictionary-review')))
 
 
 def _visual(document):
@@ -59,10 +60,14 @@ def _visual(document):
 
 def _areas(document):
     if _application(document):
-        areas = {key: copy.deepcopy(value) for key, value in document.items() if isinstance(value, dict)}
+        areas = {key: copy.deepcopy(value) for key, value in document.items()
+                 if isinstance(value, dict) or key == 'transliteration_maps' and isinstance(value, list)}
         review = areas.setdefault('visual-review', {})
         # CLI defaults are the authoritative merge defaults for future processing.
-        review.update(review_from_cli(document.get('defaults', {}).get('translate-video-text', {})))
+        defaults = document.get('defaults', {})
+        if not isinstance(defaults, dict):
+            defaults = {}
+        review.update(review_from_cli(defaults.get('translate-video-text', {})))
         return areas
     if _visual(document):
         processing = document.get('processing', {})
@@ -77,6 +82,16 @@ def _areas(document):
         return {'video-translation': copy.deepcopy(processing.get('settings', {})),
                 'dictionary-review': copy.deepcopy(processing.get('dictionary_review', {})),
                 'visual-review': review, 'defaults': {'translate-video-text': command}}
+    if 'schema_version' in document and 'languages' in document:
+        areas = {key: copy.deepcopy(document.get(key, {} if key == 'number-harmonization' else []))
+                 for key in ('transliteration_maps', 'number-harmonization')
+                 if isinstance(document.get(key, {} if key == 'number-harmonization' else []), (dict, list))}
+        return areas
+    processing = document.get('processing')
+    if isinstance(processing, dict) and isinstance(processing.get('command_defaults'), dict):
+        return {'defaults': copy.deepcopy(processing['command_defaults'])}
+    if document.get('schema_version') == '1.0' and isinstance(document.get('segments'), list) and isinstance(processing, dict):
+        return {'defaults': {}}
     # Other JSON schemas can share explicit settings/configuration blocks too.
     return {key: copy.deepcopy(value) for key, value in document.items()
             if isinstance(value, dict) and
@@ -111,8 +126,23 @@ def mirror_settings(source, destination):
     validate_review_defaults(source_areas.get('visual-review', {}))
     paths = []
     for area in source_areas.keys() & destination_areas.keys():
-        paths.extend(_overlap(source_areas[area], destination_areas[area], area,
-                              allow_new=area == 'visual-review' and (_visual(destination) or _application(destination))))
+        if area == 'defaults' and _visual(destination):
+            source_areas[area] = {'translate-video-text': source_areas[area].get('translate-video-text', {})}
+        allow_new = (area == 'visual-review' and (_visual(destination) or _application(destination)))
+        allow_new = allow_new or (area in ('transliteration_maps', 'number-harmonization') and
+                                  (_application(destination) or ('schema_version' in destination and 'languages' in destination)))
+        allow_new = allow_new or (area == 'defaults' and
+                                  (_application(destination) or _visual(destination)
+                                   or (isinstance(destination.get('processing'), dict)
+                                       and (isinstance(destination['processing'].get('command_defaults'), dict)
+                                            or destination.get('schema_version') == '1.0'))))
+        if area == 'transliteration_maps' and isinstance(source_areas[area], list):
+            if allow_new or area not in result:
+                if source_areas[area] != destination_areas[area]:
+                    paths.append(area)
+                destination_areas[area] = copy.deepcopy(source_areas[area])
+        else:
+            paths.extend(_overlap(source_areas[area], destination_areas[area], area, allow_new=allow_new))
     if _application(destination):
         for area, value in destination_areas.items():
             result[area] = value
@@ -136,6 +166,10 @@ def mirror_settings(source, destination):
                             ('ocr_save_review_frames', 'ocr-save-review-frames')):
             if option in command:
                 processing[key] = command[option]
+    elif (isinstance(result.get('processing'), dict) and
+          (isinstance(result['processing'].get('command_defaults'), dict) or result.get('schema_version') == '1.0')):
+        result['processing'].setdefault('command_defaults', {})
+        result['processing']['command_defaults'] = destination_areas['defaults']
     else:
         result.update(destination_areas)
     return result, sorted(set(paths))
@@ -174,11 +208,22 @@ def run_mirror_config(args):
         validate_visual(result)
     if _application(result):
         from .config_validation import validate_defaults
-        from .visual_text import settings_from_config
-        validate_defaults(result)
-        settings_from_config(result)
-        from .visual_dictionary import dictionary_settings
-        dictionary_settings(result)
+        if isinstance(result.get('backends'), dict):
+            validate_defaults(result)
+        else:
+            from .backend_registry import read_global_config, _merge_config
+            validate_defaults(_merge_config(read_global_config(), result))
+        if isinstance(result.get('backends'), dict):
+            from .visual_text import settings_from_config
+            settings_from_config(result)
+            from .visual_dictionary import dictionary_settings
+            dictionary_settings(result)
+        validate_transliteration_maps(result.get('transliteration_maps', []))
+        from .number_harmonization import validate_settings as validate_numbers
+        validate_numbers(result.get('number-harmonization', {}))
+    elif 'schema_version' in result and 'languages' in result:
+        from .language_config import validate_language_config
+        validate_language_config(result)
     # Validate all saved review controls without loading engines or dictionaries.
     validate_review_defaults(_areas(result).get('visual-review', {}))
     overwrite = confirm_overwrite((destination,), args.overwrite)
@@ -196,6 +241,30 @@ def run_mirror_config(args):
     return 0
 
 
+def validate_transliteration_maps(maps):
+    if not isinstance(maps, list):
+        raise ValueError('transliteration_maps must be an array of source/target map objects.')
+    import re
+    covered = {}
+    for index, entry in enumerate(maps):
+        if not isinstance(entry, dict) or set(entry) != {'source', 'target', 'map'}:
+            raise ValueError(f'transliteration_maps[{index}] must contain exactly source, target and map.')
+        sources, targets, mapping = entry['source'], entry['target'], entry['map']
+        if (not isinstance(sources, list) or not sources or not isinstance(targets, list) or not targets
+                or any(not isinstance(code, str) or not re.fullmatch(r'[a-z]{2,3}(?:-[a-z0-9]{2,8})*', code)
+                       for code in [*sources, *targets])
+                or len(set(sources)) != len(sources) or len(set(targets)) != len(targets)
+                or not isinstance(mapping, dict) or not mapping
+                or any(not isinstance(key, str) or not key or not isinstance(value, str) for key, value in mapping.items())):
+            raise ValueError(f'transliteration_maps[{index}] has invalid source, target or map entries.')
+        for source in sources:
+            for target in targets:
+                pair = (source, target)
+                if pair in covered:
+                    raise ValueError(f'Transliteration maps overlap for {source}-{target} in entries {covered[pair]} and {index}.')
+                covered[pair] = index
+
+
 def validate_review_defaults(review):
     from .visual_review_settings import validate_thresholds, merge_overlap, merge_text_settings, auto_translate_after_merge
     if not isinstance(review, dict):
@@ -208,7 +277,7 @@ def validate_review_defaults(review):
     if 'auto_merge' in review and type(review['auto_merge']) is not bool:
         raise ValueError('auto_merge must be true or false.')
     if 'target_font' in review and not isinstance(review['target_font'], str):
-        raise ValueError('target_font must be a font path or blank.')
+        raise ValueError('target_font must be a configured font name, file path or blank.')
     from .visual_transfer import validate_region_matching, validate_similarity_settings
     for key in ('child_track_matching', 'frame_region_matching'):
         if key in review:

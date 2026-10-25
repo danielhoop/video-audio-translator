@@ -54,10 +54,10 @@ class LauncherTests(unittest.TestCase):
     def test_existing_environment_is_reused_from_another_interpreter(self):
         with patch.object(bootstrap.sys, "prefix", str(bootstrap.ROOT)), \
              patch.object(bootstrap.subprocess, "call", return_value=0) as call:
-            self.assertEqual(bootstrap.main(["--config", "custom.json"]), 0)
+            self.assertEqual(bootstrap.main(["--global-config", "custom.json"]), 0)
             argv = call.call_args.args[0]
             self.assertIn(".venv", argv[0])
-            self.assertEqual(argv[-2:], ["--config", "custom.json"])
+            self.assertEqual(argv[-2:], ["--global-config", "custom.json"])
 
 
 if __name__ == "__main__":

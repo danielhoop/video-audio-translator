@@ -5,10 +5,15 @@ from pathlib import Path
 
 
 def apply_review_defaults(document, config):
-    """Fill absent per-JSON preferences from system defaults; saved values win."""
+    """Resolve visual preferences from command, metadata, project and global sources."""
     import copy
+    from .backend_registry import config_precedence, read_config_layers
+    precedence = config_precedence()
+    layers = read_config_layers()
+    if not layers["project"]:
+        layers["global"] = config
     defaults = config.get("visual-review", {})
-    if not defaults:
+    if not defaults and not document.get("processing", {}).get("visual_review"):
         return document
     from .config_mirror import validate_review_defaults
     validate_review_defaults(defaults)
@@ -21,17 +26,33 @@ def apply_review_defaults(document, config):
             else:
                 base[key] = copy.deepcopy(value)
         return base
-    result["processing"]["visual_review"] = overlay(copy.deepcopy(defaults), saved)
+    sources = {
+        "metadata": saved,
+        "project": layers["project"].get("visual-review", {}),
+        "global": layers["global"].get("visual-review", defaults),
+    }
+    resolved = {}
+    for source in reversed(precedence):
+        if source == "arguments":
+            continue
+        values = sources[source]
+        if isinstance(values, dict):
+            overlay(resolved, values)
+    result["processing"]["visual_review"] = resolved
     return result
 
 
-def validate_target_font(value):
-    """Resolve a selected local font; blank restores configured/automatic fonts."""
+def validate_target_font(value, *, config_path=None, config=None, auto_install=False):
+    """Validate a named/local font; retain names for portable review metadata."""
     if not isinstance(value, str):
-        raise ValueError("Visual target font must be a font file path or blank.")
+        raise ValueError("Visual target font must be a configured name, font file path or blank.")
     if not value.strip():
         return ""
-    path = Path(value.strip()).expanduser().resolve()
+    from .backend_registry import read_config
+    from .fonts import font_selection, resolve_named_font
+    config = config if config is not None else read_config(config_path)
+    name, _, _ = font_selection(value, config)
+    path = Path(resolve_named_font(value, config=config, config_path=config_path, auto_install=auto_install))
     if not path.is_file():
         raise ValueError(f"Font file not found: {path}")
     from PIL import ImageFont
@@ -39,7 +60,7 @@ def validate_target_font(value):
         ImageFont.truetype(str(path), 20)
     except OSError as error:
         raise ValueError(f"Not a usable TrueType/OpenType font: {path}") from error
-    return str(path)
+    return name or str(path)
 
 
 def target_font(document):

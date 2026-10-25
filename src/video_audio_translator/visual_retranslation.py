@@ -53,6 +53,8 @@ def translate_again(document, source_text, source_language, config_path=None, au
         return remembered, {"backend": "language-config", "path": str(language_config_path(document)),
                             "source": source_language, "target": document.get("target_language"), "remembered": True}
     recipe = translation_recipe(document,source_language)
+    from .translation_cleanup import TranslationCleanup
+    cleanup = TranslationCleanup.from_config(config_path)
     if progress:
         progress("Checking the recorded model and translation dependencies…")
     configuration = recipe["configuration"]
@@ -101,7 +103,9 @@ def translate_again(document, source_text, source_language, config_path=None, au
         if not translations:
             raise ValueError("Translation backend returned no text.")
         provenance = {key:copy.deepcopy(value) for key,value in recipe.items() if key != "configuration"}
-        return " ".join(translations),provenance
+        raw = ' '.join(translations)
+        provenance.update(translation_model_text=raw, translation_cleanup=cleanup.configuration)
+        return cleanup.apply(raw), provenance
     finally:
         # Cached review backends stay loaded until the review save queue closes.
         # Standalone callers keep the prior one-shot lifetime.

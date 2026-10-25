@@ -12,6 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import __version__
+from .stage_warnings import warning_stage, warn, inherit_warnings
 from .progress import format_progress
 from .backend_registry import backend_class
 from .checkpoints import TranslationCheckpoint, file_identity
@@ -23,8 +24,12 @@ from .gpu_errors import gpu_call
 from .translation import default_output, translation_units
 
 
+@warning_stage('translate')
 def run_multilingual_translation(args, document: dict, input_path: Path,
                                  fallback: str, target: str) -> int:
+    inherit_warnings(document)
+    from .translation_cleanup import TranslationCleanup
+    cleanup = TranslationCleanup.from_config(args.config_path)
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be greater than zero.")
     paths = output_paths((args.output or default_output(input_path, fallback, target, document.get("source"))).expanduser().resolve())
@@ -35,7 +40,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
     needed = [language for language in languages if language != target]
     if args.model_path is not None and len(needed) > 1:
         raise ValueError("--model-path cannot select multiple translation language pairs. "
-                         "Configure their directories with --config instead.")
+                         "Configure their directories with --global-config instead.")
     setups = {}
     for language in needed:
         config = model_config("translate", args.config_path, language, target, backend=args.backend)
@@ -170,6 +175,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                     import torch
 
                     torch.cuda.empty_cache()
+    translated = cleanup.segments(translated)
     translated.sort(key=lambda segment: (segment["start"], segment["source_order"]))
     for index, segment in enumerate(translated, 1):
         segment["id"] = f"translation-{index:06d}"
@@ -179,7 +185,8 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
         "timestamp_unit": "seconds", "timestamp_origin": document.get("timestamp_origin"),
         "source": document.get("source"), "speakers": document.get("speakers", []),
         "original_transcription": document,
-        "processing": {"task": "translate", "backends": sorted({item["backend"] for item in model_reports}), "device": args.device,
+        "processing": {"translation_cleanup": cleanup.configuration,
+                       "task": "translate", "backends": sorted({item["backend"] for item in model_reports}), "device": args.device,
                        "multilingual_source": True, "application_version": __version__,
                        "input_transcript": str(input_path), "models": model_reports, "runtime": runtime,
                        "resumed_units": resumed_units, "batch_size": args.batch_size,
@@ -195,7 +202,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
         try:
             checkpoint.path.unlink()
         except OSError as error:
-            print(f"Warning: output saved, but checkpoint cleanup failed: {error}", file=sys.stderr)
+            warn('CHECKPOINT_CLEANUP_FAILED', f"Output saved, but checkpoint cleanup failed: {error}")
     args.result_json = paths[0]
     print(f"Wrote {len(translated)} translated units:\n{paths[0]}\n{paths[1]}")
     return 0

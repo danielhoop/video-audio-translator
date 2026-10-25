@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from .backend_registry import backend_class, backend_definition, backend_dependencies, read_config
 from .checkpoints import _CheckpointJournal, file_identity
 from .models import ensure_model, model_config, normalize_language
+from .stage_warnings import warning_stage, attach_warnings, inherit_warnings
 from .options import parse_options
 from .output import check_outputs, millisecond_timestamps
 from .synthesis import publish, temporary_path
@@ -376,7 +377,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                 retry_budget = settings["max_ocr_retries_per_sample"] if not unchanged else 0
                 annotated = image.copy() if not unchanged and save_review_frames == "all" else None
                 draw = ImageDraw.Draw(annotated) if annotated is not None else None
-                sample_image = str(review_dir/f"f-{stats['samples']:06d}.jpg") if annotated is not None else None
+                sample_image = f"f-{stats['samples']:06d}.jpg" if annotated is not None else None
                 groups = group_lines(lines)
                 for group in groups:
                     raw = group["raw_text"]
@@ -497,9 +498,9 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                         crop = image.crop(tuple(map(int, box)))
                         crop_hash = hashlib.sha256(crop.tobytes()).hexdigest()[:12]
                         # Keep historical crops usable when filtering changes track IDs.
-                        track["review_crop"] = str(review_dir/f"{track['id']}-{crop_hash}.png")
+                        track["review_crop"] = f"{track['id']}-{crop_hash}.png"
                         track["review_image"] = sample_image
-                        measured("save_crop", crop.save, track["review_crop"])
+                        measured("save_crop", crop.save, review_dir / track["review_crop"])
                     else:
                         if not unchanged:
                             track["review_reasons"] = sorted(set(track["review_reasons"] + reasons))
@@ -577,6 +578,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
 
 def load_visual(path, media, source_language, target_language=None):
     document = load_json(path)
+    inherit_warnings(document)
     return validate_visual(document, media, source_language, target_language)
 
 
@@ -700,8 +702,11 @@ def translation_plans(args, document=None):
 
 
 def translate_tracks(args, document, path, model, model_path):
+    from .translation_cleanup import TranslationCleanup
+    cleanup = TranslationCleanup.from_config(args.config_path)
     result = copy.deepcopy(document)
     result["stage"], result["target_language"] = "translated", args.target_language
+    result['processing']['translation_cleanup'] = cleanup.configuration
     groups = {}
     passed = 0
     for track in result["tracks"]:
@@ -710,6 +715,7 @@ def translate_tracks(args, document, path, model, model_path):
         # A previously translated document is a reusable source, including its
         # rejected/unclear tracks. Never carry their old target text into a new render.
         track.pop("translated_text", None)
+        track.pop('translation_model_text', None)
         track.pop("translation_status", None)
         track.pop("translation_outdated", None)
         track.pop("translation_dictionary_review", None)
@@ -759,6 +765,8 @@ def translate_tracks(args, document, path, model, model_path):
 
 
 def _translate_track_group(args, document, path, model, model_path):
+    from .translation_cleanup import TranslationCleanup
+    cleanup = TranslationCleanup.from_config(args.config_path)
     from .dependencies import ensure_dependencies
     from .gpu_errors import gpu_call
     from .translation import source_pieces
@@ -790,11 +798,13 @@ def _translate_track_group(args, document, path, model, model_path):
     from .language_config import load_language_config, language_config_path, remembered_translation
     movie_config = load_language_config(language_config_path(document), missing_ok=True)
     remembered_blocks = 0
+    remembered_texts = set()
     missing = []
     for text in unique:
         remembered = remembered_translation(document, text, args.source_language, args.target_language, config=movie_config)
         if remembered is not None:
             unique[text] = remembered
+            remembered_texts.add(text)
             remembered_blocks += 1
             continue
         key = digest({"text": text, "identity": identity})
@@ -840,7 +850,15 @@ def _translate_track_group(args, document, path, model, model_path):
                                       initial_percent=initial_percent), file=sys.stderr, flush=True)
                 last_percent = percent
         for track in eligible:
-            track["translated_text"] = unique[normalized_text(track["text"])]
+            key = normalized_text(track['text'])
+            raw = unique[key]
+            if key in remembered_texts:
+                track['translated_text'] = raw
+                track.pop('translation_model_text', None)
+            else:
+                track['translation_model_text'] = raw
+                track['translated_text'] = cleanup.apply(raw)
+        result['processing']['translation_cleanup'] = cleanup.configuration
         result["processing"]["translation"] = {"unique_blocks": len(unique), "reused_blocks": reused, "identity": identity,
             "remembered_blocks": remembered_blocks,
             "retranslation": {"backend":model["backend"],"model_path":str(model_path.resolve()),
@@ -873,6 +891,7 @@ def visual_output_paths(args, media):
         args.output or folder / f"{stem}.visual.{args.target_language}.mp4"))
 
 
+@warning_stage('translate-video-text')
 def run_video_translation(args):
     if getattr(args, "merge_existing", None) is not None:
         from .visual_merge_cli import run_merge_existing
@@ -965,6 +984,7 @@ def run_video_translation(args):
     if "translate" not in stages and "render" in stages:
         document = load_visual(translated_path,media,args.source_language,args.target_language)
     if document is not None:
+        inherit_warnings(document)
         secondary = document.get("secondary_source_language")
         if args.secondary_source_language is not None and args.secondary_source_language != secondary:
             raise ValueError("--secondary-source-language differs from saved OCR; rerun with OCR enabled to rebuild language decisions.")
@@ -989,7 +1009,10 @@ def run_video_translation(args):
         if not args.translated_audio.is_file():
             raise ValueError(f"Translated audio not found: {args.translated_audio}")
         protected.extend([args.translated_audio, args.translated_audio.with_suffix(".json")])
-    protected.extend(p.expanduser().resolve() for p in (args.glossary, args.font, args.config_path) if p)
+    protected.extend(p.expanduser().resolve() for p in (args.glossary, args.config_path) if p)
+    if args.font:
+        from .fonts import font_selection
+        protected.append(font_selection(args.font, config)[1])
     outputs = tuple(p for s, p in (("ocr", ocr_path), ("translate", translated_path), ("render", output),
                                    ("render", output.with_suffix(".render.json"))) if s in stages)
     if len(set(outputs)) != len(outputs):
@@ -1051,7 +1074,7 @@ def run_video_translation(args):
         if getattr(args, "ocr_save_review_frames", "all") == "parent":
             from .visual_review_frames import save_parent_review_frames
             save_parent_review_frames(document, media, ocr_path.with_suffix(".review"))
-        save_json(ocr_path, document, args.overwrite)
+        save_json(ocr_path, attach_warnings(document), args.overwrite)
         args.result_ocr_json = ocr_path
         print(f"Wrote OCR tracks: {ocr_path}")
     if "translate" in stages:
@@ -1063,7 +1086,7 @@ def run_video_translation(args):
             document = assessor.assess_document(document)
         from .visual_frame_text import update_frame_text_lengths
         document = update_frame_text_lengths(document)
-        save_json(translated_path, document, args.overwrite)
+        save_json(translated_path, attach_warnings(document), args.overwrite)
         args.result_translation_json = translated_path
         # Translation journals are recovery files, not user-facing artifacts.
         # Keep them if inference or publication fails; remove them only after

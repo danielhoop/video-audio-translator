@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,14 +30,22 @@ def record_call(argv, cwd, directory=None):
               "argv": list(argv), "cwd": str(cwd), "command": display_command(argv)}
     with _LOCK:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # The JSONL retains exact Unicode/newlines/argv and working directory for reload.
-        for name, line in (
-            ("command-history.jsonl", json.dumps(record, ensure_ascii=False)),
-            ("command-history.txt", record["command"].replace("\r", "\\r").replace("\n", "\\n")),
+        records = [entry for entry in reversed(read_history(directory, limit=None))
+                   if entry['argv'] != record['argv'] or entry['cwd'] != record['cwd']]
+        records.append(record)
+        # Rebuild both views so repeated commands move to the newest position.
+        for name, lines in (
+            ("command-history.jsonl", [json.dumps(entry, ensure_ascii=False) for entry in records]),
+            ("command-history.txt", [entry["command"].replace("\r", "\\r").replace("\n", "\\n") for entry in records]),
         ):
-            fd = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as handle:
-                handle.write(line + "\n")
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n', dir=directory,
+                                             prefix='.' + name, delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write('\n'.join(lines) + '\n')
+            try:
+                os.replace(temporary, directory / name)
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 def read_history(directory=None, *, limit=1000):

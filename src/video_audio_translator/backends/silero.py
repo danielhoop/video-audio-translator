@@ -1,6 +1,7 @@
 """Local Russian Silero Torch package, with internal stress/homograph handling."""
 
 import re
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from ..backend_registry import native_call
@@ -8,8 +9,35 @@ from ..synthesis_audio import change_tempo, configured_model_file
 
 
 class SileroBackend:
+    harmonizes_numbers = True
+    number_settings = None
     sample_rate = 24000
     options = {}  # Typed native settings and defaults are declared in config.json.
+
+    @classmethod
+    def prepare_text(cls, text: str) -> str:
+        """Verbalize numerals into Russian words before Silero's phonemizer."""
+        from num2words import num2words
+
+        def replace(normalized, percent):
+            token = normalized
+            try:
+                if len(normalized.lstrip("+-")) > 1 and normalized.lstrip("+-").startswith("0") and "." not in normalized:
+                    spoken = " ".join(num2words(int(digit), lang="ru") for digit in normalized.lstrip("+-"))
+                    if normalized.startswith("-"):
+                        spoken = "минус " + spoken
+                else:
+                    spoken = num2words(Decimal(normalized), lang="ru")
+            except (InvalidOperation, ValueError, OverflowError, NotImplementedError) as error:
+                raise ValueError(f"Cannot verbalize Russian synthesis number {token!r}.") from error
+            return spoken + (" процентов" if percent else "")
+
+        from ..number_harmonization import harmonize_numbers
+        return harmonize_numbers(text, "ru", cls.number_settings, render=replace)
+
+    @classmethod
+    def prepare_texts(cls, directory, texts, settings, **kwargs):
+        return [cls.prepare_text(text) for text in texts]
 
     @classmethod
     def cache_configuration(cls) -> dict:
@@ -68,6 +96,10 @@ class SileroBackend:
             yield current
 
     def synthesize(self, text: str, *, voice: str | None = None, speed: float | None = None):
+        return self.synthesize_prepared(self.prepare_text(text), voice=voice, speed=speed)
+
+    def synthesize_prepared(self, text: str, *, voice: str | None = None, speed: float | None = None):
+        """Render the already checked in-memory text without preparing it again."""
         import numpy as np
 
         selected = voice or self.voice

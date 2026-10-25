@@ -10,6 +10,7 @@ from pathlib import Path
 from collections import OrderedDict
 
 from .muxing import copy_stream, packets, replacement_track, stream_start, narration_range_start
+from .stage_warnings import warn, inherit_warnings, attach_warnings
 from .synthesis import publish, temporary_path
 from .visual_text import validate_picture, readable_colors
 from .visual_progress import VideoProgress
@@ -23,8 +24,11 @@ BLOCK_OVERLAPPING_TEXT = False
 def resolve_font(args, settings, document=None):
     from PIL import ImageFont
     from .visual_review_settings import target_font
+    from .fonts import resolve_named_font
     explicit = args.font or target_font(document or {}) or settings["font"]
-    candidates = [str(Path(explicit).expanduser().resolve())] if explicit else [
+    candidates = [resolve_named_font(explicit, config=getattr(args, "font_config", None),
+                                     config_path=getattr(args, "config_path", None),
+                                     auto_install=getattr(args, "auto_install", False))] if explicit else [
         str(Path(os.environ.get("WINDIR", "C:/Windows"))/"Fonts"/"arial.ttf"),
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf",
     ]
@@ -33,7 +37,7 @@ def resolve_font(args, settings, document=None):
             return ImageFont.truetype(candidate, 20).path
         except OSError:
             continue
-    raise ValueError("No usable font found. Supply --font PATH to a TrueType/OpenType font covering the target language.")
+    raise ValueError("No usable font found. Supply --font NAME_OR_PATH to a TrueType/OpenType font covering the target language.")
 
 
 def inspect_audio(args, video, audio):
@@ -328,6 +332,7 @@ def patch_render_intervals(track, layout, tracks):
 
 
 def render_video(args, media, destination, document, settings):
+    inherit_warnings(document)
     import av
     from .video_translation import stage_json
 
@@ -365,7 +370,7 @@ def render_video(args, media, destination, document, settings):
                           "notes": track["review_reasons"], **layout}
                 if track.get("sample_background"):
                     report["background_sampling"] = "per-frame"
-                if blocked or "display_spans" in track:
+                if blocked or "display_spans" in track or "hidden_spans" in track:
                     report.update(rendered_intervals=[{"start": start, "end": end} for start, end in intervals],
                                   blocked_intervals=blocked)
                 report_tracks.append(report)
@@ -423,7 +428,8 @@ def render_video(args, media, destination, document, settings):
                 audio_origin = (stream_start(selected) if selected else stream_start(source)) + narration_start
                 overrun = audio_origin + narration.duration*narration.time_base - end
                 if overrun > Fraction(1, 10) and not ranged:
-                    print(f"Warning: narration extends {float(overrun):.1f}s past picture; audio is preserved.", file=sys.stderr)
+                    warn('NARRATION_PAST_PICTURE', f"Narration extends {float(overrun):.1f}s past picture; audio is preserved.",
+                         overrun_seconds=float(overrun))
 
             def video_packets():
                 nonlocal count, last_elapsed
@@ -522,14 +528,14 @@ def render_video(args, media, destination, document, settings):
                 output.mux(packet)
             if not count:
                 raise ValueError("No video frames were rendered.")
-        report_temporary = stage_json(report_path, {
+        report_temporary = stage_json(report_path, attach_warnings({
             "schema_version": "1.0", "kind": "visual-render", "source": document["source"],
             "target_language": args.target_language,
             "text_background_sampling": mode,
             "hide_text_for_review": hide_text_for_review,
             "video": str(destination), "frames": count, "font": str(args.resolved_visual_font),
             "translated_audio": str(args.translated_audio) if args.translated_audio else None,
-            "tracks": report_tracks, "overlap_layouts": overlap_layouts})
+            "tracks": report_tracks, "overlap_layouts": overlap_layouts}))
         publish(temporary, destination, args.overwrite)
         publish(report_temporary, report_path, args.overwrite)
         progress.update(last_elapsed, f"{count} frames", complete=True)
@@ -539,3 +545,4 @@ def render_video(args, media, destination, document, settings):
             report_temporary.unlink(missing_ok=True)
     rendered_count = sum(track["rendered"] for track in report_tracks)
     print(f"Rendered {rendered_count}/{len(document['tracks'])} visual tracks. Report: {report_path}")
+    args.result_render_json = report_path

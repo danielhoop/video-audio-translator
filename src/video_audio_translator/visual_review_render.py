@@ -36,6 +36,7 @@ class FinalTextPreview:
 
         self.window = window
         self.settings = settings_from_config(config)
+        self.font_config = config
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="review-preview")
         self.future = None
         self.pending = None
@@ -90,7 +91,7 @@ class FinalTextPreview:
         from .visual_review import frame_references
         from .visual_timeline import active_at
 
-        font = resolve_font(SimpleNamespace(font=None), settings)
+        font = resolve_font(SimpleNamespace(font=None, font_config=getattr(self, "font_config", None)), settings)
         # Sample original pixels before shared layout moves or erases any box.
         skipped = []
         prepared = []

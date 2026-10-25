@@ -2,15 +2,14 @@
 
 import copy
 import html
-import os
+import json
 import re
 import sys
-import tempfile
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from .output import confirm_overwrite, subtitle_layout, timestamp, write_json_output
+from .output import confirm_overwrite, subtitle_layout, timestamp
 from .translation import load_transcript
 
 
@@ -94,7 +93,7 @@ def cue_key(cue: dict, *, srt: bool = False) -> tuple:
     return round(cue["start"] * 1000), round(cue["end"] * 1000), text
 
 
-def synchronize(document: dict, edited: list[dict]) -> tuple[dict, int]:
+def synchronize(document: dict, edited: list[dict], source_map=None) -> tuple[dict, int]:
     original = document["segments"]
     edited_keys = [cue_key(cue, srt=True) for cue in edited]
     # Older SRTs predate single-word merges. Prefer whichever layout has more
@@ -126,8 +125,11 @@ def synchronize(document: dict, edited: list[dict]) -> tuple[dict, int]:
     identifiers = {segment["id"] for segment in original}
     serial = 0
     changed = 0
+    if source_map is None:
+        source_map = {}
+    source_map.update({segment['id']: [] for segment in original})
 
-    def insert(cue, inherited, *, corrected):
+    def insert(cue, inherited, *, corrected, linked=()):
         nonlocal serial
         while True:
             serial += 1
@@ -141,6 +143,8 @@ def synchronize(document: dict, edited: list[dict]) -> tuple[dict, int]:
         if corrected:
             segment["manually_corrected"] = True
         result.append(segment)
+        for owner in linked:
+            source_map[original[owner]['id']].append(identifier)
 
     for operation, first, last, new_first, new_last in operations:
         if operation == "equal":
@@ -151,18 +155,22 @@ def synchronize(document: dict, edited: list[dict]) -> tuple[dict, int]:
                     for owner in group:
                         if owner not in emitted:
                             result.append(copy.deepcopy(original[owner]))
+                            source_map[original[owner]['id']].append(original[owner]['id'])
                             emitted.add(owner)
                 else:
                     # Part of an original segment was edited. Retain its other
                     # cues with their own speaker/language, without stale words.
-                    insert(edited[new_first + offset - first], original[group[0]], corrected=False)
+                    insert(edited[new_first + offset - first], original[group[0]], corrected=False, linked=group)
                 offset += 1
         else:
             changed += max(last - first, new_last - new_first)
             fallback = original[owners[first][0]] if first < len(owners) else (original[-1] if original else {})
             inherited = result[-1] if result else fallback
+            linked = sorted({owner for group in owners[first:last] for owner in group})
+            if not linked and owners:
+                linked = owners[min(first, len(owners) - 1)]
             for cue in edited[new_first:new_last]:
-                insert(cue, inherited, corrected=True)
+                insert(cue, inherited, corrected=True, linked=linked)
     if any(right["start"] < left["start"] for left, right in zip(result, result[1:])):
         raise ValueError("Edited cues conflict with retained segment timing; adjust the surrounding SRT timestamps.")
     updated = copy.deepcopy(document)
@@ -181,11 +189,15 @@ def run_sync(args) -> int:
         raise ValueError("JSON output must not replace the edited SRT.")
     if transcript == srt:
         raise ValueError("Transcript JSON and input SRT must be different files.")
-    args.overwrite = confirm_overwrite((output,), args.overwrite)
+    # Importing edits authorizes updating the source transcript in place.
+    # An explicit refusal still wins, and distinct destinations stay protected.
+    overwrite = True if output == transcript and args.overwrite is None else args.overwrite
+    args.overwrite = confirm_overwrite((output,), overwrite)
     document = load_transcript(transcript)
     formatted = read_srt(srt, preserve_formatting=True)
     edited = [dict(cue, text=plain_text(cue["text"])) for cue in formatted]
-    updated, changed = synchronize(document, edited)
+    source_map = {}
+    updated, changed = synchronize(document, edited, source_map)
     updated.setdefault("processing", {}).setdefault("subtitle_corrections", []).append({
         "srt_path": str(srt), "transcript_path": str(transcript),
         "applied_at": datetime.now(timezone.utc).isoformat(), "changed_cues": changed,
@@ -193,17 +205,21 @@ def run_sync(args) -> int:
     # Validate and stage the normalized subtitles before publishing either file.
     # Replacing the input SRT is an intentional part of this command; overwrite
     # confirmation applies only to the JSON destination.
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=srt.parent,
-                                         prefix=f".{srt.name}.", suffix=".tmp", delete=False) as handle:
-            temporary = Path(handle.name)
-            handle.write(normalized_srt(formatted))
-        write_json_output(updated, output, args.overwrite)
-        os.replace(temporary, srt)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    from .sentence_edits import SentenceEditPlan
+    from .srt_retranslate import plan_retranslations
+    plan = SentenceEditPlan(srt.parent)
+    plan.add(output, b'')
+    plan.add(srt, b'')
+    if getattr(args, 'translate', True):
+        args.sync_output = output
+        translated = plan_retranslations(args, transcript, document, updated, source_map)
+        plan.files.update(translated.files)
+    plan.files[output] = (plan.files[output][0], (json.dumps(updated, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8'))
+    plan.files[srt] = (plan.files[srt][0], normalized_srt(formatted).encode('utf-8'))
+    # Do not overwrite concurrent source edits, including with a separate output.
+    if load_transcript(transcript) != document:
+        raise ValueError(f'Transcript changed during synchronization: {transcript}. Reload and retry.')
+    plan.publish()
     args.result_json = output
     print(f"Imported subtitle edits ({changed} changed/inserted/deleted cues).\nWrote: {output}\n"
           f"Normalized SRT timestamps and numbering: {srt}")

@@ -44,7 +44,7 @@ def settings_from_config(config, *, ocr_review_confidence=None):
                 raise ValueError("foreground_palette requires #RRGGBB colors.")
         elif key == "font":
             if value is not None and (not isinstance(value, str) or not value.strip()):
-                raise ValueError("video-translation.font must be a path or null.")
+                raise ValueError("video-translation.font must be a configured name, file path or null.")
         elif isinstance(DEFAULTS[key], str):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"Invalid video-translation.{key}.")

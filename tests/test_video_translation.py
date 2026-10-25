@@ -177,14 +177,14 @@ class CoreTests(unittest.TestCase):
         with redirect_stderr(output), patch("video_audio_translator.visual_progress.time.monotonic", side_effect=[0,0,1,5,10,11]):
             progress = VideoProgress("Visual OCR", 200)
             progress.update(0,"0 calls")
-            progress.update(20,"1 call")  # Throttled to avoid frequent progress output.
+            progress.update(20,"1 call")  # A new percentage reports immediately.
             progress.update(100,"10 calls")
             progress.update(250,"20 calls")  # Duration metadata may underestimate length.
             progress.update(250,"20 calls",complete=True)
         lines = output.getvalue().splitlines()
-        self.assertEqual([line.split(" |")[0].strip() for line in lines], ["0%","50%","99%","100%"])
-        self.assertIn("100.0/200.0s",lines[1])
-        self.assertTrue(lines[1].startswith(" 50% | elapsed    5s | ETA    5s | Visual OCR"))
+        self.assertEqual([line.split(" |")[0].strip() for line in lines], ["0%","10%","50%","99%","100%"])
+        self.assertIn("100.0/200.0s",lines[2])
+        self.assertTrue(lines[2].startswith(" 50% | elapsed    5s | ETA    5s | Visual OCR"))
 
     def test_progress_duration_uses_video_length_and_preview_without_timestamp_offset(self):
         from video_audio_translator.visual_progress import video_duration, VideoProgress
@@ -199,7 +199,10 @@ class CoreTests(unittest.TestCase):
         with redirect_stderr(output):
             progress = VideoProgress("Visual OCR",None)
             progress.update(10,"2 calls")
+            progress.update(10.5,"another call")
             progress.update(11,"3 calls",complete=True)
+            progress.update(11,"3 calls",complete=True)
+        self.assertEqual(len(output.getvalue().splitlines()), 2)
         self.assertIn("duration unknown",output.getvalue())
         self.assertIn("100%",output.getvalue())
 
@@ -682,7 +685,8 @@ class MediaTests(unittest.TestCase):
                     for track in doc["tracks"]:
                         for observation in track["observations"]:
                             if observation["sample_image"]:
-                                self.assertTrue(Path(observation["sample_image"]).is_file())
+                                self.assertEqual(Path(observation["sample_image"]).name, observation["sample_image"])
+                                self.assertTrue((folder / observation["sample_image"]).is_file())
                 elif mode == "none":
                     self.assertFalse(list(folder.glob("*.jpg")))
                     self.assertTrue(all(record["image"] is None for record in doc["frame_ocr"]["frames"]))
@@ -743,7 +747,7 @@ class MediaTests(unittest.TestCase):
                 return len(text.split())
             def translate_batch(self, texts):
                 self.calls.append(texts)
-                return ["Temperature" for _ in texts]
+                return ["&lt; &lt; Temperature &gt; &gt;" for _ in texts]
         model = {"backend": "fake", "files": []}
         with patch("video_audio_translator.video_translation.backend_class", return_value=Translator), \
              patch("video_audio_translator.video_translation.ensure_model"), \
@@ -753,9 +757,16 @@ class MediaTests(unittest.TestCase):
             out = self.root/"translated.json"
             result = translate_tracks(self.args, doc, out, model, model_path)
             self.assertEqual(Translator.calls, [["Temperatur"]])
-            self.assertEqual([t["translated_text"] for t in result["tracks"]], ["Temperature"]*2)
+            self.assertEqual([t["translated_text"] for t in result["tracks"]], ["« Temperature »"]*2)
+            self.assertEqual([t['translation_model_text'] for t in result['tracks']], ['&lt; &lt; Temperature &gt; &gt;']*2)
             translate_tracks(self.args, doc, out, model, model_path)
             self.assertEqual(len(Translator.calls),1)
+            config = self.root/'cleanup-config.json'
+            config.write_text(json.dumps({'translation-cleanup': {'fixed': [], 'regex': []}}), encoding='utf-8')
+            self.args.config_path = config
+            raw_again = translate_tracks(self.args, doc, out, model, model_path)
+            self.assertEqual(raw_again['tracks'][0]['translated_text'], '&lt; &lt; Temperature &gt; &gt;')
+            self.assertEqual(len(Translator.calls), 1)
 
     def test_reviewed_translated_json_can_be_retranslated_from_source_to_new_target(self):
         from video_audio_translator.visual_review import ReviewSession
@@ -981,8 +992,11 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(list(path.with_suffix(".review").glob("f-*.jpg")))
             self.assertTrue(all(track["id"].startswith("t-") for track in doc["tracks"]))
             for track in doc["tracks"]:
-                self.assertTrue(Path(track["review_crop"]).is_file())
-                self.assertTrue(Path(track["review_image"]).is_file())
+                self.assertEqual(Path(track["review_crop"]).name, track["review_crop"])
+                self.assertEqual(Path(track["review_image"]).name, track["review_image"])
+                directory = Path(doc['processing']['review_directory'])
+                self.assertTrue((directory / track["review_crop"]).is_file())
+                self.assertTrue((directory / track["review_image"]).is_file())
             for track in doc["tracks"][:2]:
                 self.assertFalse(track["enabled"])
                 self.assertTrue(track["reviewed"])

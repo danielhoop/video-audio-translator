@@ -8,9 +8,11 @@ def summarize_frame_text(texts):
     return {"raw_texts": ordered, "raw_text": combined, "raw_text_length": len(combined)}
 
 
-def current_frame_lengths(tracks):
+def current_frame_lengths(tracks, *, timestamp=None):
     """Length of newline-joined enabled source/current target regions, with duplicates."""
-    enabled = [track for track in tracks if track.get("enabled", True) and not track.get("merge_hidden")]
+    from .visual_timeline import active_at
+    enabled = [track for track in tracks if track.get("enabled", True) and not track.get("merge_hidden")
+               and (timestamp is None or active_at(track, timestamp))]
     source = [track["text"] for track in enabled if track.get("text")]
     target = [track["translated_text"] for track in enabled
               if track.get("translated_text") and not track.get("_translation_request")]
@@ -29,8 +31,8 @@ def frame_text_signature(document):
 def update_frame_text_lengths(document):
     from .visual_transfer import frames_for_transfer
     tracks = {track["id"]: track for track in document["tracks"]}
-    frames = {frame["name"]: current_frame_lengths(tracks[identifier] for identifier in frame["track_ids"]
-                                                if identifier in tracks)
+    frames = {frame["name"]: current_frame_lengths((tracks[identifier] for identifier in frame["track_ids"]
+                                                 if identifier in tracks), timestamp=frame["timestamp"])
               for frame in frames_for_transfer(document)}
     return dict(document, frame_text_lengths={"version": 1, "separator": "\n", "enabled_only": True,
                                              "exclude_outdated_translations": False, "frames": frames})

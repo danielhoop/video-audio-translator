@@ -60,10 +60,13 @@ def run_text_mux(args, video_path, audio_path, output_path, language):
     document = select_visual_range(document, args, duration)
     report_path = output_path.with_suffix(".render.json")
     protected = {video_path, audio_path, audio_path.with_suffix(".json"), text_path}
-    for name in ("config_path", "font"):
+    for name in ("config_path",):
         path = getattr(args, name, None)
         if path is not None:
             protected.add(path.expanduser().resolve())
+    from .fonts import font_selection
+    if getattr(args, "font", None):
+        protected.add(font_selection(args.font, read_config(args.config_path))[1])
     for path in (output_path, report_path):
         if path in protected:
             raise ValueError(f"Visual mux output/report must not replace an input: {path}")

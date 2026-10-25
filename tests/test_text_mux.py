@@ -23,7 +23,7 @@ class TextMuxOptionsTests(unittest.TestCase):
         mux = parser.parse_args(["mux", "--input", "movie.mp4", "--audio", "speech.m4a",
                                  "--with-text", "visual.en.json", "--font", "font.ttf"])
         self.assertEqual(mux.with_text, Path("visual.en.json"))
-        self.assertEqual(mux.font, Path("font.ttf"))
+        self.assertEqual(mux.font, "font.ttf")
         visual = parser.parse_args(["translate-video-text", "--input", "movie.mp4",
                                     "--translated-audio", "speech.m4a"])
         self.assertEqual(visual.translated_audio, Path("speech.m4a"))
@@ -107,6 +107,45 @@ class TextMuxMediaTests(unittest.TestCase):
         self.assertEqual(self.sample.media.read_bytes(), video_before)
         self.assertEqual(self.sample.audio.read_bytes(), audio_before)
         self.assertEqual(self.args.result_video, self.output)
+
+    def test_real_assembly_combines_audio_and_visual_warning_metadata(self):
+        from video_audio_translator.stage_warnings import warning_record
+        shared = warning_record('transcribe', 'LOW_CONFIDENCE', 'Review source.', source_segment_ids=['s1'])
+        visual = warning_record('translate-video-text', 'VISUAL_REVIEW', 'Review overlay.')
+        speech = warning_record('synthesize', 'UNSPOKEN_DIGITS', 'Review a number.')
+        self.document.setdefault('processing', {})['warnings'] = {
+            'transcribe': [shared], 'translate-video-text': [visual]}
+        save_json(self.text, self.document, True)
+        self.sample.audio.with_suffix('.json').write_text(json.dumps({
+            'task': 'synthesize', 'source': {'path': str(self.sample.media), 'audio_stream': 0},
+            'processing': {'warnings': {'transcribe': [shared], 'synthesize': [speech]}}}), encoding='utf-8')
+        original = self.text.read_bytes()
+        errors = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+            self.assertEqual(run_mux(self.args), 0)
+        report = json.loads(self.output.with_suffix('.render.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(report['processing']['warnings']['transcribe']), 1)
+        self.assertEqual(report['processing']['warnings']['synthesize'], [speech])
+        self.assertEqual(report['processing']['warnings']['translate-video-text'], [visual])
+        self.assertIn('UNSPOKEN_DIGITS', errors.getvalue())
+        self.assertEqual(self.text.read_bytes(), original)
+
+    def test_plain_mux_displays_inherited_warnings_without_creating_result_json(self):
+        from video_audio_translator.stage_warnings import warning_record
+        self.args.with_text = None
+        finding = warning_record('synthesize', 'SPEECH_OVERLAP', 'Review narration timing.')
+        self.sample.audio.with_suffix('.json').write_text(json.dumps({
+            'task': 'synthesize', 'source': {'path': str(self.sample.media), 'audio_stream': 0},
+            'processing': {'warnings': {'synthesize': [finding]}}}), encoding='utf-8')
+        errors = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+            self.assertEqual(run_mux(self.args), 0)
+        self.assertTrue(self.output.is_file())
+        self.assertIn('SPEECH_OVERLAP', errors.getvalue())
+        self.assertEqual(self.args.result_warnings['synthesize'], [finding])
+        self.assertFalse(self.output.with_suffix('.json').exists())
+        self.assertFalse(self.output.with_suffix('.render.json').exists())
+        self.assertTrue(self.output.with_suffix('.warnings.log').is_file())
 
     def test_range_from_full_visual_json_accepts_cropped_narration(self):
         import av

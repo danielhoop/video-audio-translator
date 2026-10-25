@@ -10,14 +10,10 @@ def review_frame_mode(document):
 
 def review_frame_path(session, frame):
     """Look up referenced JPEGs only when the recorded policy is all."""
-    from pathlib import Path
-
     if review_frame_mode(session.document) != "all" or not frame.get("image"):
         return None
-    candidates = [session.review_directory / frame["name"]]
-    path = Path(frame["image"])
-    candidates.extend((path, session.path.parent / path))
-    return next((path for path in candidates if path.is_file()), None)
+    path = session.review_directory / frame["image"]
+    return path if path.is_file() else None
 
 
 def load_frame_thumbnail(session, frame):
@@ -62,7 +58,7 @@ def save_parent_review_frames(document, media, directory):
             image.thumbnail((1280, 1280))
             path = directory / (record["id"] + ".jpg")
             measured("save_context", image.save, path)
-            paths[frame.pts] = str(path)
+            paths[frame.pts] = path.name
             if len(paths) == len(selected):
                 break
     if len(paths) != len(selected):

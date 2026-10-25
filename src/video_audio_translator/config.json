@@ -1,11 +1,42 @@
 {
+  "models": {
+    "fonts": {
+      "Times New Roman": {
+        "path": "C:/Windows/Fonts/times.ttf",
+        "url": null
+      },
+      "Arial": {
+        "path": "C:/Windows/Fonts/arial.ttf",
+        "url": null
+      },
+      "Courier New": {
+        "path": "C:/Windows/Fonts/cour.ttf",
+        "url": null
+      },
+      "Tinos": {
+        "path": "models/fonts/tinos/Tinos-Regular.ttf",
+        "url": "https://raw.githubusercontent.com/notofonts/noto-fonts/71d0a9e78ae4257499cabd4a8ad3e5e976c5c352/hinted/ttf/Tinos/Tinos-Regular.ttf"
+      },
+      "Noto Sans": {
+        "path": "models/fonts/noto-sans/NotoSans-Regular.ttf",
+        "url": "https://raw.githubusercontent.com/notofonts/noto-fonts/71d0a9e78ae4257499cabd4a8ad3e5e976c5c352/hinted/ttf/NotoSans/NotoSans-Regular.ttf"
+      },
+      "Noto Serif": {
+        "path": "models/fonts/noto-serif/NotoSerif-Regular.ttf",
+        "url": "https://raw.githubusercontent.com/notofonts/noto-fonts/71d0a9e78ae4257499cabd4a8ad3e5e976c5c352/hinted/ttf/NotoSerif/NotoSerif-Regular.ttf"
+      },
+      "Noto Sans Mono": {
+        "path": "models/fonts/noto-sans-mono/NotoSansMono-Regular.ttf",
+        "url": "https://raw.githubusercontent.com/notofonts/noto-fonts/71d0a9e78ae4257499cabd4a8ad3e5e976c5c352/archive/hinted/NotoSansMono/NotoSansMono-Regular.ttf"
+      }
+    }
+  },
   "defaults": {
     "diarize": {
       "input": null,
       "output": null,
       "media": null,
       "audio-stream": null,
-      "config": null,
       "overwrite": null,
       "verbose": false,
       "diarization-model-path": null,
@@ -19,8 +50,7 @@
       "input": null,
       "verbose": false,
       "auto-install": null,
-      "pause-on-error": "auto",
-      "config": null
+      "pause-on-error": "auto"
     },
     "mux": {
       "input": null,
@@ -30,13 +60,12 @@
       "text-background-sampling": null,
       "font": null,
       "output": null,
-      "language": "en",
+      "language": null,
       "audio-stream": null,
       "overwrite": null,
       "verbose": false,
       "auto-install": null,
       "pause-on-error": "auto",
-      "config": null,
       "from": 0,
       "to": null,
       "sequence-length": null
@@ -45,14 +74,12 @@
       "device-index": 0,
       "verbose": false,
       "auto-install": null,
-      "pause-on-error": "auto",
-      "config": null
+      "pause-on-error": "auto"
     },
     "transcribe": {
       "backend": null,
       "list-backends": false,
       "model-path": null,
-      "config": null,
       "input": null,
       "output": null,
       "source-language": "auto",
@@ -85,7 +112,6 @@
       "input": null,
       "output": null,
       "model-path": null,
-      "config": null,
       "source-language": null,
       "target-language": null,
       "device": "cpu",
@@ -110,9 +136,9 @@
       "speaker-voice": [],
       "pronunciation-map": null,
       "model-path": null,
-      "config": null,
       "device": "cuda",
       "speed": 1.0,
+      "stop-on-prep-error": true,
       "auto-speedup": false,
       "retry-speedup": false,
       "audio-bitrate": null,
@@ -138,7 +164,6 @@
       "voice": null,
       "speaker-voice": [],
       "backend-option": [],
-      "config": null,
       "overwrite": null,
       "verbose": false,
       "pause-on-error": "auto"
@@ -167,21 +192,21 @@
       "translate-visual-text": "no"
     },
     "sync-srt-to-json": {
+      "translate": true,
+      "auto-install": null,
       "input": null,
       "transcript": null,
       "output": null,
       "overwrite": null,
       "verbose": false,
-      "pause-on-error": "auto",
-      "config": null
+      "pause-on-error": "auto"
     },
     "review-transcript": {
       "input": null,
       "output": null,
       "overwrite": null,
       "verbose": false,
-      "pause-on-error": "auto",
-      "config": null
+      "pause-on-error": "auto"
     },
     "review-video-text": {
       "input": null,
@@ -190,16 +215,14 @@
       "field": null,
       "verbose": false,
       "auto-install": null,
-      "pause-on-error": "auto",
-      "config": null
+      "pause-on-error": "auto"
     },
     "mirror-config": {
       "input": null,
       "output": null,
       "overwrite": null,
       "verbose": false,
-      "pause-on-error": "auto",
-      "config": null
+      "pause-on-error": "auto"
     },
     "translate-video-text": {
       "input": null,
@@ -253,12 +276,29 @@
       "verbose": false,
       "auto-install": null,
       "pause-on-error": "auto",
-      "config": null,
       "translated-audio": null,
       "audio-stream": null,
       "from": 0,
       "to": null,
       "sequence-length": null
+    }
+  },
+  "transliteration_maps": [{"source":["de"],"target":["ru"],"map":{"Eu":"Ой","eu":"ой","äu":"ой","Ju":"Ю","ju":"ю","Ja":"Я","ja":"я","Jo":"Ё","jo":"ё","Tsch":"Ч","tsch":"ч","Scha":"Ша","scha":"ша","Schu":"Шу","schu":"шу","Schi":"Ши","schi":"ши","Scho":"Шо","scho":"шо","Sho":"Шо","sho":"шо","Sche":"Ше","sche":"ше","Sch":"Ш","sch":"ш","ß":"сс","ss":"сс","Ts":"Ц","ts":"ц","Qu":"Кв","qu":"кв","QU":"КВ","qU":"кВ","Q":"К","q":"к","Ch":"Х","ch":"х","C":"К","c":"к","H":"Х","h":"х","J":"Й","j":"й","Y":"Й","y":"й","A":"А","a":"а","K":"К","k":"к","M":"М","m":"м","O":"О","o":"о","T":"Т","t":"т","V":"В","v":"в","W":"В","w":"в","E":"Е","e":"е","N":"Н","n":"н","R":"Р","r":"р","S":"З","s":"з","U":"У","u":"у","B":"Б","b":"б","G":"Г","g":"г","D":"Д","d":"д","Z":"Ц","z":"ц","I":"И","i":"и","L":"Л","l":"л","P":"П","p":"п","F":"Ф","f":"ф","Ä":"Э","ä":"э","X":"Кс","x":"кс"}}],
+  "number-harmonization": {
+    "grouping-separators": ["'", "’", " ", "\u00a0", "\u202f"],
+    "input-decimal-separators": [",", "."],
+    "three-digit-separator": "grouping",
+    "zero-integer-is-decimal": true,
+    "decimal-separators": {"default": ".", "de": ",", "ru": ",", "uk": ",", "en": ".", "fr": ",", "es": ",", "it": ",", "pt": ","},
+    "overrides": {}
+  },
+  "speech-review": {
+    "audio-padding": 0.35,
+    "sample-rate": 24000,
+    "dependencies": {
+      "av": {"module": "av", "requirement": "av>=11"},
+      "numpy": {"module": "numpy", "requirement": "numpy"},
+      "sounddevice": {"module": "sounddevice", "requirement": "sounddevice>=0.5,<1"}
     }
   },
   "visual-review": {},
@@ -554,11 +594,12 @@
         "adapter": "video_audio_translator.backends.silero:SileroBackend",
         "runtime": "pytorch",
         "version_distribution": "torch",
-        "runtime_distributions": ["torch", "numpy", "av"],
+        "runtime_distributions": ["torch", "numpy", "av", "num2words"],
         "dependencies": {
           "torch": {"module": "torch", "requirement": "torch>=2.6,<3"},
           "numpy": {"module": "numpy", "requirement": "numpy>=1.26"},
-          "av": {"module": "av", "requirement": "av>=11"}
+          "av": {"module": "av", "requirement": "av>=11"},
+          "num2words": {"module": "num2words", "requirement": "num2words==0.5.14"}
         },
         "parameter_mappings": {
           "apply_tts": {"text": "text", "voice": "speaker", "sample_rate": "sample_rate"}
@@ -797,6 +838,7 @@
   },
   "synthesize": {
     "default_model": "kokoro",
+    "prevent_sync_problems_languages": ["ru", "uk"],
     "default_models_by_language": {"ru": "silero-ru", "uk": "piper-uk"},
     "models": {
       "silero-ru": {
@@ -806,6 +848,7 @@
         "license": "CC-BY-NC-4.0",
         "directory": "models/silero-v5_6-ru",
         "model_file": "v5_6_ru.pt",
+        "text_normalization": {"number_language": "ru", "percent_word": "процентов", "leading_zeroes": "digit-by-digit"},
         "sample_rate": 24000,
         "max_text_characters": 800,
         "files": [
@@ -815,7 +858,8 @@
         "languages": {
           "ru": {
             "voice_ids": ["aidar", "baya", "kseniya", "xenia", "eugene"],
-            "default_voice_ids": ["aidar"]
+            "requires_spoken_numbers": true,
+            "default_voice_ids": ["eugene"]
           }
         }
       },
@@ -868,7 +912,7 @@
           {"name": "MODEL_CARD.md", "url": "https://huggingface.co/rhasspy/piper-voices/resolve/{revision}/uk/uk_UA/ukrainian_tts/medium/MODEL_CARD"}
         ],
         "voice_ids": ["lada", "mykyta", "tetiana"],
-        "languages": {"uk": {"voice_ids": ["lada", "mykyta", "tetiana"], "default_voice_ids": ["mykyta"]}}
+        "languages": {"uk": {"voice_ids": ["lada", "mykyta", "tetiana"], "default_voice_ids": ["mykyta"], "requires_spoken_numbers": true}}
       },
       "kokoro": {
         "backend": "kokoro-onnx",
@@ -949,6 +993,15 @@
   },
   "translate": {
     "backend": "marian"
+  },
+  "translation-cleanup": {
+    "fixed": [
+      {"search": "&quot;", "replace": "\""}
+    ],
+    "regex": [
+      {"search": "&lt; *&lt;", "replace": "«"},
+      {"search": "&gt; *&gt;", "replace": "»"}
+    ]
   },
   "transcript-review": {
     "lookback-seconds": 20.0,

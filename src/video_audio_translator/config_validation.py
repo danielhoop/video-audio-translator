@@ -28,9 +28,9 @@ def validate_defaults(config: dict) -> None:
         for key, raw in values.items():
             if key not in actions:
                 raise ValueError(f"Unknown CLI default defaults.{command}.{key}.")
-            if key == "config":
+            if key == "global-config":
                 if raw is not None:
-                    raise ValueError(f"defaults.{command}.config cannot recursively select configuration.")
+                    raise ValueError(f"defaults.{command}.global-config cannot recursively select configuration.")
                 continue
             if command == "run" and key in RUN_DEFAULT_SOURCES and RUN_DEFAULT_SOURCES[key][1] == key:
                 raise ValueError(f"defaults.run.{key} belongs in defaults.{RUN_DEFAULT_SOURCES[key][0]}.")
@@ -218,6 +218,8 @@ def run_config_validation(config_path: Path | None = None) -> int:
                 finite_values(item, f"{location}[{index}]")
 
     check("JSON values", finite_values, config)
+    from .translation_cleanup import TranslationCleanup
+    check('translation-cleanup', TranslationCleanup, config.get('translation-cleanup', {}))
     registry = config.get("backends", {})
     if not isinstance(registry, dict):
         errors.append("backends must be an object.")
@@ -243,9 +245,17 @@ def run_config_validation(config_path: Path | None = None) -> int:
     check("synthesis defaults", validate_routing, config)
     check("diarize", validate_diarization, config, config_path)
     check("defaults", validate_defaults, config)
+    from .config_mirror import validate_transliteration_maps
+    check("transliteration_maps", validate_transliteration_maps, config.get("transliteration_maps", []))
+    from .number_harmonization import validate_settings as validate_number_settings
+    check("number-harmonization", validate_number_settings, config.get("number-harmonization", {}))
+    from .speech_review_preview import validate_review_settings as validate_speech_review
+    check("speech-review", validate_speech_review, config.get("speech-review", {}))
     check("transcript-review", validate_review, config)
     from .visual_text import settings_from_config
     check("video-translation", settings_from_config, config)
+    from .fonts import font_registry
+    check("models.fonts", font_registry, config)
     from .visual_dictionary import dictionary_settings
     check("dictionary-review", dictionary_settings, config)
     if errors:

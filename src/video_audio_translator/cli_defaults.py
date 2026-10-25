@@ -1,11 +1,12 @@
 """Apply validated JSON defaults without changing explicit CLI arguments."""
 
 import argparse
+import json
 import math
 import re
 from pathlib import Path
 
-from .backend_registry import read_config
+from .backend_registry import read_config, read_global_config
 
 
 RUN_DEFAULT_SOURCES = {
@@ -16,7 +17,7 @@ RUN_DEFAULT_SOURCES = {
         "auto-install", "pause-on-error", "give-transcription-details")},
     **{key: ("synthesize", key) for key in (
         "synth-model", "voice", "speaker-voice", "speed", "auto-speedup", "retry-speedup", "audio-bitrate",
-        "max-segments", "max-drift", "overlap-threshold", "pronunciation-map")},
+        "max-segments", "max-drift", "overlap-threshold", "pronunciation-map", "stop-on-prep-error")},
     "target-language": ("translate", "target-language"), "output": ("translate", "output"),
     "batch-size": ("translate", "batch-size"),
     "transcription-output": ("transcribe", "output"), "speech-output": ("synthesize", "output"),
@@ -132,21 +133,104 @@ def default_value(action, raw, key: str, command: str, config: dict):
     return value
 
 
+DEFAULT_PRECEDENCE = "arguments-metadata-project-global"
+PRECEDENCE_SOURCES = ("arguments", "metadata", "project", "global")
+
+
+def parse_config_precedence(value: str) -> tuple[str, ...]:
+    if not isinstance(value, str):
+        raise ValueError("--config-precedence must list arguments, metadata, project and global exactly once.")
+    parts = [part.strip().lower() for part in re.split(r"[-,]", value)]
+    if len(parts) != 4 or set(parts) != set(PRECEDENCE_SOURCES) or len(set(parts)) != 4:
+        raise ValueError("--config-precedence must contain arguments, metadata, project and global exactly once, separated by '-' or ','.")
+    return tuple(parts)
+
+
+def _invocation_value(invocation: list[str] | None, option: str) -> str | None:
+    if not invocation:
+        return None
+    for index, token in enumerate(invocation):
+        if token == option and index + 1 < len(invocation):
+            return invocation[index + 1]
+        if token.startswith(option + "="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _metadata_defaults(invocation: list[str] | None) -> dict:
+    """Return only command defaults explicitly owned by input JSON metadata."""
+    if not invocation:
+        return {}
+    command = next((token for token in invocation if token in command_parsers(build_parser_without_defaults())), None)
+    if command is None or command in ("mirror-config", "validate-config", "check-gpu", "list-audio-tracks"):
+        return {}
+    input_path = None
+    for index, token in enumerate(invocation):
+        if token == "--input" and index + 1 < len(invocation):
+            input_path = Path(invocation[index + 1])
+            break
+        if token.startswith("--input="):
+            input_path = Path(token.split("=", 1)[1])
+            break
+    if input_path is None:
+        return {}
+    input_path = input_path.expanduser().resolve()
+    try:
+        if input_path.suffix.lower() != ".json" or not input_path.is_file():
+            return {}
+        document = json.loads(input_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(document, dict):
+            return {}
+        processing = document.get("processing", {})
+        if not isinstance(processing, dict):
+            return {}
+        defaults = processing.get("command_defaults", {})
+        if not isinstance(defaults, dict):
+            return {}
+        resolved = {name: dict(values) for name, values in defaults.items()
+                    if isinstance(name, str) and isinstance(values, dict)}
+        if document.get("kind") == "visual-text" and command == "translate-video-text":
+            from .config_mirror import _areas
+            visual_values = _areas(document).get("defaults", {}).get(command, {})
+            resolved[command] = {**visual_values, **resolved.get(command, {})}
+        return resolved
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return {}
+
+
+def build_parser_without_defaults():
+    from .cli import build_parser
+    return build_parser(use_config_defaults=False)
+
+
 def apply_config_defaults(parser, config_path: Path | None, invocation: list[str] | None = None) -> None:
     config = read_config(config_path)
-    defaults = config.get("defaults", {})
-    if not isinstance(defaults, dict):
-        return
+    global_config = read_global_config(config_path)
+    defaults = global_config.get("defaults", {}) if isinstance(global_config.get("defaults", {}), dict) else {}
+    project_raw = _invocation_value(invocation, "--project-config")
+    project = {}
+    if project_raw:
+        try:
+            project_data = json.loads(Path(project_raw).expanduser().read_text(encoding="utf-8-sig"))
+            project = project_data.get("defaults", {}) if isinstance(project_data, dict) else {}
+            if not isinstance(project, dict):
+                project = {}
+        except (OSError, UnicodeError, ValueError):
+            project = {}
+    metadata = _metadata_defaults(invocation)
+    precedence = parse_config_precedence(_invocation_value(invocation, "--config-precedence") or DEFAULT_PRECEDENCE)
     children = command_parsers(parser)
     # Apply stage defaults first; run then inherits the validated results.
     for command in [key for key in children if key != "run"] + (["run"] if "run" in children else []):
         child = children[command]
-        values = defaults.get(command, {})
-        if not isinstance(values, dict):
-            values = {}
+        sources = {
+            "metadata": metadata.get(command, {}) if isinstance(metadata.get(command, {}), dict) else {},
+            "project": project.get(command, {}) if isinstance(project.get(command, {}), dict) else {},
+            "global": defaults.get(command, {}) if isinstance(defaults.get(command, {}), dict) else {},
+        }
         hard_defaults = {action.dest: action.default for action in child._actions}
         for action in child._actions:
-            if not action.option_strings or action.dest in ("help", "config_path"):
+            if not action.option_strings or action.dest in ("help", "config_path", "project_config_path", "config_precedence"):
                 continue
             key = action.option_strings[0].lstrip("-")
             if isinstance(action, argparse._AppendAction) and any(
@@ -159,12 +243,22 @@ def apply_config_defaults(parser, config_path: Path | None, invocation: list[str
                 action.default = owner_action.default
                 if action.required and action.default is not None:
                     action.required = False
-            if key not in values:
+            value = None
+            found = False
+            for source in precedence:
+                if source == "arguments":
+                    continue
+                values = sources[source]
+                if key not in values:
+                    continue
+                try:
+                    value = default_value(action, values[key], key, command, config)
+                    found = True
+                    break
+                except (ValueError, TypeError, OverflowError, argparse.ArgumentTypeError):
+                    continue  # Missing/invalid value falls through to the next source.
+            if not found:
                 continue
-            try:
-                value = default_value(action, values[key], key, command, config)
-            except (ValueError, TypeError, OverflowError, argparse.ArgumentTypeError):
-                continue  # Keep exactly the original hard-coded default.
             action.default = value
             action.config_override = value is not None
             if action.required and value is not None:

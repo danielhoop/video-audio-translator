@@ -17,12 +17,29 @@ def merge_spans(spans):
     return result
 
 
-def display_spans(track):
+def display_spans(track, *, include_hidden=False):
     if track.get("copy_backup", False) or track.get("merge_hidden", False):
         return []
-    if "display_spans" in track:
-        return [(span["start"], span["end"]) for span in track["display_spans"]]
-    return [(track["start"], track["end"])]
+    spans = ([(span["start"], span["end"]) for span in track["display_spans"]]
+             if "display_spans" in track else [(track["start"], track["end"])])
+    return spans if include_hidden or not track.get("hidden_spans") else subtract_spans(spans, [
+        (span["start"], span["end"]) for span in track.get("hidden_spans", [])])
+
+
+def hidden_at(track, timestamp):
+    return any(span["start"] <= timestamp < span["end"] for span in track.get("hidden_spans", []))
+
+
+def frame_window(document, frames, name):
+    """A sample owns time up to the next sample, capped by its sampling interval."""
+    frame = next(frame for frame in frames if frame["name"] == name)
+    start = frame["timestamp"]
+    duration = document["source"]["duration"]
+    interval = document.get("processing", {}).get("interval", 1)
+    if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0:
+        interval = 1
+    following = min((other["timestamp"] for other in frames if other["timestamp"] > start), default=duration)
+    return start, min(duration, start + interval, following)
 
 
 def active_at(track, timestamp):
@@ -49,6 +66,11 @@ def stored_spans(spans):
 
 
 def validate_display_spans(track, duration):
+    if "hidden_spans" in track:
+        try:
+            validate_display_spans({"display_spans": track["hidden_spans"]}, duration)
+        except ValueError as error:
+            raise ValueError(str(error).replace("display_spans", "hidden_spans")) from error
     if "merge_hidden" in track and type(track["merge_hidden"]) is not bool:
         raise ValueError("Visual merge_hidden must be boolean.")
     if "merged_from" in track and (not isinstance(track["merged_from"], list)
@@ -75,10 +97,10 @@ def validate_display_spans(track, duration):
         previous_end = span["end"]
 
 
-def timeline_membership(frames, tracks):
+def timeline_membership(frames, tracks, *, include_hidden=False):
     """Use the same half-open intervals for frame lists, search and rendering."""
     events = sorted((time, kind, index) for index, track in enumerate(tracks)
-                    for start, end in display_spans(track)
+                    for start, end in display_spans(track, include_hidden=include_hidden)
                     for time, kind in ((start, 1), (end, 0)))
     active, position = set(), 0
     for frame in sorted(frames, key=lambda frame: (frame["timestamp"], frame["name"])):
@@ -123,15 +145,15 @@ def prepare_hard_copy(original, sources, frames, *, complete_review=False):
                 else:
                     track.pop(key, None)
             track.pop("copy_backup", None)
-            track["display_spans"] = stored_spans(merge_spans([*display_spans(before), *windows]))
+            track["display_spans"] = stored_spans(merge_spans([*display_spans(before, include_hidden=True), *windows]))
             if complete_review:
                 track["done"] = True
         elif not track.get("copy_backup", False):
-            remaining = subtract_spans(display_spans(track), windows)
-            if remaining == display_spans(track):
+            remaining = subtract_spans(display_spans(track, include_hidden=True), windows)
+            if remaining == display_spans(track, include_hidden=True):
                 continue
             track.setdefault("copy_backup_state", {
-                "enabled": before["enabled"], "display_spans": stored_spans(display_spans(before))})
+                "enabled": before["enabled"], "display_spans": stored_spans(display_spans(before, include_hidden=True))})
             track["display_spans"] = stored_spans(remaining)
             if not remaining:
                 track.update(enabled=False, copy_backup=True, done=True)

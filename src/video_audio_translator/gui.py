@@ -6,7 +6,7 @@ import queue
 import threading
 from pathlib import Path
 
-from .gui_commands import (PIPELINE_STEPS, actions, choices, command_arguments, default_label,
+from .gui_commands import (PIPELINE_STEPS, actions, choices, command_arguments, default_label, form_actions,
                            display_command, flag, parsers, path_role, pipeline_page,
                            process_command, validate_arguments, values_from_arguments)
 from .gui_discovery import Inventory, discover, suggestions
@@ -15,7 +15,7 @@ from .gui_process import CommandProcess
 
 # Keep review helpers next to the stages whose artifacts they operate on.
 MAIN_WORKFLOW = ("transcribe", "diarize", "review-transcript",
-                 "sync-srt-to-json", "translate", "prepare-speech", "synthesize",
+                 "sync-srt-to-json", "translate", "prevent-sync-problems", "prepare-speech", "synthesize",
                  "translate-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
 
 
@@ -44,7 +44,7 @@ def copyable_checkbutton(parent, **options):
 def main(argv=None):
     bootstrap = argparse.ArgumentParser(description="Separate desktop launcher for video-audio-translator.")
     bootstrap.add_argument("path", nargs="?", type=Path, help="Initial file or folder to search.")
-    bootstrap.add_argument("--config", type=Path, help="Application configuration JSON.")
+    bootstrap.add_argument("--global-config", dest="config", type=Path, help="Global application configuration JSON.")
     bootstrap.add_argument("--working-directory", type=Path,
                            help="Override saved working directory; first-start default: current project folder.")
     args = bootstrap.parse_args(argv)
@@ -482,7 +482,7 @@ class CommandForm:
                   wraplength=980).pack(anchor="w", pady=(0, 8))
         self.host = ttk.Frame(outer)
         self.host.pack(fill="both", expand=True)
-        all_actions = actions(self.parser)
+        all_actions = form_actions(self.parser)
         for action in all_actions:
             self.variables[action.dest] = tk.StringVar()
         if config:
@@ -508,6 +508,7 @@ class CommandForm:
                     "validate-config": "Validate the selected configuration before processing.",
                     "transcribe": "Create a source transcript. If skipped, choose an existing source JSON in Transcription output.",
                     "translate": "Translate the transcript. If skipped, choose an existing target JSON in Output.",
+                    "prevent-sync-problems": "Find Latin words in Cyrillic languages and handle transcription.",
                     "prepare-speech": "Optional: prepare pronunciations in place using the movie language config or a selected map.",
                     "synthesize": "Create narration. If skipped, choose existing narration in Speech output for later video assembly.",
                     "translate-video-text": "Optional: choose extract or extract-and-integrate to enable visual text processing. Default: no.",
@@ -531,7 +532,7 @@ class CommandForm:
         copyable_button(controls, text="Reload config defaults", command=self.reload_defaults).pack(side="left", padx=8)
         if os.name == "nt":
             copyable_button(controls, text="Powershell <> cmd", command=self.toggle_command_shell).pack(side="left")
-        self.start_button = copyable_button(controls, text="Open existing review GUI" if command == "review-video-text" else "Start command", command=self.start)
+        self.start_button = copyable_button(controls, text="Start command", command=self.start)
         self.start_button.pack(side="right")
         self.next_button = copyable_button(controls, text="Next →", command=self.next)
         self.next_button.pack(side="right", padx=8)
@@ -659,7 +660,7 @@ class CommandForm:
         self.heading.configure(text=f"{self.index + 1} / {len(self.page_order)}   {label}")
         self.back_button.configure(state="normal" if self.index else "disabled")
         self.next_button.configure(state="disabled" if name == "review" else "normal")
-        self.start_button.configure(state="normal" if name == "review" else "disabled")
+        self.start_button.configure(state="normal")
         self.update_preview()
 
     def next(self):
@@ -769,6 +770,8 @@ class CommandForm:
         from tkinter import filedialog
         name = flag(action)[2:]
         options = {"parent": self.window, "initialdir": str(self.cwd)}
+        if self.command == 'prevent-sync-problems' and name == 'input':
+            options['filetypes'] = [('Translated JSON', '*.json')]
         if "model-path" in name or name == "review-directory":
             value = filedialog.askdirectory(**options)
         elif self.command == "mirror-config" and name == "output":

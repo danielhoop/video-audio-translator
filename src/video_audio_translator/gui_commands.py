@@ -13,7 +13,7 @@ from .cli import build_parser
 from .cli_defaults import command_parsers
 
 
-PIPELINE_STEPS = ("validate-config", "transcribe", "translate", "prepare-speech",
+PIPELINE_STEPS = ("validate-config", "transcribe", "translate", "prevent-sync-problems", "prepare-speech",
                   "synthesize", "translate-video-text", "mux")
 
 
@@ -24,6 +24,36 @@ def parsers(config: Path | None = None, invocation=None):
 
 def actions(parser):
     return [action for action in parser._actions if action.option_strings and action.dest != "help"]
+
+
+def form_actions(parser):
+    """Order GUI fields by everyday use, independently of CLI argument order."""
+    common = (
+        "input", "output", "transcript", "media", "audio", "with_text", "translated_audio",
+        "transcription_output", "translation_output", "ocr_output", "speech_output", "video_output",
+        "range_from", "range_to", "sequence_length",
+        "source_language", "language", "secondary_source_language", "target_language",
+        "device", "transcription_device", "translation_device", "synthesis_device", "diarization_device",
+        "synth_model", "voice", "speaker_voice", "speed", "timing", "synthesis_timing", "max_segments",
+        "pronunciation_map", "overwrite", "resume", "auto_install",
+        "skip", "stop_after", "translate", "translate_visual_text", "use_gui", "field",
+        "diarize", "multilingual_source", "audio_stream", "device_index",
+        "video_translation_interval", "family_builder", "lookahead_seconds", "minimum_frames",
+        "parent_position", "similar_frame_parent_position",
+    )
+    advanced = (
+        "backend", "transcription_backend", "translation_backend", "ocr_backend",
+        "model_path", "transcription_model_path", "translation_model_path", "synthesis_model_path",
+        "diarization_model_path", "diarization_runtime_path", "ocr_model_path",
+        "backend_option", "transcription_backend_option", "translation_backend_option",
+        "synthesis_backend_option", "ocr_backend_option",
+        "config_path", "project_config_path", "config_precedence",
+        "verbose", "pause_on_error", "list_backends", "list_backend_options",
+    )
+    ranks = {name: (0, index) for index, name in enumerate(common)}
+    ranks.update({name: (2, index) for index, name in enumerate(advanced)})
+    # Stable sorting preserves the parser's order among other specialized fields.
+    return sorted(actions(parser), key=lambda action: ranks.get(action.dest, (1, 0)))
 
 
 def flag(action):
@@ -160,7 +190,7 @@ def validate_arguments(arguments, config=None):
             if regions and not attributes:
                 raise ValueError("--mirror-added-deleted-regions also requires --mirror-attributes. "
                                  "Enable it when copying review edits, or clear the added/deleted regions option.")
-        if namespace.command in {"run", "transcribe", "translate", "synthesize", "prepare-speech"}:
+        if namespace.command in {"run", "transcribe", "translate", "synthesize", "prepare-speech", "prevent-sync-problems"}:
             if getattr(namespace, "input", None) is None:
                 raise ValueError("Choose an input file.")
         if namespace.command in {"run", "translate"} and not getattr(namespace, "target_language", None):
@@ -183,7 +213,7 @@ def pipeline_page(action):
         return "prepare-speech"
     if name.startswith("synthesis-") or name in {
         "speech-output", "synth-model", "voice", "speaker-voice", "speed", "auto-speedup",
-        "retry-speedup", "audio-bitrate", "max-segments", "max-drift", "overlap-threshold"}:
+        "retry-speedup", "audio-bitrate", "max-segments", "max-drift", "overlap-threshold", "stop-on-prep-error"}:
         return "synthesize"
     if name in {"translate-visual-text", "hide-text-for-review"}:
         return "translate-video-text"
@@ -219,6 +249,8 @@ def path_role(command, action):
         return "visual"
     if command in {"translate", "diarize"}:
         return "transcript"
+    if command == "prevent-sync-problems":
+        return "translated"
     if command in {"synthesize", "prepare-speech"}:
         return "speech-text"
     if command == "review-transcript":

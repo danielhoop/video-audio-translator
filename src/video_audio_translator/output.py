@@ -233,6 +233,8 @@ def write_json_output(document: dict, path: Path, overwrite: bool) -> None:
 
 def write_outputs(document: dict, paths: tuple[Path, Path], overwrite: bool,
                   transcription_details: bool = True) -> None:
+    from .stage_warnings import attach_warnings
+    document = attach_warnings(document)
     # Validate timing before replacing nonfinite metadata values with null.
     subtitles = render_srt(document["segments"])
     if not transcription_details:

@@ -76,7 +76,7 @@ existing visual review GUI; all review/editing actions take place in that window
 Blank parameter fields inherit CLI/configuration defaults, shown below each
 field. Repeated parameters accept **one value per line**, without shell quoting.
 The execution context selects the working directory (used for relative model and
-argument paths) and optional configuration. If you change `--config` within a
+argument paths) and optional configuration. If you change `--global-config` within a
 form, click **Reload config defaults** to refresh the displayed default hints.
 On first startup, Working directory defaults to the startup project folder.
 The source field starts with that folder's `media` subfolder if it exists, or the
@@ -95,7 +95,12 @@ The preview heading shows the selected syntax; PowerShell is the initial default
 Other platforms use POSIX shell syntax. Run copied commands from the displayed
 working directory.
 
-**Start command** invokes the CLI as a child process and opens an additional
+Settings pages put input/output files and time ranges first, followed by languages,
+devices and common processing controls. Specialized options, model paths,
+configuration overrides and diagnostic flags appear further down.
+
+**Start command** is available on every settings page, so you can launch directly
+without pressing **Next**. It invokes the CLI as a child process and opens an additional
 window with its merged output, completion/exit status, **Copy output**, and
 **Stop command**. Optionally choose a **new log filename** on the review page to
 record the complete CLI output; existing logs are protected. **Suggest...** fills
@@ -110,8 +115,9 @@ with instructions instead of asking terminal questions. Stopping a command keeps
 already completed files and resumable caches; incomplete final outputs follow
 the CLI's existing staged-publication rules.
 
-**Show command history...** lists previously started operations, newest first. Select a
-call and choose **Load settings** (or double-click it) to restore its command,
+**Show command history...** lists previously started operations, newest first.
+Repeated commands in the same working directory retain only their latest execution.
+Select a call and choose **Load settings** (or double-click it) to restore its command,
 parameters, skipped stages, configuration path and working directory into an
 editable form/wizard. It does not execute until you review and start it. The CLI
 runs with the current environment's Python; blank fields still inherit the current
@@ -130,7 +136,7 @@ To start with a search scope or a different execution context:
 
 ```powershell
 python -m video_audio_translator.gui "media/documentary.mp4"
-python -m video_audio_translator.gui "media" --config "src/video_audio_translator/config.json" --working-directory "."
+python -m video_audio_translator.gui "media" --global-config "src/video_audio_translator/config.json" --working-directory "."
 ```
 
 ## Current default models
@@ -193,10 +199,27 @@ NVIDIA drivers.
 
 Individual commands have argument tables and examples. The run section references
 those tables and explains pipeline-specific differences.
-Tables show the shipped defaults. Every command accepts `--config PATH` to select
-an application configuration; otherwise it uses
+Tables show the shipped defaults. Every command accepts `--global-config PATH` to select
+the global application configuration; otherwise it uses
 [`src/video_audio_translator/config.json`](src/video_audio_translator/config.json).
-Its `defaults` section uses exact CLI names without `--`, grouped by command:
+Every command also accepts `--project-config PATH` for a partial project configuration.
+Missing entries in the project config fall back to the global config, and missing entries
+in a selected global config fall back to the packaged config. Precedence defaults to
+`arguments-metadata-project-global`; `--config-precedence` accepts those four source names
+exactly once, separated by hyphens or commas. Explicit command-line arguments remain first.
+
+Command-owned input JSON metadata can set defaults under
+`processing.command_defaults.<command>` using exact CLI names without `--`. For example:
+
+```json
+"processing": {
+  "command_defaults": {
+    "synthesize": {"speed": 1.05}
+  }
+}
+```
+
+The global config `defaults` section uses the same CLI names without `--`, grouped by command:
 `"source-language"`, `"language-confidence-threshold"`, and so on. Explicit CLI
 arguments override config defaults. Missing or invalid values fall back to the
 hard-coded defaults shown here. “Required” means no usable configured default is
@@ -221,7 +244,7 @@ such as `skip` and stage-specific output overrides. You can configure previously
 required values, including target language
 and input paths. A missing, null, or invalid target-language default still requires
 `--target-language`. Use JSON booleans for switches and arrays for repeatable flags.
-The configuration selector itself must be supplied as `--config PATH` when using
+The configuration selector itself must be supplied as `--global-config PATH` when using
 another file; it is not recursively read from `defaults`.
 
 For every command that writes output, `--overwrite` accepts these states:
@@ -231,6 +254,10 @@ For every command that writes output, `--overwrite` accepts these states:
   or pipeline. Noninteractive runs fail with guidance without reading stdin.
 - `--overwrite` or `--overwrite true`: replace existing outputs without asking.
 - `--overwrite false`: abort when an output already exists, without asking.
+
+`sync-srt-to-json` allows its intended in-place transcript update automatically
+when overwrite is omitted. A different existing JSON output retains the policy
+above, and explicit `--overwrite false` also prevents in-place replacement.
 
 `run` checks known output paths before inference; paths that depend on automatic
 language detection are checked when resolved. Confirmation applies to the listed
@@ -333,7 +360,7 @@ transcription model together with the speech, without separation.
 | `--backend NAME` | Registered transcription adapter; available names come from the config. | Configured backend: `faster-whisper` |
 | `--list-backends` | List registered transcription adapters without input, installation, or model loading. | Disabled |
 | `--model-path DIR` | Local transcription model directory in the format required by the backend (currently CTranslate2). | `models/faster-whisper-large-v3` |
-| `--config PATH` | Application defaults, registered backends, and model configuration. | Packaged `config.json` |
+| `--global-config PATH` | Application defaults, registered backends, and model configuration. | Packaged `config.json` |
 | `--source-language CODE`, `--language CODE` | Spoken language, such as `de`, or `auto` for detection. `--language` is a compatibility alias. Default filenames use the detected language code. | `auto` |
 | `--multilingual-source` | Enable multilingual audio decoding and text-based language tags per transcript segment, with the overall source language as fallback. | Disabled |
 | `--language-confidence-threshold FRACTION` | With multilingual input, switch a segment to another language only when its confidence is strictly above this value. Range `0`–`1`. | `0.85` |
@@ -407,7 +434,7 @@ Independent section errors are reported together.
 python -m video_audio_translator validate-config
 ```
 
-Use `--config PATH` to validate another configuration file. `run` performs this
+Use `--global-config PATH` to validate another configuration file. `run` performs this
 check before its other stages by default; pass `--skip validate-config` to bypass it.
 Pipeline language compatibility checks still apply when this stage is skipped.
 Validation checks declarations; it does not check remote file availability,
@@ -429,7 +456,7 @@ language metadata, frame groups and inclusion decisions are preserved.
 | `--input PATH` | JSON containing the settings to copy. | Required |
 | `--output PATH` | Existing destination JSON or application configuration. | Required |
 | `--overwrite [true\|false]` | Approve replacement, or explicitly refuse it. | Ask interactively; otherwise fail with guidance |
-| `--config PATH` | Application configuration for command defaults. | Packaged `config.json` |
+| `--global-config PATH` | Application configuration for command defaults. | Packaged `config.json` |
 | `--verbose` | Show error tracebacks. | Disabled |
 | `--pause-on-error auto\|never` | Pause after errors in an interactive terminal. | `auto` |
 
@@ -439,7 +466,7 @@ python -m video_audio_translator mirror-config --input movie.visual.en.json --ou
 ```
 
 Changes to the packaged `config.json` become defaults for later processes. If using
-a separate configuration file, select it with `--config PATH` or in the launcher.
+a separate configuration file, select it with `--global-config PATH` or in the launcher.
 Merge controls map to `defaults.translate-video-text`; review preferences are saved
 under `visual-review`. New OCR outputs and review windows inherit those preferences,
 while existing per-JSON review settings take precedence. Mirroring validates settings
@@ -457,7 +484,7 @@ candidates as **suggested removal**; reviewing never applies those suggestions.
 | --- | --- | --- |
 | `--input PATH` | Source transcript JSON to inspect. | Required |
 | `--output PATH` | Write the SRT-style review report to this file. | Console |
-| `--config PATH` | Application configuration JSON, including review thresholds. | Packaged `config.json` |
+| `--global-config PATH` | Application configuration JSON, including review thresholds. | Packaged `config.json` |
 | `--overwrite [true\|false]` | Allow replacing an existing report, or explicitly refuse replacement. | Ask interactively on conflicts; otherwise fail with guidance |
 | `--verbose` | Show debug logs and error tracebacks. | Disabled |
 | `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
@@ -523,16 +550,24 @@ New/replaced segments inherit language and speaker from the preceding retained
 segment. At the beginning, they use the first affected original segment, or the
 document language and speaker `0` when the original is empty. Review these assignments
 around language/speaker changes. Recognition scores and word timings cannot remain
-valid after edits and are discarded for affected segments. This does not rerun
-transcription, language detection, diarization, translation, or synthesis.
+valid after edits and are discarded for affected segments. By default, dependent
+translations in the same folder are discovered from their recorded source JSON
+and refreshed for changed passages, including translations derived from those
+translations. Their JSON and SRT files are updated together, using each file's
+recorded translation model settings. All translations finish before files are
+published; originals are backed up. Synthesis must be rerun separately.
+Already synced source corrections are also detected by comparing each translation's
+saved source text with the current source JSON; no artificial SRT edits are needed.
 
 | Argument | Description | Default |
 | --- | --- | --- |
 | `--input PATH` | Edited UTF-8 SRT file. Keep cues in chronological order. | Required |
 | `--transcript PATH` | Original transcript JSON to update. | Same path as SRT with `.json` suffix |
+| `--translate [true\|false]` | Refresh dependent language JSON/SRT files. Bare flag means `true`. | `true` |
+| `--auto-install [true\|false]` | Authorize missing translation dependencies and model downloads. | Ask interactively |
 | `--output PATH` | JSON destination; `.json` is appended when missing. | Update the transcript JSON in place |
-| `--overwrite [true\|false]` | Allow replacing an existing JSON, including the original when selected explicitly. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
-| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--overwrite [true\|false]` | Allow replacing another existing JSON. Bare flag means `true`; explicit `false` also refuses in-place replacement. | In-place update allowed; different existing output asks interactively or fails noninteractively |
+| `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--verbose` | Show debug logs and error tracebacks. | Disabled |
 | `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
 | `-h`, `--help` | Print command help and exit. | — |
@@ -547,9 +582,10 @@ Updates `media/documentary_generated/documentary.de.json` and normalizes the giv
 in place: cue numbers run consecutively from 1, timestamps use comma-separated
 three-digit milliseconds, and blocks have blank separators. Subtitle text, line
 breaks, and styling are preserved. This SRT normalization requires no overwrite
-confirmation; `--overwrite` controls the JSON output only. Existing JSON requires
-interactive confirmation unless `--overwrite` is given; `--overwrite false` refuses
-replacement. Noninteractive runs require explicit authorization. Use `--output`
+confirmation; `--overwrite` controls the JSON output only. Updating the input
+transcript JSON in place needs no overwrite flag, including from the GUI or scripts.
+A different existing output requires interactive confirmation or `--overwrite true`;
+`--overwrite false` refuses all existing JSON replacements. Use `--output`
 to save to a different JSON path. Translate the updated JSON next,
 or select it using `run --skip transcribe --transcription-output PATH`.
 An empty SRT removes all segments from the corrected output.
@@ -580,7 +616,7 @@ on `transcribe` or `run` from the start.
 | `--output PATH` | Output base, JSON, or SRT path; writes both formats. | `<input-folder>/<input-stem>.diarized.json` |
 | `--media PATH` | Override original media location, e.g. after moving it. | `source.path` from JSON |
 | `--audio-stream N` | Override original zero-based audio track. | `source.audio_stream` from JSON, otherwise `0` |
-| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--diarization-model-path DIR` | Local speaker detection model directory (currently GGUF format). | `models/nemotron-3-diarization` |
 | `--diarization-runtime-path PATH` | Existing `nemo-speech` executable. | Managed runtime under `models/runtimes` |
 | `--diarization-device DEVICE` | Speaker detection device: `cuda` or `cpu`. | `cuda` |
@@ -621,8 +657,8 @@ Select the output language with `--target-language`, or configure a default for
 | `--output PATH` | Output base, `.json`, or `.srt` path; writes both formats. | Beside input, replacing a trailing source-language suffix with the target language |
 | `--backend NAME` | Registered translation adapter; available names come from the config. | Configured backend: `marian` |
 | `--list-backends` | List registered translation adapters without input, installation, or model loading. | Disabled |
-| `--model-path DIR` | Local translation model for one source/target pair. For multiple pairs use per-pair directories in `--config`. | `models/opus-mt-<source>-<target>`, subject to config overrides |
-| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--model-path DIR` | Local translation model for one source/target pair. For multiple pairs use per-pair directories in `--global-config`. | `models/opus-mt-<source>-<target>`, subject to config overrides |
+| `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--source-language CODE` | Optional assertion of the source language; must match the JSON. | Read from input JSON |
 | `--target-language CODE` | Requested output language. Required unless configured in defaults or listing backend options/backends. No automatic target detection. | None |
 | `--device DEVICE` | `cpu` or `cuda`. Required GPU dependencies are checked during setup. | `cpu` |
@@ -646,6 +682,41 @@ Writes `media/documentary_generated/documentary.en.json` and `.srt`. The detecte
 language is read from the JSON. Review names, technical terms, and meaning;
 the default translation model is a compact baseline.
 
+Translation applies the configured `translation-cleanup` rules before saving its
+result. The packaged `config.json` includes both literal and regex examples:
+
+```json
+{
+  "translation-cleanup": {
+    "fixed": [
+      {"search": "&quot;", "replace": "\""}
+    ],
+    "regex": [
+      {"search": "&lt; *&lt;", "replace": "«"},
+      {"search": "&gt; *&gt;", "replace": "»"}
+    ]
+  }
+}
+```
+
+Fixed replacements run first, then regex replacements, each in listed order.
+These defaults convert `&quot;` to a straight double quote and doubled HTML-encoded
+angle brackets to guillemets, including variants with no spaces or several spaces.
+Other entities and punctuation
+are left alone. Configure the same object in a `--project-config` file to override
+the global rules; set both arrays to `[]` to disable cleanup. Invalid patterns or
+replacement references are rejected by `validate-config`.
+
+Each generated segment saves **`translation_model_text`**, the original model
+response before cleanup, alongside the cleaned **`text`**. Its `source_text` and
+timing remain unchanged. SRT and speech preparation use the cleaned text. The
+effective mapping is recorded under `processing.translation_cleanup`. Resumed
+translations apply current cleanup to raw checkpoint output without rerunning
+inference. Newly generated visual translations and review-GUI retranslations use
+the same rules and retain their model output too; visual tracks use
+`translated_text` for the cleaned value. Copied target-language passages and
+remembered user translations are preserved without being labeled model output.
+
 For a language-tagged transcript, translation automatically groups work by the
 selected segment language. It loads each required source/target model once per
 run, processes all its segments, and releases it before loading the next.
@@ -668,6 +739,157 @@ required pair. Unsupported pairs fail with guidance rather than using another
 language. If the overall source language equals the target, multilingual output
 uses `<stem>.translated.<target>.json` to protect the input.
 
+### prevent-sync-problems
+
+Use this on a Russian or Ukrainian translated JSON to find individual Latin words,
+ordered by first timestamp. With `--use-gui false` and no mode flags, it identifies candidates and fills
+missing pronunciations using the exact configured source-target transliteration map,
+falling back to the configured `de-ru` map. Generated
+entries are marked `fallback` for review and saved in the movie language config;
+existing pronunciations are preserved. `--identify-problems` alone only lists and
+saves candidates, while `--transliterate` applies the selected configured map.
+In `run`, this stage runs automatically for the target languages listed in
+`synthesize.prevent_sync_problems_languages`, after translation and before
+`prepare-speech`.
+
+```powershell
+python -m video_audio_translator prevent-sync-problems --input path\to\film.ru.json
+```
+
+The standalone command opens the review GUI by default. Use `--use-gui false` for
+headless processing. The **Speech preparation review** window has **Names / Latin
+words** and **Numbers** tabs, sharing the sentence context and audio controls. Names
+have separate Latin and Cyrillic pronunciation fields. Use **Identify
+problems** to refresh the list, **Transliterate all** to fill only empty Cyrillic
+pronunciations, or **Transliterate** to regenerate and overwrite the selected item's
+Cyrillic pronunciation using its current Latin pronunciation (or original word).
+Edited entries are
+automatically saved after a short typing pause (750 ms) and when you navigate to
+another entry or tab. A separate save indicator reports pending/saved changes.
+Invalid edits stay in the editor and are marked unsaved until corrected.
+**Save** selects the next entry in the current visible order before saving and
+re-sorting; **Save and close** saves immediately and exits. Closing
+with unsaved changes asks **Save changes?**, with **Yes** selected by default;
+**No** discards those pending changes and **Cancel** keeps the window open.
+`run` disables the GUI and processes candidates in the
+pipeline.
+
+Adjacent names are split into individual entries: `Georges Lemaitre` produces
+`Georges` and `Lemaitre`, each listed once with all its occurrences. Detection does
+not add a combined phrase entry. Re-identification also retires old automatically
+generated phrase overrides; manually curated phrase dictionaries remain supported.
+
+The list and both editable pronunciation fields share one window. **Ignore / keep
+original** marks a candidate to retain its original text and skip automatic
+transliteration. Save to remember the decision across identification and pipeline
+runs; select **Restore candidate** to undo it. Existing pronunciation fields are
+retained while the candidate is ignored.
+Each unique candidate stores all occurrences with their timestamps and source and
+translated sentences. The selected-candidate panel shows the first context by
+default. **Occurrence/context** offers choices numbered 1–N; choosing another
+loads its sentences and, for candidates with multiple contexts, its timestamp.
+Single-context entries use the timestamp already shown in the word list.
+Both sentence fields are editable. On leaving a sentence field, saving or navigating,
+changed sentences require confirmation before propagation, with **Yes** selected by
+default. **Yes** updates matching source/target language text in sibling transcript
+and translation JSON files for the same media, including embedded source transcripts.
+Affected SRT blocks are regenerated with their existing timing; wrapped lines need
+no manual synchronization. **No** saves only the review context; **Cancel** retains
+the pending edits. Original files are backed up in `.speech-review-backups`.
+Source corrections mark retained translations as outdated; existing generated audio
+must be synthesized again to reflect text corrections.
+After a sentence correction is propagated, the review list automatically rechecks
+existing candidates against the updated translation. It removes entries with no
+remaining occurrences and refreshes contexts/timestamps for entries that still
+occur elsewhere. Selection stays on the surviving selected entry or advances to
+the next visible entry. **Identify problems** detects any newly introduced words.
+
+**Translate again** runs the selected source sentence through the recorded translation
+backend and opens an editable result dialog. **Apply to translation files** propagates
+the approved translation to matching JSON/SRT files immediately, without another Save.
+The model is reused while its settings remain unchanged. Neighboring sentences are
+provided separately when an adapter supports context; the current Marian adapter
+translates only the selected sentence, with neighbors shown in the dialog for reference.
+
+Click a column header to sort either tab; click it again to reverse the order.
+Times and numeric values sort numerically. Each tab retains its sorting while
+filtering or saving, and **Accept / next unchecked** follows the displayed order.
+**Home** and **End** buttons, and the corresponding keys when the list has focus,
+select the first/last visible entry in the current sort/filter order. Transliteration
+and numeric interpretation actions update entries in place without jumping to a
+different position in a status-sorted list.
+Identification refreshes the contexts while preserving pronunciation edits and
+ignore decisions; older JSON without source text shows an unavailable notice.
+
+The Numbers tab lists all numeric tokens, including values whose punctuation is
+unambiguous. It shows the heuristic interpretation and offers **Unchecked only**
+and **Changed by heuristics only** filters. The latter compares the original token
+with its normalized numeric text in the target language, including removed grouping
+characters and changed decimal punctuation, independently of manual overrides.
+**Accept / next unchecked** records that you checked an entry and moves
+to the next, saving pending edits when it advances. Editing an accepted value or
+refreshing changed sentence contexts makes it unchecked again.
+
+**Play original sentence** streams the matching sentence directly from the original
+media and recorded audio track, with a small amount of surrounding audio. No audio
+clips are saved. **Synthesize sentence** applies the same speech-preparation rules
+in memory, using current unsaved pronunciation and number edits, and plays the
+generated audio from memory. Missing pronunciations in the preview sentence use
+the configured transliteration fallback in memory; review rows are not changed.
+It does not rewrite the translated JSON, create
+narration outputs, or populate the synthesis clip cache. **Stop** stops playback;
+changing the selected candidate or occurrence also stops a preview.
+The **Prepared sentence (last synthesis)** field remains visible after playback
+finishes or is stopped, so it can be compared with the sentence before speech
+preparation above. The activity indicator is shown only while a preview is being loaded,
+synthesized or played and is completely hidden when idle.
+
+Preview model, voice, device and speed start from synthesis defaults and can be
+changed in the window. The synthesis model stays loaded across previews; changing
+model/device/backend settings replaces it. Loading and inference run off Tk's
+thread. Playback packages and missing model downloads require approval in the GUI,
+unless `--auto-install true` was supplied; `--auto-install false` prohibits setup.
+Playback dependencies, padding and sample rate are configured under `speech-review`.
+
+Numeric text is harmonized before synthesis: apostrophes and spaces used for
+thousands grouping are removed. A single comma or period followed by exactly
+three digits is treated as grouping, except when the integer part is zero.
+Thus `100.345` becomes `100345`, `100.23` remains decimal, and `0.125` remains
+decimal. With both comma and period present, the rightmost marker is decimal:
+`1.234.567,89` becomes `1234567.89` internally. Decimal arithmetic preserves
+precision; Russian and Ukrainian number conversion receive the canonical value
+directly. Other TTS frontends receive the target language's decimal punctuation.
+Original transcript and SRT text are preserved.
+
+Configure this under `number-harmonization` in the global/project config or movie
+language config; omitted settings inherit from the next configuration source.
+`mirror-config` can copy these settings. For example, this partial configuration
+uses commas for Russian and interprets three-digit fractions as decimals:
+
+```json
+{
+  "number-harmonization": {
+    "three-digit-separator": "decimal",
+    "zero-integer-is-decimal": true,
+    "decimal-separators": {"ru": ",", "uk": ",", "en": "."},
+    "overrides": {"ru": {"100.345": "100.345"}}
+  }
+}
+```
+
+Override values always use a decimal point and no grouping characters; `null`
+keeps a token unchanged. The review window's Numbers tab flags ambiguous numeric
+tokens and offers **Use decimal**, **Use thousands**, and an editable
+numeric value. Saved choices are used by standalone synthesis and `run`.
+Dates, version strings and malformed groupings are not guessed at; correct or
+override them when necessary.
+
+Maps are arrays of objects with `source`, `target`, and `map` fields. A single
+map can cover multiple source and target language codes. Map entries must not
+overlap for any source-target pair. Maps in the movie `.language-config.json`
+override global maps for matching pairs; `mirror-config` copies maps between
+those files.
+
 ### prepare-speech
 
 Update the existing JSON in place with a `synthesis_text` field on every segment,
@@ -684,7 +906,7 @@ needs no inference libraries, model weights, downloads or audio generation.
 | `--synth-model NAME` | Select the model pronunciation profile used for precedence. | Selected by language |
 | `--backend-option KEY=VALUE` | Backend settings; pronunciation overrides take precedence over map/profile entries. Repeatable. | No overrides |
 | `--voice IDS` / `--speaker-voice NUMBER=VOICE` | Validate voice choices for the selected model; no voices are loaded. | Model voice defaults / no speaker overrides |
-| `--config PATH` | Application configuration. Command defaults live under `defaults.prepare-speech`. | Packaged config |
+| `--global-config PATH` | Application configuration. Command defaults live under `defaults.prepare-speech`. | Packaged config |
 | `--overwrite [true\|false]` | Confirm replacement of the input JSON: true allows it; false refuses. | Ask interactively; fail in scripts |
 | `--verbose` | Enable detailed error logging. | False |
 | `--pause-on-error auto\|never` | Interactive error pause behavior. | `auto` |
@@ -716,14 +938,15 @@ reusable FLAC clips in a separate `.clips/` directory.
 | `--speaker-voice NUMBER=VOICE` | Override one speaker's voice. Repeat for multiple speakers. | No overrides |
 | `--pronunciation-map PATH` | Explicitly apply a documentary map during this synthesis call, rebuilding from original text. Relative paths resolve against cwd. | None; configured map default is used by `run` for preparation |
 | `--model-path DIR` | Local files for the selected synthesis model. | Selected model's directory in config; `models/kokoro-82m` for the default model |
-| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--device DEVICE` | `cuda` or `cpu`. Required GPU dependencies are checked during setup. | `cuda` |
 | `--speed NUMBER` | Speaking rate multiplier, `0.5`–`2.0`. `1.2` is faster; `0.8` is slower. Use numbers, not percentage strings. | `1.0` (100%) |
+| `--stop-on-prep-error [true\|false]` | Prepare/check all input text in memory before synthesis; stop on preparation diagnostics such as unspoken digits. Bare flag means `true`; `false` allows residual-digit warnings. | `true` |
 | `--auto-speedup [true\|false]` | Regenerate overrunning passages at a higher speed before assembling aligned audio. Bare flag means `true`. Requires aligned timing. | `false` |
 | `--retry-speedup [true\|false]` | Allow up to three speed adjustments per passage instead of one. Requires `--auto-speedup`; bare flag means `true`. | `false` |
 | `--audio-bitrate RATE` | AAC bitrate. `125`, `125k`, `125K`, and `125000` mean 125 kb/s. Bare integers <=1000 mean kb/s; larger ones mean bits/s. | Source audio bitrate from JSON; otherwise 125 kb/s |
 | `--timing MODE` | `aligned` inserts source pauses and shifts overlapping passages later; `sequential` ignores source positions. Speech is never cut to fit. | `aligned` |
-| `--max-segments N` | Preview only the first N input segments. | All segments |
+| `--max-segments N` | Render only the first N input segments; preparation still checks the whole selected input. | All segments |
 | `--max-drift SECONDS` | Warn when narration drifts beyond this distance from source timing. | `3.0` |
 | `--overlap-threshold FRACTION` | Warn after aligned synthesis if the share of generated speech overrunning the next passage's source start exceeds this value. Range `0`–`1`; `0.05` means 5%. | `0.05` |
 | `--resume` / `--no-resume` | Reuse valid matching clips, or regenerate them. Final audio is assembled again. | Enabled |
@@ -820,6 +1043,27 @@ before model loading; unsupported content fails rather than being silently dropp
 Input JSON/SRT stays unchanged. The timing report retains original `text` and the
 prepared `synthesis_text`. This preparation does not add Ukrainian stress prediction
 or infer grammatical number forms from sentence context. Review names and dates.
+For voices requiring numbers written as words (currently Silero Russian and Piper
+Ukrainian), synthesis checks the final backend-prepared text for remaining digits.
+All text for the complete selected input is prepared in memory before loading the
+synthesis engine, reading cached clips or creating audio. This includes passages
+beyond a `--max-segments` preview; explicit time-range selection still limits the
+input being checked. By default, **`--stop-on-prep-error true`** stops immediately
+if digits remain, with **ERROR [UNSPOKEN_DIGITS]** and no new narration generated.
+The same flag is available in `run` and the main GUI, inheriting
+`defaults.synthesize.stop-on-prep-error` through normal config precedence.
+
+Use `--stop-on-prep-error false` to continue despite residual digits. In that case,
+**WARNING [UNSPOKEN_DIGITS]** appears after synthesis output and again at the end
+of `run`. Details are saved beside the narration in
+`<narration-stem>.warnings.log`: passage number, source segment IDs/timestamps,
+remaining digit tokens, original text and final synthesis text. Search for
+`UNSPOKEN_DIGITS`. The log appends dated preparation-check entries; a clean rerun
+records that no digits remain. The timing JSON also stores
+`processing.warnings.synthesize`, with the checked/rendered scope under
+`speech_preparation_check`. Changing the stop flag does not invalidate cached clips.
+Invalid prepared text or unsupported characters remain fatal even with the flag
+set to false, and are logged as **PREPARATION_ERROR** before inference.
 Pronunciation and stress need listening review. Speech dependencies and weights
 are installed/downloaded only for the selected model, with the usual consent.
 
@@ -960,12 +1204,12 @@ This assembly step performs no OCR, translation or speech synthesis.
 | `--input PATH` | Original video. | Required |
 | `--audio PATH` | Replacement AAC audio in M4A, normally produced by `synthesize`. | Required |
 | `--with-text PATH` | Prepared translated visual JSON to render while replacing audio. Must match the input video and `--language`. Writes an adjacent `.render.json` report. | None |
-| `--font PATH` | Font for visual text when using `--with-text`. | Visual rendering configuration, then system font |
+| `--font NAME_OR_PATH` | Configured font name or file for visual text when using `--with-text`. | Visual rendering configuration, then system font |
 | `--text-background-sampling single\|grouped` | Sample overlapping rendered text backgrounds together on each frame, or independently with `single`. Used with `--with-text`. | `grouped` |
 | `--hide-text-for-review [true\|false]` | With `--with-text`, hide overlays with unresolved blocking review flags. Rejected/excluded regions always stay hidden. | `false` |
 | `--output PATH` | Final MP4 path. | `<audio-folder>/<original-video-stem>.<language>.mp4` |
-| `--language CODE` | Narration language, used for the audio track tag and default filename. | `en` |
-| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--language CODE` | Override narration language for the audio track tag and default filename. | Adjacent synthesis report's language, otherwise `en` |
+| `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--audio-stream N` | Original zero-based audio track to replace and use for timing alignment. Overrides the recorded selection. | `source.audio_stream` from the narration's adjacent JSON report; otherwise `0` |
 | `--overwrite [true\|false]` | Replace existing output; original video/audio inputs remain protected. Bare flag means `true`; explicit `false` refuses replacement. | Ask interactively if output exists; otherwise fail with guidance |
 | `--verbose` | Show debug logs and error tracebacks. | Disabled |
@@ -1002,6 +1246,11 @@ and carried through translation into the synthesis report beside the M4A.
 `mux` reads that report automatically. If no selection is recorded, it uses track
 0. Use `--audio-stream N` to override it, including when media files have moved
 and their paths no longer match the report.
+This also applies when supplying a separately rendered or renamed video: confirm
+its replacement track with `--audio-stream N`. The narration language is resolved
+independently from the report's `language`, so Russian narration automatically
+produces a `.ru.mp4` filename and Russian audio tag. `--language` or a configured
+`defaults.mux.language` overrides the report; the shipped default is null.
 
 For example, if track 0 contains music and track 1 contains narration, transcribe
 track 1 and mux will replace track 1 while retaining track 0. These remain
@@ -1141,7 +1390,7 @@ distribution alongside one already used for synthesis.
 | `--translation-backend-option KEY=VALUE` | Repeatable translation settings, as in `translate`. | None |
 | `--translation-device cpu\|cuda` | Text translation hardware. | `cpu` |
 | `--batch-size N` | Maximum translation batch size. | `4` |
-| `--font PATH` | Font with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
+| `--font NAME_OR_PATH` | Configured font name or file with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
 | `--text-background-sampling single\|grouped` | Share one median background across the corners and border midpoints of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
 | `--hide-text-for-review [true\|false]` | Restore review filtering: skip low-confidence/ambiguous unaccepted OCR during translation and hide overlays with unresolved blocking review flags. Bare flag means `true`. | `false` |
 | `--glossary PATH` | UTF-8 JSON object mapping exact recognized blocks to accepted source-language corrections. | None |
@@ -1151,7 +1400,7 @@ distribution alongside one already used for synthesis.
 | `--overwrite [true\|false]` | Existing outputs: omitted asks interactively; bare/true replaces; false aborts. Scripts never prompt. | Ask |
 | `--auto-install [true\|false]` | Consent for missing packages and model downloads. | Ask interactively |
 | `--pause-on-error auto\|never` | Error pause behavior; scripts never pause. | `auto` |
-| `--config PATH` | Application configuration. Uses `defaults.translate-video-text` and `video-translation` settings. | Packaged configuration |
+| `--global-config PATH` | Application configuration. Uses `defaults.translate-video-text` and `video-translation` settings. | Packaged configuration |
 | `--verbose` | Debug logging and exception details. | Disabled |
 
 For review, stop after OCR:
@@ -1357,6 +1606,8 @@ Range-limited visual outputs include their effective range before `.visual` in d
 When reusing these artifacts, supply the same `--from` and `--to`/`--sequence-length` range.
 `--sequence-length` replaces the former `--preview-seconds` flag.
 
+Commands print progress only when the completed integer percentage increases,
+including cached work. Unknown totals show one progress line and then completion.
 OCR, text translation and rendering each report percentage progress. OCR/rendering
 use video timestamps relative to the picture start and the analyzed video duration;
 previews use the shorter preview range. OCR also shows calls, tracks and reused
@@ -1418,7 +1669,7 @@ python -m video_audio_translator review-video-text --input "media/documentary_ge
 | `--review-directory PATH` | Folder containing saved crops and context images; useful if files moved. | Recorded folder, then adjacent review folder |
 | `--field source\|translation` | Initially focus the source or translation editor. Translated files show both. | From JSON stage |
 | `--dictionary-check [true\|false]` | Reassess source and translated text before review and after edits. Preserve explicit decisions. | `true`, configured under `defaults.review-video-text.dictionary-check` |
-| `--config PATH` | Application config; defaults live under `defaults.review-video-text`. | Packaged config |
+| `--global-config PATH` | Application config; defaults live under `defaults.review-video-text`. | Packaged config |
 | `--auto-install [true\|false]` | Consent for missing GUI/dictionary packages and dictionary downloads; also applies to explicit Translate again. Does not install the OS Tk toolkit. | Ask interactively |
 | `--pause-on-error auto\|never` | Pause errors interactively. | `auto` |
 | `--verbose` | Debug traceback for command errors. | Disabled |
@@ -1509,6 +1760,12 @@ exclude a region and check it again to restore inclusion. Accepting saves
 immediately and advances to the next item. `Ctrl+Enter` accepts/saves; `Ctrl+Delete` rejects. The
 language selector applies to source text. **Discard edits** restores both editors
 and the source language without undoing saved decisions.
+**Hidden in this frame**, immediately to the right of **Included**, hides only
+the selected text in the displayed sample's interval (up to the next sample,
+capped by the sampling interval). Other frames and the global Included setting
+are preserved. The change saves immediately without discarding editor drafts;
+uncheck it to restore the text, or use **Undo last save**. Hidden text remains
+available in the frame's review list. Preview and video export use this setting.
 The translation editor is available throughout translated files, including entries
 with no saved translation yet. The **ⓘ** button at the top right provides hover
 help and a clickable guide with a command you can copy to start translation.
@@ -1754,8 +2011,16 @@ parent are retained. Declaring children immediately copies the parent's text,
 translation, inclusion/review decisions, Done flag and rectangle positions
 to matching text tracks in every child, using the separate child-track matching
 settings in the main window's **Configuration** gear dialog. **General** lets you
-choose the visual target font file for this JSON. Use **Browse** to select a `.ttf`
-or `.otf` file; a family name such as `Times New Roman` cannot be entered directly.
+choose the visual target font for this JSON. Select a configured family name from
+the dropdown, type its name, or use **Browse** to select a `.ttf` or `.otf` file.
+Available names live under `models.fonts` in `config.json`, each with a `path`
+and optional HTTPS `url`. Names are case-insensitive. Times New Roman, Arial and
+Courier New refer to existing Windows files; adjust their paths on other systems.
+Tinos, Noto Sans, Noto Serif and Noto Sans Mono download on demand into
+`models/fonts/`. Tinos is a separate serif choice, not an alias for Times New Roman.
+The dialog asks before downloading missing fonts. CLI downloads follow
+`--auto-install` (for example, `--font "Noto Sans" --auto-install true`);
+noninteractive commands require explicit download authorization. File paths remain supported.
 Leave it blank for the configured or automatic font. Previews and video export
 use the saved font; an explicit `--font` overrides it for export. **Merging** groups
 the overlap and hyphen settings. **Review thresholds for this JSON** contains the
@@ -2065,7 +2330,7 @@ The following differences apply when combining the stages:
   requires video input, enabled mux, and no synthesis preview.
 - **Model paths:** use `--transcription-model-path DIR`,
   `--translation-model-path DIR`, and `--synthesis-model-path DIR` instead of
-  `--model-path`. `--config PATH` applies across stages. Diarization retains
+  `--model-path`. `--global-config PATH` applies across stages. Diarization retains
   its `--diarization-model-path` and `--diarization-runtime-path` names.
 - **Backends:** use `--transcription-backend NAME` and `--translation-backend NAME`
   instead of standalone `--backend`. Omitted values use the configured backend.
@@ -2150,7 +2415,7 @@ codec, channels, and bitrate information.
 | Argument | Description | Default |
 | --- | --- | --- |
 | `--input PATH` | Video/audio file to inspect. | Required |
-| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--verbose` | Show debug logs and error tracebacks. | Disabled |
 | `--auto-install [true\|false]` | Authorize missing media dependencies. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
 | `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
@@ -2174,7 +2439,7 @@ guarantee sufficient GPU memory for inference.
 | Argument | Description | Default |
 | --- | --- | --- |
 | `--device-index N` | Zero-based NVIDIA CUDA device index to check. | `0` |
-| `--config PATH` | Application configuration JSON. | Packaged `config.json` |
+| `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--verbose` | Show debug logs and error tracebacks. | Disabled |
 | `--auto-install [true\|false]` | Authorize missing recognition/GPU dependencies; never installs drivers. Bare flag means `true`; `false` declines. | Ask interactively; otherwise fail with guidance |
 | `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
@@ -2213,6 +2478,40 @@ nearby matching subtitles, including for a dubbed MP4; subtitles are not stored
 in the narration audio.
 Timing is approximate; this pipeline does not provide lip sync or exact word
 alignment across languages. Recognition and translation can contain errors.
+
+Each completed JSON result carries application warnings under
+`processing.warnings`, grouped by originating stage. For example:
+
+```json
+{
+  "processing": {
+    "warnings": {
+      "transcribe": [
+        {"id": "stable-warning-id", "code": "TRANSCRIPT_REVIEW", "message": "Recognition needs review.", "source_segment_ids": ["s42"]}
+      ],
+      "synthesize": [
+        {"id": "another-warning-id", "code": "UNSPOKEN_DIGITS", "message": "Digits remain after preparation.", "source_segment_ids": ["s87"]}
+      ]
+    }
+  }
+}
+```
+
+Translation, pronunciation/speech preparation, synthesis and visual processing
+inherit upstream warnings. Rerunning a stage replaces its own warning group,
+retaining upstream groups; resolved findings therefore disappear from that stage.
+Merged audio/visual inputs deduplicate identical warning IDs while retaining
+distinct source contexts. `processing.warnings` is the sole supported warning
+format; entries are structured records rather than plain strings.
+
+Standalone commands print the consolidated warnings after their normal output.
+`run` prints one consolidated summary after its final stage. The same findings,
+including context details, are appended to `<output-stem>.warnings.log`. Plain mux
+does not create a new JSON just for warnings: it combines the narration/video
+metadata and prints/logs the summary. Visual rendering's existing `.render.json`
+also carries the combined metadata. Failures preserve the last successful JSON;
+fatal preparation errors remain in the preparation log rather than being published
+as a successful result.
 
 ## Interrupting and restarting
 

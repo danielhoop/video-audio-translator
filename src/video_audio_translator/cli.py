@@ -11,6 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import __version__
+from .stage_warnings import warning_stage, warn
 from .options import describe_type, parse_options
 from .output import OperationCancelled, check_outputs, default_transcription_output, output_paths, write_outputs
 from .gpu_errors import failure_message, gpu_call, print_cpu_fallback
@@ -143,7 +144,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--translation-backend-option", action="append", default=[], metavar="KEY=VALUE")
     visual.add_argument("--translation-device", choices=["cpu", "cuda"], default="cpu")
     visual.add_argument("--batch-size", type=int, default=4)
-    visual.add_argument("--font", type=Path, help="TrueType/OpenType font; choose one covering the target alphabet.")
+    visual.add_argument("--font", metavar="NAME_OR_PATH", help="Configured font name or TrueType/OpenType file covering the target alphabet.")
     visual.add_argument("--text-background-sampling", choices=["single", "grouped"],
                         help="Sample overlapping text backgrounds together per frame (grouped) or independently (single); default: grouped.")
     visual.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
@@ -175,8 +176,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     mirror_config.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     mirror_config.add_argument("--verbose", action="store_true")
     mirror_config.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
-    validate_config.add_argument("--config", dest="config_path", type=Path,
-                                 help="Application configuration JSON (default: packaged config.json).")
+    validate_config.add_argument("--global-config", dest="config_path", type=Path,
+                                 help="Global application configuration JSON (default: packaged config.json).")
     validate_config.add_argument("--verbose", action="store_true")
     validate_config.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
     review = commands.add_parser("review-transcript", help="Report suspicious transcript segments in SRT style.")
@@ -189,7 +190,11 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     sync.add_argument("--input", type=Path, required=True, help="Edited SRT file.")
     sync.add_argument("--transcript", type=Path, help="Original JSON; default: the SRT path with .json suffix.")
     sync.add_argument("--output", type=Path, help="JSON output; default: update the input transcript JSON in place.")
-    sync.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    sync.add_argument("--translate", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
+                      help="Retranslate changed passages in dependent language JSON/SRT files.")
+    sync.add_argument("--auto-install", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
+    sync.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false",
+                      help="Replace another existing JSON output; in-place updates are automatic unless false.")
     sync.add_argument("--verbose", action="store_true")
     sync.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
     diarize = commands.add_parser("diarize", help="Add speaker numbers to an existing transcript using its original media.")
@@ -197,7 +202,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     diarize.add_argument("--output", type=Path, help="JSON/SRT output; default: <input-stem>.diarized.json")
     diarize.add_argument("--media", type=Path, help="Override the original media path stored in the transcript.")
     diarize.add_argument("--audio-stream", type=int, help="Override the source audio track stored in the transcript.")
-    diarize.add_argument("--config", dest="config_path", type=Path)
+    diarize.add_argument("--global-config", dest="config_path", type=Path)
     diarize.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     diarize.add_argument("--verbose", action="store_true")
     add_diarization_arguments(diarize, standalone=True)
@@ -213,14 +218,14 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     mux.add_argument("--audio", type=Path, required=True, help="Synthesized AAC/M4A narration.")
     mux.add_argument("--with-text", type=Path,
                      help="Render an existing translated visual JSON while replacing audio; no OCR or translation.")
-    mux.add_argument("--font", type=Path, help="Font for --with-text; default from visual rendering configuration.")
+    mux.add_argument("--font", metavar="NAME_OR_PATH", help="Configured font name or file for --with-text; default from visual rendering configuration.")
     mux.add_argument("--text-background-sampling", choices=["single", "grouped"],
                      help="Background sampling for --with-text: single or grouped per frame (default: grouped).")
     mux.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
                      type=boolean_argument, metavar="true|false",
                      help="With --with-text, hide overlays with unresolved blocking review flags (default: false).")
     mux.add_argument("--output", type=Path, help="MP4 path; default: <audio-folder>/<video-stem>.<language>.mp4")
-    mux.add_argument("--language", default="en", help="Narration language (default: en).")
+    mux.add_argument("--language", help="Narration language; default: synthesis report language, otherwise en.")
     mux.add_argument("--audio-stream", type=int,
                      help="Original zero-based audio track to replace and align to. "
                           "Default: source.audio_stream from the narration JSON report, otherwise 0.")
@@ -236,7 +241,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     transcribe.add_argument("--list-backends", action="store_true", help="List registered transcription backends and exit.")
     transcribe.add_argument("--model-path", type=Path,
                             help="Local transcription model directory (default from config.json).")
-    transcribe.add_argument("--config", dest="config_path", type=Path, help="Override the packaged config.json.")
+    transcribe.add_argument("--global-config", dest="config_path", type=Path, help="Select the global application config.json (default: packaged config.json).")
     transcribe.add_argument("--input", type=Path, help="Input video or audio file.")
     transcribe.add_argument("--output", type=Path,
                             help="JSON or SRT path; writes both siblings. Default: <input-folder>/<input-stem>_generated/<input-stem>.<language>.json")
@@ -274,7 +279,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                            help="Output base, JSON or SRT path. Default: <input-folder>/<stem>.<target-language>.json")
     translate.add_argument("--model-path", type=Path,
                            help="Local translation model directory (default from config.json).")
-    translate.add_argument("--config", dest="config_path", type=Path, help="Override the packaged config.json.")
+    translate.add_argument("--global-config", dest="config_path", type=Path, help="Select the global application config.json (default: packaged config.json).")
     translate.add_argument("--source-language", help="Optional assertion; otherwise read from the transcript.")
     translate.add_argument("--target-language",
                            help="Required output language code; no default or automatic target selection.")
@@ -295,10 +300,24 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     preparation.add_argument("--voice")
     preparation.add_argument("--speaker-voice", action="append", default=[], metavar="NUMBER=VOICE")
     preparation.add_argument("--backend-option", action="append", default=[], metavar="KEY=VALUE")
-    preparation.add_argument("--config", dest="config_path", type=Path)
+    preparation.add_argument("--global-config", dest="config_path", type=Path)
     preparation.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     preparation.add_argument("--verbose", action="store_true")
     preparation.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
+    sync_guard = commands.add_parser("prevent-sync-problems", help="Find Latin words in Cyrillic-language text and prepare their pronunciation and transliteration.")
+    sync_guard.add_argument("--input", type=Path)
+    sync_guard.add_argument("--pronunciation-map", type=Path, help="Movie language-config JSON; discovered from the input by default.")
+    sync_guard.add_argument("--identify-problems", action="store_true", help="List unique Latin words by first timestamp and save candidates without transliterating.")
+    sync_guard.add_argument("--transliterate", action="store_true", help="Transliterate missing manual pronunciations using a configured pair map.")
+    sync_guard.add_argument("--transliteration-map", metavar="SOURCE-TARGET",
+                            help="Force one configured pair map; by default choose the exact pair, then de-ru fallback.")
+    sync_guard.add_argument("--use-gui", nargs="?", const=True, default=None, type=boolean_argument,
+                            metavar="true|false", help="Open the pronunciation review window (default: true standalone, false in run).")
+    sync_guard.add_argument("--global-config", dest="config_path", type=Path)
+    sync_guard.add_argument("--verbose", action="store_true", help="Show debug logging and error tracebacks.")
+    sync_guard.add_argument("--auto-install", nargs="?", const=True, default=None, type=boolean_argument,
+                            metavar="true|false", help="Allow preview dependency/model setup; otherwise ask in the review GUI.")
+    sync_guard.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
     synthesize = commands.add_parser("synthesize", help="Generate local voice-only narration from a timed JSON transcript.")
     synthesize.add_argument("--list-backends", action="store_true", help="List registered synthesis backends and exit.")
     synthesize.add_argument("--input", type=Path)
@@ -310,9 +329,12 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     synthesize.add_argument("--model-path", type=Path)
     synthesize.add_argument("--pronunciation-map", type=Path,
                             help="Explicitly rebuild spoken text with this documentary map; otherwise use saved synthesis_text. Paths resolve against cwd.")
-    synthesize.add_argument("--config", dest="config_path", type=Path)
+    synthesize.add_argument("--global-config", dest="config_path", type=Path)
     synthesize.add_argument("--device", type=str.lower, default="cuda", help="cuda (default) or cpu.")
     synthesize.add_argument("--speed", type=float, default=1.0)
+    synthesize.add_argument("--stop-on-prep-error", nargs="?", const=True, default=True,
+                            type=boolean_argument, metavar="true|false",
+                            help="Stop before synthesis if the whole-input text preparation check finds errors (default: true).")
     synthesize.add_argument("--auto-speedup", nargs="?", const=True, default=False,
                             type=boolean_argument, metavar="true|false",
                             help="Regenerate overrunning passages at a higher speed (aligned timing only; default: false).")
@@ -356,9 +378,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                           type=boolean_argument, metavar="true|false",
                           help="Hide visual text awaiting review; inherits the translate-video-text default (false).")
     pipeline.add_argument("--skip", action="append", default=[],
-                          choices=["validate-config", "transcribe", "translate", "prepare-speech", "synthesize", "translate-video-text", "mux"], metavar="STAGE",
+                          choices=["validate-config", "transcribe", "translate", "prevent-sync-problems", "prepare-speech", "synthesize", "translate-video-text", "mux"], metavar="STAGE",
                           help="Skip a pipeline stage; repeat for multiple stages. "
-                               "Choices: validate-config, transcribe, translate, prepare-speech, synthesize, translate-video-text, mux. "
+                               "Choices: validate-config, transcribe, translate, prevent-sync-problems, prepare-speech, synthesize, translate-video-text, mux. "
                                "Later stages use existing artifacts at configured/default paths.")
     pipeline.add_argument("--synth-model", help="Configured synthesis model; default selected by target language in config.json.")
     pipeline.add_argument("--voice", help="Comma-separated synthesis voices, cycled by speaker number (English default: liam).")
@@ -366,6 +388,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     add_diarization_arguments(pipeline)
     add_multilingual_arguments(pipeline)
     pipeline.add_argument("--speed", type=float, default=1.0)
+    pipeline.add_argument("--stop-on-prep-error", nargs="?", const=True, default=True,
+                          type=boolean_argument, metavar="true|false",
+                          help="Stop before synthesis on whole-input speech preparation errors (default: true).")
     pipeline.add_argument("--auto-speedup", nargs="?", const=True, default=False,
                           type=boolean_argument, metavar="true|false",
                           help="Automatically speed up overrunning synthesis passages (default: false).")
@@ -380,7 +405,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                           help="Synthesis overlap warning threshold as a fraction from 0 to 1 (default: 0.05).")
     pipeline.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                           help="Resume transcription/translation checkpoints and reuse synthesis clips (default: enabled).")
-    pipeline.add_argument("--config", dest="config_path", type=Path)
+    pipeline.add_argument("--global-config", dest="config_path", type=Path)
     pipeline.add_argument("--device", choices=["cpu", "cuda"],
                           help="Device for all inference stages unless a stage-specific device is given.")
     pipeline.add_argument("--transcription-device", choices=["cpu", "cuda"], default="cuda",
@@ -409,8 +434,14 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                 action.help = ("Existing outputs: omit to ask interactively; bare flag or true replaces; "
                                "false aborts on conflicts. Noninteractive runs never prompt.")
         if not any(action.dest == "config_path" for action in child._actions):
-            child.add_argument("--config", dest="config_path", type=Path,
-                               help="Application configuration JSON (default: packaged config.json).")
+            child.add_argument("--global-config", dest="config_path", type=Path,
+                               help="Global application configuration JSON (default: packaged config.json).")
+        if not any(action.dest == "project_config_path" for action in child._actions):
+            child.add_argument("--project-config", dest="project_config_path", type=Path,
+                               help="Optional project-specific partial configuration; missing values fall back to global config.")
+        if not any(action.dest == "config_precedence" for action in child._actions):
+            child.add_argument("--config-precedence", default="arguments-metadata-project-global",
+                               help="Precedence order, each once: arguments, metadata, project, global (default: arguments-metadata-project-global).")
     if use_config_defaults:
         from .cli_defaults import apply_config_defaults
 
@@ -421,6 +452,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     return parser
 
 
+@warning_stage('transcribe', enabled=lambda args: args.command == 'transcribe')
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "mirror-config":
         from .config_mirror import run_mirror_config
@@ -443,6 +475,11 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         from .pronunciation import run_prepare_speech
 
         return run_prepare_speech(args)
+    if args.command == "prevent-sync-problems":
+        from .pronunciation import run_prevent_sync_problems
+        if args.use_gui is None:
+            args.use_gui = True
+        return run_prevent_sync_problems(args)
     if args.command == "validate-config":
         from .config_validation import run_config_validation
 
@@ -594,17 +631,22 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         audio_metadata["media_duration_seconds"] = len(audio) / 16000
     print(f"Transcribing {len(audio) / 16000:.1f}s with {backend.name} "
           f"on {backend.device} ({backend.compute_type}).", file=sys.stderr, flush=True)
-    last_report = 0.0
+    audio_duration = len(audio) / 16000
+    last_percent = min(99, int(checkpoint.start_seconds * 100 / audio_duration)) if audio_duration else 0
+    reported_unknown = False
 
     def progress(end: float, duration: float) -> None:
-        nonlocal last_report
+        nonlocal last_percent, reported_unknown
         now = time.monotonic()
-        if now - last_report >= 5:
-            percent = min(99, end / duration * 100) if duration else None
+        percent = min(99, int(end / duration * 100)) if duration else None
+        if (percent is not None and percent > last_percent) or (percent is None and not reported_unknown):
             initial = checkpoint.start_seconds / duration * 100 if duration else 0
             print(format_progress(percent, now-started, "Transcription", f"audio {end:.1f}/{duration:.1f}s",
                                   initial_percent=initial), file=sys.stderr, flush=True)
-            last_report = now
+            if percent is None:
+                reported_unknown = True
+            else:
+                last_percent = percent
 
     try:
         segments, info = gpu_call(args, backend.transcribe,
@@ -667,6 +709,14 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
         document = analyze_transcript(document, review_settings(args.config_path), apply_removals=True)
         review = document["transcript_review"]
+        for segment in document['segments']:
+            if (segment.get('review') or {}).get('reasons'):
+                warn('TRANSCRIPT_REVIEW', ' '.join(segment['review']['reasons']), emit=False,
+                     source_segment_ids=[segment['id']], source_start=segment['start'], source_end=segment['end'])
+        for entry in review['removed_passages']:
+            warn('TRANSCRIPT_PASSAGE_REMOVED', entry['reason'], emit=False,
+                 source_segment_ids=[entry['segment_id']], source_start=entry['start'],
+                 source_end=entry['end'], text=entry['text'])
         removed = sum(entry["action"] == "removed" for entry in review["removed_passages"])
         if review["flagged_segments"] or removed:
             from .dependencies import format_command
@@ -674,7 +724,10 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             review_command = [sys.executable, "-m", "video_audio_translator", "review-transcript",
                               "--input", str(paths[0])]
             if args.config_path is not None:
-                review_command.extend(["--config", str(args.config_path)])
+                review_command.extend(["--global-config", str(args.config_path)])
+            if args.project_config_path is not None:
+                review_command.extend(["--project-config", str(args.project_config_path)])
+            review_command.extend(["--config-precedence", args.config_precedence])
             print(f"Transcript review: {review['flagged_segments']} flagged segment(s), "
                   f"{removed} removed passage(s). Inspect with:\n"
                   f"  {format_command(review_command)}",
@@ -686,7 +739,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         checkpoint_path.unlink()
     except OSError as error:
-        print(f"Warning: outputs were saved, but checkpoint cleanup failed: {error}", file=sys.stderr)
+        warn('CHECKPOINT_CLEANUP_FAILED', f"Outputs were saved, but checkpoint cleanup failed: {error}")
     if not segments:
         print("No speech was recognized; wrote an empty transcript and subtitle file.", file=sys.stderr)
     print(f"Wrote {len(document['segments'])} segments:\n{paths[0]}\n{paths[1]}")
@@ -695,13 +748,30 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    print(flush=True)
     invocation = list(sys.argv[1:] if argv is None else argv)
     bootstrap = argparse.ArgumentParser(add_help=False)
-    bootstrap.add_argument("--config", type=Path)
+    bootstrap.add_argument("--global-config", dest="config", type=Path)
+    bootstrap.add_argument("--project-config", type=Path)
+    bootstrap.add_argument("--config-precedence", default="arguments-metadata-project-global")
     configuration, _ = bootstrap.parse_known_args(invocation)
+    from .cli_defaults import parse_config_precedence
+    from .backend_registry import set_config_sources, reset_config_sources
     try:
-        parser = build_parser(configuration.config, invocation=invocation)
+        precedence = parse_config_precedence(configuration.config_precedence)
+    except ValueError as error:
+        print(f"Error reading configuration: {error}", file=sys.stderr)
+        return 2
+    token = set_config_sources(configuration.config, configuration.project_config, precedence)
+    try:
+        return _main_impl(invocation, configuration.config)
+    finally:
+        reset_config_sources(token)
+
+
+def _main_impl(invocation: list[str], global_config: Path | None) -> int:
+    print(flush=True)
+    try:
+        parser = build_parser(global_config, invocation=invocation)
     except (ValueError, OSError) as error:
         print(f"Error reading configuration: {error}", file=sys.stderr)
         return 1
@@ -735,11 +805,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.model_path = Path(args.resolved_model["directory"])
         if args.command in ("transcribe", "translate", "synthesize") and not args.list_backend_options and args.input is None:
             raise ValueError("--input is required unless --list-backend-options is used")
+        if args.command == "prevent-sync-problems" and args.input is None:
+            raise ValueError("prevent-sync-problems requires --input PATH.")
         if args.command == "prepare-speech" and args.input is None:
             raise ValueError("prepare-speech requires --input PATH.")
         if args.command == "synthesize" and "--pronunciation-map" not in supplied:
             args.pronunciation_map = None
-        if args.command not in ("mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "translate", "run", "prepare-speech", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
+        if args.command not in ("mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "translate", "run", "prepare-speech", "prevent-sync-problems", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         return run(args, parser)
     except OperationCancelled as error:

@@ -14,6 +14,59 @@ from video_audio_translator.pronunciation import apply_pronunciations, load_pron
 
 
 class PronunciationTests(unittest.TestCase):
+    def test_german_transliteration_rules_and_number_speech(self):
+        from video_audio_translator.pronunciation import german_to_russian
+        from video_audio_translator.backends.silero import SileroBackend
+
+        mapping = read_config()["transliteration_maps"][0]["map"]
+        self.assertEqual(german_to_russian("Hubble", mapping), "Хуббле")
+        self.assertEqual(german_to_russian("hubble", mapping), "хуббле")
+        self.assertEqual(mapping["Z"], "Ц")
+        self.assertEqual(mapping["z"], "ц")
+        self.assertEqual(mapping["Q"], "К")
+        self.assertEqual(mapping["q"], "к")
+        self.assertEqual(german_to_russian("Qu", mapping), "Кв")
+        self.assertEqual(german_to_russian("qu", mapping), "кв")
+        self.assertEqual(german_to_russian("QU", mapping), "КВ")
+        self.assertEqual(german_to_russian("qU", mapping), "кВ")
+        self.assertEqual(mapping["Scho"], "Шо")
+        self.assertEqual(mapping["scho"], "шо")
+        self.assertEqual(mapping["Sho"], "Шо")
+        self.assertEqual(mapping["sho"], "шо")
+        for latin, cyrillic in (("Scha", "Ша"), ("scha", "ша"), ("Schu", "Шу"), ("schu", "шу"),
+                                ("Sche", "Ше"), ("sche", "ше"), ("Sch", "Ш"), ("sch", "ш")):
+            self.assertEqual(german_to_russian(latin, mapping), cyrillic)
+        self.assertFalse(any(char.isascii() and char.isalpha() for value in mapping.values() for char in value))
+        self.assertNotRegex(german_to_russian("ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz", mapping), r"[A-Za-z]")
+        with patch.dict("sys.modules", {"num2words": type("Num", (), {
+                "num2words": staticmethod(lambda value, lang: {0: "ноль", 1: "один", 2: "два", 5: "пять", 7: "семь", 25: "двадцать пять"}[int(value)])
+        })()}):
+            self.assertEqual(SileroBackend.prepare_text("Hubble 25; 007; 5%"), "Hubble двадцать пять; ноль ноль семь; пять процентов")
+
+    def test_identify_and_transliterate_candidates(self):
+        from video_audio_translator.pronunciation import update_pronunciation_candidates
+        from video_audio_translator.language_config import load_language_config
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            input_path = root / "movie.ru.json"
+            map_path = root / "movie.language-config.json"
+            input_path.write_text(json.dumps({"schema_version": "1.0", "stage": "translated", "language": "ru",
+                "source": {"path": str(root / "movie.mp4")}, "segments": [
+                    {"id": "s1", "start": 2, "end": 3, "text": "NASA"},
+                    {"id": "s2", "start": 4, "end": 5, "text": "Hubble saw Hubble"}]}), encoding="utf-8")
+            candidates = update_pronunciation_candidates(input_path, map_path)
+            self.assertEqual([item["word"] for item in candidates], ["NASA", "Hubble", "saw"])
+            self.assertEqual(candidates[1]["first_start"], 4)
+            candidates[1]["pronunciation"] = "Хаббл"
+            data = load_language_config(map_path)
+            data["pronunciation_candidates"] = candidates
+            map_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            updated = update_pronunciation_candidates(input_path, map_path, transliterate=True)
+            self.assertEqual(updated[1]["pronunciation"], "Хаббл")
+            self.assertEqual(updated[1]["transliteration_status"], "manual")
+            self.assertEqual(updated[0]["transliteration_status"], "fallback")
+
     def test_boundaries_case_longest_and_single_pass(self):
         entries = {"Hubble": "Pinch", "Pinch": "пінч", "Hubble telescope": "телескоп"}
         self.assertEqual(apply_pronunciations(
@@ -91,6 +144,24 @@ class PronunciationTests(unittest.TestCase):
             path.unlink()
             with self.assertRaisesRegex(ValueError, "Pronunciation map"):
                 validate_defaults(config)
+
+    def test_movie_command_defaults_override_global_and_cli(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            media = root / "film.mp4"
+            transcript = root / "film.ru.json"
+            transcript.write_text(json.dumps({"schema_version": "1.0", "language": "ru",
+                "source": {"path": str(media)}, "processing": {"command_defaults": {"synthesize": {"speed": 1.7}}},
+                "segments": []}), encoding="utf-8")
+            global_config = copy.deepcopy(read_config())
+            global_config["defaults"]["synthesize"]["speed"] = 1.5
+            config_path = root / "application.json"
+            config_path.write_text(json.dumps(global_config), encoding="utf-8")
+            self.assertEqual(build_parser(config_path, invocation=["synthesize", "--input", str(transcript)]).parse_args(
+                ["synthesize", "--input", str(transcript)]).speed, 1.7)
+            self.assertEqual(build_parser(config_path, invocation=["synthesize", "--input", str(transcript), "--speed", "1.8"]).parse_args(
+                ["synthesize", "--input", str(transcript), "--speed", "1.8"]).speed, 1.8)
+            self.assertEqual(build_parser(config_path, invocation=["synthesize"]).parse_args(["synthesize"]).speed, 1.5)
 
     def test_pipeline_rejects_map_before_setup_even_without_validate_config(self):
         from video_audio_translator.pipeline import run_pipeline
@@ -223,9 +294,9 @@ class PronunciationTests(unittest.TestCase):
             config_path = Path(directory) / "config.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
             with patch("video_audio_translator.cli.run", return_value=0) as run:
-                main(["synthesize", "--input", "input.json", "--config", str(config_path)])
+                main(["synthesize", "--input", "input.json", "--global-config", str(config_path)])
                 self.assertIsNone(run.call_args.args[0].pronunciation_map)
-                main(["synthesize", "--input", "input.json", "--config", str(config_path),
+                main(["synthesize", "--input", "input.json", "--global-config", str(config_path),
                       "--pronunciation-map", "explicit.json"])
                 self.assertEqual(run.call_args.args[0].pronunciation_map, Path("explicit.json"))
 

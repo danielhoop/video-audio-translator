@@ -18,6 +18,20 @@ from video_audio_translator.gui_process import CommandProcess
 
 
 class CommandTests(unittest.TestCase):
+    def test_prevention_input_uses_translated_json_role_and_json_file_picker(self):
+        from unittest.mock import Mock
+        from video_audio_translator.gui import CommandForm
+        parser = parsers()['prevent-sync-problems']
+        action = next(action for action in actions(parser) if action.dest == 'input')
+        self.assertEqual(path_role('prevent-sync-problems', action), 'translated')
+        form = CommandForm.__new__(CommandForm)
+        form.command, form.cwd, form.window = 'prevent-sync-problems', Path.cwd(), Mock()
+        form.variables, form.auto_inputs = {'input': Mock()}, {}
+        with patch('tkinter.filedialog.askopenfilename', return_value='film.ru.json') as browse:
+            form.browse(action)
+        self.assertEqual(browse.call_args.kwargs['filetypes'], [('Translated JSON', '*.json')])
+        form.variables['input'].set.assert_called_once_with('film.ru.json')
+
     def test_cmd_display_uses_double_quotes_and_no_powershell_prefix(self):
         argv = ["C:/Program Files/Python/python.exe", "--input=O'Brien & Grüezi.mp4", "--from=1006"]
         self.assertEqual(display_command(argv, shell="cmd"),
@@ -138,6 +152,8 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(len(inventory.candidates), 6)
             self.assertEqual(suggestions(inventory, "transcript", media)[0].path, original)
             self.assertEqual(suggestions(inventory, "speech-text", media, language="en")[0].path, translated)
+            prevention_input = next(action for action in actions(parsers()['prevent-sync-problems']) if action.dest == 'input')
+            self.assertEqual([item.path for item in suggestions(inventory, path_role('prevent-sync-problems', prevention_input), media)], [translated])
             self.assertEqual(suggestions(inventory, "visual-translated", media)[0].path, visual)
             self.assertIsNone(classify(generated / "movie.en.voices.json"))
 
@@ -151,6 +167,20 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_repeated_command_keeps_only_newest_occurrence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            argv = process_command(['validate-config'])
+            record_call(argv, Path.cwd(), folder)
+            original = read_history(folder)[0]
+            with Path(folder, 'command-history.jsonl').open('a', encoding='utf-8') as handle:
+                handle.write(json.dumps(original) + '\n')
+            record_call(process_command(['check-gpu']), Path.cwd(), folder)
+            record_call(argv, Path.cwd(), folder)
+            entries = read_history(folder)
+            self.assertEqual([entry['argv'][4] for entry in entries], ['validate-config', 'check-gpu'])
+            self.assertNotEqual(entries[0]['started_at'], original['started_at'])
+            self.assertEqual(len(Path(folder, 'command-history.txt').read_text(encoding='utf-8').splitlines()), 2)
+
     def test_windows_and_xdg_state_locations(self):
         root = Path.home()
         self.assertEqual(history_directory(windows=True, environment={"LOCALAPPDATA": str(root / "appdata")}),
@@ -519,6 +549,8 @@ class TkSmokeTests(unittest.TestCase):
                 form = app.forms[-1]
                 form.window.withdraw()
                 original_arguments = form.arguments()
+                self.assertEqual(form.start_button["text"], "Start command")
+                self.assertEqual(str(form.start_button["state"]), "normal")
                 form.command_shell = "powershell"
                 form.toggle_command_shell()
                 self.assertEqual(form.command_shell, "cmd")
@@ -538,14 +570,13 @@ class TkSmokeTests(unittest.TestCase):
                     self.assertIn("--hide-text-for-review=false", form.arguments())
                 for _ in range(len(form.page_order) - 1):
                     form.next()
+                    self.assertEqual(str(form.start_button["state"]), "normal")
                 self.assertEqual(form.page_order[form.index], "review")
                 self.assertEqual(str(form.start_button["state"]), "normal")
                 if command == "run":
                     form.skip["transcribe"].set(True)
                     form.sync_skip()
                     self.assertIn("--skip=transcribe", form.arguments())
-                if command == "review-video-text":
-                    self.assertEqual(form.start_button["text"], "Open existing review GUI")
                 root.update_idletasks()
                 form.close()
             values = {"input": "movie.mp4", "target_language": "fr", "skip": "transcribe\nsynthesize",

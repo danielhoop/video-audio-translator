@@ -15,13 +15,15 @@ class ThresholdDialog:
         general = ttk.LabelFrame(self.window, text="General", padding=8)
         general.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
         general.columnconfigure(0, weight=1)
-        ttk.Label(general, text="Visual target font file").grid(row=0, column=0, sticky="w")
+        ttk.Label(general, text="Visual target font").grid(row=0, column=0, sticky="w")
         self.target_font = tk.StringVar(value=target_font(owner.session.document) or "")
-        ttk.Entry(general, textvariable=self.target_font, width=32).grid(
+        from .fonts import font_registry
+        ttk.Combobox(general, textvariable=self.target_font, width=32,
+                     values=tuple(font_registry(owner.review_config))).grid(
             row=1, column=0, sticky="ew", pady=(4, 0))
         ttk.Button(general, text="Browse…", command=self.browse_font).grid(row=1, column=1, padx=(8, 0))
-        ttk.Label(general, text="Use Browse to select a .ttf or .otf font file. Font names such as "
-                  "Times New Roman are not accepted here. Leave blank for the configured or automatic font.",
+        ttk.Label(general, text="Choose a font name or use Browse to select a .ttf or .otf file. "
+                  "Missing downloadable fonts are offered on save. Leave blank for the configured or automatic font.",
                   wraplength=490).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
         merging = ttk.LabelFrame(self.window, text="Merging", padding=8)
         merging.grid(row=1, column=0, sticky="ew", padx=12, pady=6)
@@ -96,7 +98,8 @@ class ThresholdDialog:
         ttk.Label(self.window, text=note, wraplength=510).grid(row=3, column=0, padx=12, pady=10, sticky="w")
         buttons = ttk.Frame(self.window)
         buttons.grid(row=4, column=0, sticky="ew", padx=12, pady=12)
-        ttk.Button(buttons, text="Apply / save", command=self.apply).pack(side="right")
+        self.save_button = ttk.Button(buttons, text="Apply / save", command=self.apply)
+        self.save_button.pack(side="right")
         ttk.Button(buttons, text="Cancel", command=self.window.destroy).pack(side="right", padx=8)
         self.window.bind("<Escape>", lambda event: self.window.destroy())
         self.window.update_idletasks()
@@ -114,6 +117,8 @@ class ThresholdDialog:
     def apply(self):
         from tkinter import messagebox
         try:
+            if self.prepare_font_download():
+                return
             from .visual_review_settings import validate_thresholds
             from .visual_transfer import validate_region_matching
             values = validate_thresholds({key: float(value.get().replace(",", ".")) for key, value in self.values.items()})
@@ -152,3 +157,40 @@ class ThresholdDialog:
         auto = getattr(self.owner, "auto_merge", None)
         if auto and auto.active:
             auto.settings_changed()
+
+    def prepare_font_download(self):
+        """Download off Tk's thread after GUI consent; retry saving when ready."""
+        from tkinter import messagebox
+        from .fonts import font_selection
+        value = self.target_font.get().strip()
+        if not value:
+            return False
+        name, path, url = font_selection(value, self.owner.review_config)
+        if not url or (path.is_file() and path.stat().st_size > 0):
+            return False
+        if not self.owner.auto_install and not messagebox.askyesno(
+                "Download font", f"Download {name} to {path}?\n\n{url}", parent=self.window):
+            return True
+        from concurrent.futures import ThreadPoolExecutor
+        from .visual_review_settings import validate_target_font
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="font-download")
+        future = executor.submit(validate_target_font, value, config=self.owner.review_config, auto_install=True)
+        executor.shutdown(wait=False)
+        self.save_button.configure(state="disabled", text="Downloading font…")
+
+        def poll():
+            if not self.window.winfo_exists():
+                return
+            if not future.done():
+                self.window.after(100, poll)
+                return
+            self.save_button.configure(state="normal", text="Apply / save")
+            try:
+                future.result()
+            except Exception as error:
+                messagebox.showerror("Could not download font", str(error), parent=self.window)
+                return
+            self.apply()
+
+        self.window.after(100, poll)
+        return True

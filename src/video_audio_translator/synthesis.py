@@ -22,10 +22,18 @@ from .gpu_errors import gpu_call
 from .progress import format_progress
 from .translation import load_transcript
 from .pronunciation import apply_pronunciations, load_pronunciation_map
+from .stage_warnings import warning_stage, warn, inherit_warnings, attach_warnings
 
 
 def validate_synthesis_config(config: dict) -> None:
     """Validate voice catalogs for every configured synthesis model."""
+    from .models import normalize_language
+    sync_languages = config.get("synthesize", {}).get("prevent_sync_problems_languages", [])
+    if (not isinstance(sync_languages, list)
+            or any(not isinstance(language, str) or normalize_language(language) != language
+                   for language in sync_languages)
+            or len(sync_languages) != len(set(sync_languages))):
+        raise ValueError("synthesize.prevent_sync_problems_languages must contain unique normalized language codes.")
     models = config.get("synthesize", {}).get("models")
     if not isinstance(models, dict) or not models:
         raise ValueError("synthesize.models must be a nonempty object in config.json.")
@@ -56,6 +64,8 @@ def validate_synthesis_config(config: dict) -> None:
             normalize_language(language_name)
             if not isinstance(settings, dict):
                 raise ValueError(f"{label} configuration must be an object.")
+            if type(settings.get("requires_spoken_numbers", False)) is not bool:
+                raise ValueError(f"{label} requires_spoken_numbers must be a boolean.")
             language_voices = settings.get("voice_ids")
             if (not isinstance(language_voices, list)
                     or any(not isinstance(voice, str) or not voice.strip() for voice in language_voices)):
@@ -307,6 +317,41 @@ def write_silence(handle, frames: int) -> None:
         frames -= count
 
 
+def prepare_passage_texts(passages, backend_class, model_path, settings, language, resolved_numbers,
+                         pronunciations=None):
+    """Prepare a complete input in memory, without constructing a synthesis engine."""
+    from .number_harmonization import harmonize_numbers
+    texts = [passage["synthesis_text"] for passage in passages]
+    pronunciation_configuration = getattr(backend_class, "pronunciation_configuration", None)
+    if pronunciations is not None:
+        profile = pronunciation_configuration() if pronunciation_configuration else {}
+        texts = [apply_pronunciations(passage["text"], pronunciations, profile,
+                                     settings.get("pronunciation_overrides", {})) for passage in passages]
+    numeric_inputs = [bool(re.search(r"[0-9]", text)) for text in texts]
+    if not getattr(backend_class, "harmonizes_numbers", False):
+        texts = [harmonize_numbers(text, language, resolved_numbers) for text in texts]
+    prepared = list(texts)
+    prepare_texts = getattr(backend_class, "prepare_texts", None)
+    if prepare_texts is not None:
+        # Two complete cohorts preserve the adapter's curated-text contract.
+        for already_curated in (False, True):
+            indices = [index for index, passage in enumerate(passages)
+                       if (pronunciations is not None or passage["_prepared"]) == already_curated]
+            if not indices:
+                continue
+            preparation_options = ({"pronunciations_applied": True}
+                                   if already_curated and pronunciation_configuration else {})
+            results = prepare_texts(model_path, [texts[index] for index in indices], settings, **preparation_options)
+            if not isinstance(results, list) or len(results) != len(indices):
+                raise ValueError("The synthesis adapter returned invalid prepared passage text.")
+            for index, text in zip(indices, results):
+                prepared[index] = text
+    if any(not isinstance(text, str) or not text.strip() for text in prepared):
+        raise ValueError("The synthesis adapter returned invalid prepared passage text.")
+    return prepared, numeric_inputs
+
+
+@warning_stage('synthesize')
 def run_synthesis(args) -> int:
     if args.device not in ("cpu", "cuda"):
         raise ValueError("Synthesis supports --device cpu or --device cuda.")
@@ -318,6 +363,7 @@ def run_synthesis(args) -> int:
         return 0
     input_path = args.input.expanduser().resolve()
     document = load_transcript(input_path)
+    inherit_warnings(document)
     from .time_range import select_document, segment_preview
 
     document = select_document(document, args)
@@ -325,6 +371,16 @@ def run_synthesis(args) -> int:
     bit_rate, bit_rate_source = narration_bit_rate(document, args.audio_bitrate)
     config, backend_class, voice, language_settings = resolve_synthesis(args, document["language"])
     map_path = getattr(args, "pronunciation_map", None)
+    from .number_harmonization import settings_from_config as number_settings
+    from .language_config import language_config_path, load_language_config
+    movie_number_config = {}
+    number_config_path = getattr(args, "number_config_path", None)
+    if number_config_path is not None or map_path is not None or (document.get("source") or {}).get("path") or document.get("processing", {}).get("language_config"):
+        movie_path = number_config_path or map_path or language_config_path(document)
+        movie_number_config = load_language_config(movie_path, missing_ok=True)
+    resolved_numbers = number_settings(args.config_path, movie_number_config)
+    backend_class.number_settings = resolved_numbers
+    backend_class.number_language = document["language"]
     pronunciations = (load_pronunciation_map(map_path, document["language"])
                       if map_path is not None else None)
     configured_voice_pool = voice
@@ -356,42 +412,53 @@ def run_synthesis(args) -> int:
     passages = group_passages(segments)
     if not passages:
         raise ValueError("The transcript has no nonempty segments to synthesize.")
+    preview_passage_count = len(passages)
+    if args.max_segments is not None:
+        # Preserve existing preview grouping/timing but validate the rest of the
+        # movie as well, before allocating any engine or touching cached clips.
+        passages.extend(group_passages(document["segments"][args.max_segments:]))
     ensure_model(args)
     from .dependencies import ensure_dependencies
 
     ensure_dependencies(args)
-    texts = [passage["synthesis_text"] for passage in passages]
-    pronunciation_configuration = getattr(backend_class, "pronunciation_configuration", None)
-    if pronunciations is not None:
-        profile = pronunciation_configuration() if pronunciation_configuration else {}
-        # An explicitly supplied map rebuilds from original text, replacing any
-        # saved preparation instead of processing pronunciation values again.
-        texts = [passage["text"] for passage in passages]
-        texts = [apply_pronunciations(text, pronunciations, profile,
-                                      settings.get("pronunciation_overrides", {})) for text in texts]
-    prepare_texts = getattr(backend_class, "prepare_texts", None)
-    if prepare_texts is not None:
-        prepared = list(texts)
-        for already_curated in (False, True):
-            indices = [index for index, passage in enumerate(passages)
-                       if (pronunciations is not None or passage["_prepared"]) == already_curated]
-            if not indices:
-                continue
-            preparation_options = ({"pronunciations_applied": True}
-                                   if already_curated and pronunciation_configuration else {})
-            results = prepare_texts(model_path, [texts[index] for index in indices], settings, **preparation_options)
-            if not isinstance(results, list) or len(results) != len(indices):
-                raise ValueError("The synthesis adapter returned invalid prepared passage text.")
-            for index, text in zip(indices, results):
-                prepared[index] = text
-        if (not isinstance(prepared, list) or len(prepared) != len(passages)
-                or any(not isinstance(text, str) or not text.strip() for text in prepared)):
-            raise ValueError("The synthesis adapter returned invalid prepared passage text.")
-        for passage, text in zip(passages, prepared):
-            passage["synthesis_text"] = text
-    else:
-        for passage, text in zip(passages, texts):
-            passage["synthesis_text"] = text
+    from .synthesis_warnings import residual_digit_warnings, save_preparation_log
+    warning_log = paths[0].with_suffix('.warnings.log')
+    print(f"Preparing and checking all {len(passages)} passages in memory before synthesis...", file=sys.stderr, flush=True)
+    try:
+        prepared, numeric_inputs = prepare_passage_texts(passages, backend_class, model_path, settings,
+                                                       document['language'], resolved_numbers, pronunciations)
+    except ValueError as error:
+        log_error = save_preparation_log(warning_log, input_path, config['name'], document['language'], [],
+                                         checked=False, errors=[str(error)])
+        details = f'Could not write preparation log: {log_error}' if log_error else f'Preparation log: {warning_log}'
+        raise ValueError(f'Speech preparation failed. Synthesis was not started.\n{error}\n{details}') from error
+    for passage, text in zip(passages, prepared):
+        passage['synthesis_text'] = text
+    has_numbers = any(numeric_inputs[:preview_passage_count])
+    preparation_warnings = residual_digit_warnings(passages, language_settings)
+    stop_on_error = getattr(args, 'stop_on_prep_error', True)
+    # Save before loading weights so findings survive a later inference failure.
+    log_error = save_preparation_log(warning_log, input_path, config['name'], document['language'],
+                                     preparation_warnings,
+                                     checked=language_settings.get('requires_spoken_numbers', False),
+                                     stop_on_error=stop_on_error)
+    if preparation_warnings and stop_on_error:
+        details = (f'Could not write preparation log: {log_error}' if log_error else
+                   f'Find [UNSPOKEN_DIGITS] in the preparation log: {warning_log}')
+        first = preparation_warnings[0]
+        raise ValueError(f"Speech preparation failed [UNSPOKEN_DIGITS]: digits remain in "
+                         f"{len(preparation_warnings)} passage(s). Synthesis was not started.\n"
+                         f"First affected passage: {first['passage']} at {first['source_start']:.3f}s: "
+                         f"{', '.join(first['tokens'])}\n{details}\n"
+                         "Correct the text, or explicitly use --stop-on-prep-error false to continue with warnings.")
+    prepared_passage_count = len(passages)
+    passages = passages[:preview_passage_count]
+    for finding in preparation_warnings:
+        details = {key: value for key, value in finding.items() if key != 'code'}
+        warn(finding['code'], 'Digits remain in final prepared synthesis text; the voice may omit or mispronounce them.',
+             emit=False, **details)
+    if log_error:
+        warn('PREPARATION_LOG_WRITE_FAILED', f'Could not write speech preparation log {warning_log}: {log_error}', emit=False)
     import av
     import numpy as np
 
@@ -416,6 +483,8 @@ def run_synthesis(args) -> int:
                  "phonemizer": language_settings.get("phonemizer"), "voice": configured_voice_pool,
                  "speed": args.speed, "settings": settings, "cache_version": 1}
     signature["backend_configuration"] = backend_class.configuration
+    if has_numbers:
+        signature["number_harmonization"] = resolved_numbers
     if pronunciations is not None:
         signature["pronunciation_map"] = pronunciations
     elif any(passage["_prepared"] for passage in passages) and "speech_preparation" in document:
@@ -424,8 +493,9 @@ def run_synthesis(args) -> int:
     # to the shared timeline code. Existing adapters retain their cache keys.
     cache_configuration = getattr(backend_class, "cache_configuration", None)
     if cache_configuration is not None:
-        signature["model_settings"] = cache_configuration()
-        signature["language_settings"] = language_settings
+        from .synthesis_warnings import without_diagnostic_settings
+        signature["model_settings"] = without_diagnostic_settings(cache_configuration())
+        signature["language_settings"] = without_diagnostic_settings(language_settings)
     engine = None
 
     def passage_clip(text: str, passage_voice: str, speed: float, index: int):
@@ -465,6 +535,7 @@ def run_synthesis(args) -> int:
     records = []
     position = 0
     progress_started = time.monotonic()
+    last_percent = 0
     try:
         print(f"Encoding AAC/M4A at {bit_rate / 1000:g} kb/s ({bit_rate_source}).",
               file=sys.stderr, flush=True)
@@ -512,9 +583,10 @@ def run_synthesis(args) -> int:
                         stop_reason = stop_reason or ("maximum_speed" if speed >= 2.0 else
                                                       "retry_limit" if args.retry_speedup else "single_adjustment_complete")
                         if remaining_overlap > args.max_drift:
-                            print(f"Warning: passage {index} retains {remaining_overlap:.2f}s of its own "
+                            warn('RESIDUAL_PASSAGE_OVERLAP', f"Passage {index} retains {remaining_overlap:.2f}s of its own "
                                   f"overlap after auto-speedup ({stop_reason}); "
-                                  "later speech will be shifted to preserve all text.", file=sys.stderr, flush=True)
+                                  "later speech will be shifted to preserve all text.", passage=index,
+                                  source_segment_ids=passage['source_segment_ids'], source_start=passage['start'])
                 write_silence(output, start - position)
                 output.writeframesraw(pcm)
                 position = start + len(pcm) // 2
@@ -524,8 +596,8 @@ def run_synthesis(args) -> int:
                 timeline_overlap = (max(0.0, position / sample_rate - passages[index]["start"])
                                     if index < len(passages) else 0.0)
                 if args.timing == "aligned" and drift > args.max_drift:
-                    print(f"Warning: passage {index} starts {drift:.1f}s late; all speech is preserved.",
-                          file=sys.stderr, flush=True)
+                    warn('PASSAGE_START_DRIFT', f"Passage {index} starts {drift:.1f}s late; all speech is preserved.",
+                         passage=index, source_segment_ids=passage['source_segment_ids'], source_start=passage['start'])
                 records.append({"id": f"speech-{index:06d}", "text": passage["text"],
                                 **({"synthesis_text": passage["synthesis_text"]} if "synthesis_text" in passage else {}),
                                 "speaker_id": passage["speaker_id"], "voice": passage_voice,
@@ -540,9 +612,12 @@ def run_synthesis(args) -> int:
                                 "remaining_timeline_overlap_seconds": timeline_overlap,
                                 "start": start / sample_rate, "end": position / sample_rate,
                                 "start_drift_seconds": drift, "clip": str(clip), "reused": reused})
-                print(format_progress(index*100/len(passages), time.monotonic()-progress_started, "Synthesis",
-                      f"passage {index}/{len(passages)} | {'cached' if reused else 'generated'} | {len(pcm) / 2 / sample_rate:.1f}s audio | speed {speed:.6g}"),
-                      file=sys.stderr, flush=True)
+                percent = index * 100 // len(passages)
+                if percent > last_percent:
+                    print(format_progress(percent, time.monotonic()-progress_started, "Synthesis",
+                          f"passage {index}/{len(passages)} | {'cached' if reused else 'generated'} | {len(pcm) / 2 / sample_rate:.1f}s audio | speed {speed:.6g}"),
+                          file=sys.stderr, flush=True)
+                    last_percent = percent
             source_duration = (document.get("source") or {}).get("duration_seconds", segments[-1]["end"])
             if type(source_duration) not in (int, float) or not math.isfinite(source_duration) or source_duration < 0:
                 source_duration = segments[-1]["end"]
@@ -552,8 +627,8 @@ def run_synthesis(args) -> int:
                 write_silence(output, final_frames - position)
                 position = final_frames
                 if position / sample_rate > desired_end + args.max_drift:
-                    print(f"Warning: narration extends {position / sample_rate - desired_end:.1f}s "
-                          "beyond the source window; speech has not been truncated.", file=sys.stderr)
+                    warn('NARRATION_PAST_SOURCE', f"Narration extends {position / sample_rate - desired_end:.1f}s "
+                         "beyond the source window; speech has not been truncated.")
         overlap = overlap_summary(records, args.speed, args.overlap_threshold)
         report = {"schema_version": "1.0", "task": "synthesize",
                   "created_at": datetime.now(timezone.utc).isoformat(), "input_transcript": str(input_path),
@@ -570,12 +645,17 @@ def run_synthesis(args) -> int:
                                             "maximum_speed": 2.0, "overlap_basis": "own_source_timeline_overrun"},
                   "timing": args.timing, "preview": args.max_segments is not None,
                   "overlap_diagnostics": overlap,
+                  "speech_preparation_check": {"scope": "complete_selected_input",
+                                               "prepared_passages": prepared_passage_count,
+                                               "rendered_passages": len(passages),
+                                               "stop_on_prep_error": stop_on_error},
+                  "speech_preparation_warning_log": str(warning_log) if warning_log.exists() else None,
                   "duration_seconds": position / sample_rate, "audio_path": str(paths[0]),
                   "processing": signature, "segments": records}
         temporary_json = temporary_path(paths[1])
         from .output import millisecond_timestamps
 
-        temporary_json.write_text(json.dumps(millisecond_timestamps(report), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
+        temporary_json.write_text(json.dumps(millisecond_timestamps(attach_warnings(report)), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
                                   encoding="utf-8")
         publish(temporary_audio, paths[0], args.overwrite)
         publish(temporary_json, paths[1], args.overwrite)
@@ -590,12 +670,11 @@ def run_synthesis(args) -> int:
               f"of {len(records)} passages; per-passage speeds are recorded in the timing report.",
               file=sys.stderr, flush=True)
     if args.timing == "aligned" and overlap["threshold_exceeded"]:
-        print(f"\nWarning: {overlap['overlap_fraction']:.1%} of generated speech would overlap "
+        warn('SPEECH_OVERLAP', f"{overlap['overlap_fraction']:.1%} of generated speech would overlap "
               f"following passages at their intended source starts "
               f"({overlap['overlap_seconds']:.1f}s across {overlap['overlapping_boundaries']} "
               f"of {overlap['evaluated_boundaries']} passage boundaries).\n"
-              "The saved track shifts passages later to avoid simultaneous speech.",
-              file=sys.stderr, flush=True)
+             "The saved track shifts passages later to avoid simultaneous speech.")
         if overlap["suggested_speed_supported"]:
             print(f"Estimated faster setting: --speed {overlap['suggested_speed']:.6g}\n"
                   "This estimate may not eliminate every timing overlap.", file=sys.stderr, flush=True)

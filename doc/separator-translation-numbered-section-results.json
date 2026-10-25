@@ -1,0 +1,2361 @@
+{
+  "created_at": "2026-10-25T13:49:00.106964+00:00",
+  "device": "cpu",
+  "torch": "2.8.0+cu128",
+  "transformers": "4.57.6",
+  "mode": "replace_final_period_or_exclamation; preserve_question_units",
+  "note": "Exact marker retention and structural mapping do not prove semantic alignment.",
+  "markers": {
+    "section_ids": "§{index:03d}§"
+  },
+  "tokenizer_probes": [
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "marker": "§001§",
+      "token_ids": [
+        7623,
+        10580,
+        18215
+      ],
+      "decoded": "§001§",
+      "has_unknown": false,
+      "lossless": true
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "marker": "§001§",
+      "token_ids": [
+        29941,
+        40978,
+        27958
+      ],
+      "decoded": "§001§",
+      "has_unknown": false,
+      "lossless": true
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "marker": "§001§",
+      "token_ids": [
+        42,
+        54937,
+        58738,
+        54937
+      ],
+      "decoded": "§001§",
+      "has_unknown": false,
+      "lossless": true
+    }
+  ],
+  "results": [
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "pronoun_context",
+      "source_sentences": [
+        "Die Kraniche stehen am Ufer.",
+        "Sie haben lange Beine.",
+        "Im Herbst fliegen sie nach Süden."
+      ],
+      "marked_input": "Die Kraniche stehen am Ufer§001§ Sie haben lange Beine§002§ Im Herbst fliegen sie nach Süden§003§",
+      "plan": [
+        {
+          "source": "Die Kraniche stehen am Ufer.",
+          "marked": "Die Kraniche stehen am Ufer§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Sie haben lange Beine.",
+          "marked": "Sie haben lange Beine§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Im Herbst fliegen sie nach Süden.",
+          "marked": "Im Herbst fliegen sie nach Süden§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 26,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "The cranes stand on the shore§001§ They have long legs§002§ In autumn they fly south§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "The cranes stand on the shore.",
+        "They have long legs.",
+        "In autumn they fly south."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.464
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "ambiguous_noun",
+      "source_sentences": [
+        "Am Fluss steht eine alte Bank.",
+        "Sie ist aus Holz.",
+        "Dort ruht sich der Forscher aus."
+      ],
+      "marked_input": "Am Fluss steht eine alte Bank§001§ Sie ist aus Holz§002§ Dort ruht sich der Forscher aus§003§",
+      "plan": [
+        {
+          "source": "Am Fluss steht eine alte Bank.",
+          "marked": "Am Fluss steht eine alte Bank§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Sie ist aus Holz.",
+          "marked": "Sie ist aus Holz§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Dort ruht sich der Forscher aus.",
+          "marked": "Dort ruht sich der Forscher aus§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 26,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "On the river stands an old bank§001§ It is made of wood§002§ The researcher rests there§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "On the river stands an old bank.",
+        "It is made of wood.",
+        "The researcher rests there."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.534
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "titles_abbreviations",
+      "source_sentences": [
+        "Prof. Dr. Weber untersucht Sterne.",
+        "Er benutzt z. B. das Hubble-Teleskop.",
+        "Die Messung dauert ca. zehn Minuten."
+      ],
+      "marked_input": "Prof. Dr. Weber untersucht Sterne§001§ Er benutzt z. B. das Hubble-Teleskop§002§ Die Messung dauert ca. zehn Minuten§003§",
+      "plan": [
+        {
+          "source": "Prof. Dr. Weber untersucht Sterne.",
+          "marked": "Prof. Dr. Weber untersucht Sterne§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Er benutzt z. B. das Hubble-Teleskop.",
+          "marked": "Er benutzt z. B. das Hubble-Teleskop§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Die Messung dauert ca. zehn Minuten.",
+          "marked": "Die Messung dauert ca. zehn Minuten§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 37,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "Prof. Dr. Weber investigates stars§001§ He uses e.g. the Hubble telescope§002§ The measurement takes about ten minutes§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Prof. Dr. Weber investigates stars.",
+        "He uses e.g. the Hubble telescope.",
+        "The measurement takes about ten minutes."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.591
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "numbers_and_decimals",
+      "source_sentences": [
+        "Der erste Messwert beträgt 10'000,34 Meter.",
+        "Der zweite Wert beträgt 100.345 Meter.",
+        "Die Temperatur liegt bei 3,14 Grad."
+      ],
+      "marked_input": "Der erste Messwert beträgt 10'000,34 Meter§001§ Der zweite Wert beträgt 100.345 Meter§002§ Die Temperatur liegt bei 3,14 Grad§003§",
+      "plan": [
+        {
+          "source": "Der erste Messwert beträgt 10'000,34 Meter.",
+          "marked": "Der erste Messwert beträgt 10'000,34 Meter§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Der zweite Wert beträgt 100.345 Meter.",
+          "marked": "Der zweite Wert beträgt 100.345 Meter§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Die Temperatur liegt bei 3,14 Grad.",
+          "marked": "Die Temperatur liegt bei 3,14 Grad§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 37,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "The first reading is 10'000,34 meters§001§ The second reading is 100,345 meters§002§ The temperature is 3.14 degrees§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "The first reading is 10'000,34 meters.",
+        "The second reading is 100,345 meters.",
+        "The temperature is 3.14 degrees."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.731
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "quoted_question",
+      "source_sentences": [
+        "„Warum bewegt sich der Stern?“, fragt die Forscherin.",
+        "„Weil er einen Begleiter hat!“, antwortet ihr Kollege.",
+        "Die Messung bestätigt ihre Vermutung."
+      ],
+      "marked_input": "„Warum bewegt sich der Stern?“, fragt die Forscherin. „Weil er einen Begleiter hat!“, antwortet ihr Kollege§002§ Die Messung bestätigt ihre Vermutung§003§",
+      "plan": [
+        {
+          "source": "„Warum bewegt sich der Stern?“, fragt die Forscherin.",
+          "marked": "„Warum bewegt sich der Stern?“, fragt die Forscherin.",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "„Weil er einen Begleiter hat!“, antwortet ihr Kollege.",
+          "marked": "„Weil er einen Begleiter hat!“, antwortet ihr Kollege§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Die Messung bestätigt ihre Vermutung.",
+          "marked": "Die Messung bestätigt ihre Vermutung§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 39,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "\"Why is the star moving?\" asks the researcher. \"Because he has a companion!\", her colleague§002§ The measurement confirms her guess§003§",
+      "expected_markers": [
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "\"Why is the star moving?\" asks the researcher.",
+        "\"Because he has a companion!\", her colleague.",
+        "The measurement confirms her guess."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.618
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "ellipsis",
+      "source_sentences": [
+        "Das war ... unerwartet.",
+        "Vielleicht ... war die Messung falsch.",
+        "Wir müssen sie wiederholen."
+      ],
+      "marked_input": "Das war ... unerwartet§001§ Vielleicht ... war die Messung falsch§002§ Wir müssen sie wiederholen§003§",
+      "plan": [
+        {
+          "source": "Das war ... unerwartet.",
+          "marked": "Das war ... unerwartet§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Vielleicht ... war die Messung falsch.",
+          "marked": "Vielleicht ... war die Messung falsch§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Wir müssen sie wiederholen.",
+          "marked": "Wir müssen sie wiederholen§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 24,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "That was ... unexpected§001§ Maybe ... the measurement was wrong§002§ We have to repeat it§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "That was ... unexpected.",
+        "Maybe ... the measurement was wrong.",
+        "We have to repeat it."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.44
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "initials",
+      "source_sentences": [
+        "E. P. Hubble beobachtete ferne Galaxien.",
+        "J. R. R. Tolkien schrieb Geschichten.",
+        "Beide wurden berühmt."
+      ],
+      "marked_input": "E. P. Hubble beobachtete ferne Galaxien§001§ J. R. R. Tolkien schrieb Geschichten§002§ Beide wurden berühmt§003§",
+      "plan": [
+        {
+          "source": "E. P. Hubble beobachtete ferne Galaxien.",
+          "marked": "E. P. Hubble beobachtete ferne Galaxien§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "J. R. R. Tolkien schrieb Geschichten.",
+          "marked": "J. R. R. Tolkien schrieb Geschichten§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Beide wurden berühmt.",
+          "marked": "Beide wurden berühmt§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 36,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "E. P. Hubble observed distant galaxies§001§ J. R. R. Tolkien wrote stories§002§ Both became famous§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "E. P. Hubble observed distant galaxies.",
+        "J. R. R. Tolkien wrote stories.",
+        "Both became famous."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.626
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "short_sentences",
+      "source_sentences": [
+        "Ja.",
+        "Nein.",
+        "Vielleicht.",
+        "Wir wissen es noch nicht."
+      ],
+      "marked_input": "Ja§001§ Nein§002§ Vielleicht§003§ Wir wissen es noch nicht§004§",
+      "plan": [
+        {
+          "source": "Ja.",
+          "marked": "Ja§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Nein.",
+          "marked": "Nein§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Vielleicht.",
+          "marked": "Vielleicht§003§",
+          "marker": "§003§",
+          "ending": "."
+        },
+        {
+          "source": "Wir wissen es noch nicht.",
+          "marked": "Wir wissen es noch nicht§004§",
+          "marker": "§004§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 21,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "Yes§001§ No§002§ Maybe§003§ We don't know it yet§004§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§",
+        "§004§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§",
+        "§004§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Yes.",
+        "No.",
+        "Maybe.",
+        "We don't know it yet."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.593
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "dates_and_attribution",
+      "source_sentences": [
+        "1929 veröffentlichte Hubble seine Ergebnisse.",
+        "1931 widersprach ein Kollege.",
+        "1932 wurde die Messung wiederholt."
+      ],
+      "marked_input": "1929 veröffentlichte Hubble seine Ergebnisse§001§ 1931 widersprach ein Kollege§002§ 1932 wurde die Messung wiederholt§003§",
+      "plan": [
+        {
+          "source": "1929 veröffentlichte Hubble seine Ergebnisse.",
+          "marked": "1929 veröffentlichte Hubble seine Ergebnisse§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "1931 widersprach ein Kollege.",
+          "marked": "1931 widersprach ein Kollege§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "1932 wurde die Messung wiederholt.",
+          "marked": "1932 wurde die Messung wiederholt§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 26,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "In 1929 Hubble published his results§001§ 1931 contradicted a colleague§002§ 1932 the measurement was repeated§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "In 1929 Hubble published his results.",
+        "1931 contradicted a colleague.",
+        "1932 the measurement was repeated."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.582
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "urls_and_versions",
+      "source_sentences": [
+        "Die Daten stehen unter https://example.org/data.",
+        "Schreiben Sie an team@example.org.",
+        "Version 2.3.1 behebt den Fehler."
+      ],
+      "marked_input": "Die Daten stehen unter https://example.org/data§001§ Schreiben Sie an team@example.org§002§ Version 2.3.1 behebt den Fehler§003§",
+      "plan": [
+        {
+          "source": "Die Daten stehen unter https://example.org/data.",
+          "marked": "Die Daten stehen unter https://example.org/data§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Schreiben Sie an team@example.org.",
+          "marked": "Schreiben Sie an team@example.org§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Version 2.3.1 behebt den Fehler.",
+          "marked": "Version 2.3.1 behebt den Fehler§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 42,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "The data is available at https://example.org/data§001§ Write to team@example.org§002§ Version 2.3.1 fixes the error§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "The data is available at https://example.org/data.",
+        "Write to team@example.org.",
+        "Version 2.3.1 fixes the error."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 1.014
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "dialogue",
+      "source_sentences": [
+        "Ist das ein Stern?",
+        "Nein, ein Planet!",
+        "Bist du sicher?",
+        "Ja."
+      ],
+      "marked_input": "Ist das ein Stern? Nein, ein Planet§002§ Bist du sicher? Ja§004§",
+      "plan": [
+        {
+          "source": "Ist das ein Stern?",
+          "marked": "Ist das ein Stern?",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "Nein, ein Planet!",
+          "marked": "Nein, ein Planet§002§",
+          "marker": "§002§",
+          "ending": "!"
+        },
+        {
+          "source": "Bist du sicher?",
+          "marked": "Bist du sicher?",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "Ja.",
+          "marked": "Ja§004§",
+          "marker": "§004§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 21,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "Is that a star? No, a planet§002§ Are you sure? Yes§004§",
+      "expected_markers": [
+        "§002§",
+        "§004§"
+      ],
+      "observed_markers": [
+        "§002§",
+        "§004§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Is that a star?",
+        "No, a planet!",
+        "Are you sure?",
+        "Yes."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.567
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "case": "negation_and_repetition",
+      "source_sentences": [
+        "Der erste Stern ist nicht blau.",
+        "Der zweite Stern ist blau.",
+        "Der dritte Stern ist ebenfalls nicht blau."
+      ],
+      "marked_input": "Der erste Stern ist nicht blau§001§ Der zweite Stern ist blau§002§ Der dritte Stern ist ebenfalls nicht blau§003§",
+      "plan": [
+        {
+          "source": "Der erste Stern ist nicht blau.",
+          "marked": "Der erste Stern ist nicht blau§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Der zweite Stern ist blau.",
+          "marked": "Der zweite Stern ist blau§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Der dritte Stern ist ebenfalls nicht blau.",
+          "marked": "Der dritte Stern ist ebenfalls nicht blau§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 28,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-de-en",
+      "tokenizer_lossless": true,
+      "translation": "The first star is not blue§001§ The second star is blue§002§ The third star is also not blue§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "The first star is not blue.",
+        "The second star is blue.",
+        "The third star is also not blue."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.589
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "pronoun_context",
+      "source_sentences": [
+        "The cranes stand by the river.",
+        "They have long legs.",
+        "In autumn they fly south."
+      ],
+      "marked_input": "The cranes stand by the river§001§ They have long legs§002§ In autumn they fly south§003§",
+      "plan": [
+        {
+          "source": "The cranes stand by the river.",
+          "marked": "The cranes stand by the river§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "They have long legs.",
+          "marked": "They have long legs§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "In autumn they fly south.",
+          "marked": "In autumn they fly south§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 26,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Краны стоят у реки §001§ У них длинные ноги §002 § Осенью они летают на юг §003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§003§"
+      ],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 0.885
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "ambiguous_noun",
+      "source_sentences": [
+        "There is an old bank beside the river.",
+        "It is covered with grass.",
+        "The researcher sits on it."
+      ],
+      "marked_input": "There is an old bank beside the river§001§ It is covered with grass§002§ The researcher sits on it§003§",
+      "plan": [
+        {
+          "source": "There is an old bank beside the river.",
+          "marked": "There is an old bank beside the river§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "It is covered with grass.",
+          "marked": "It is covered with grass§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The researcher sits on it.",
+          "marked": "The researcher sits on it§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 29,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Рядом с рекой есть старый берег §001§ Он покрыт травой§002§ Исследователь сидит на нем §003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Рядом с рекой есть старый берег.",
+        "Он покрыт травой.",
+        "Исследователь сидит на нем."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.761
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "titles_abbreviations",
+      "source_sentences": [
+        "Prof. Dr. Weber studies stars.",
+        "He uses e.g. the Hubble telescope.",
+        "The measurement takes approx. ten minutes."
+      ],
+      "marked_input": "Prof. Dr. Weber studies stars§001§ He uses e.g. the Hubble telescope§002§ The measurement takes approx. ten minutes§003§",
+      "plan": [
+        {
+          "source": "Prof. Dr. Weber studies stars.",
+          "marked": "Prof. Dr. Weber studies stars§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "He uses e.g. the Hubble telescope.",
+          "marked": "He uses e.g. the Hubble telescope§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The measurement takes approx. ten minutes.",
+          "marked": "The measurement takes approx. ten minutes§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 37,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Профессор Вебер изучает звёзды §001§ Он использует, например, телескоп Хаббл §002 § Измерение занимает около десяти минут §003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§003§"
+      ],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.049
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "numbers_and_decimals",
+      "source_sentences": [
+        "The first measurement is 10,000.34 metres.",
+        "The second measurement is 100,345 metres.",
+        "The temperature is 3.14 degrees."
+      ],
+      "marked_input": "The first measurement is 10,000.34 metres§001§ The second measurement is 100,345 metres§002§ The temperature is 3.14 degrees§003§",
+      "plan": [
+        {
+          "source": "The first measurement is 10,000.34 metres.",
+          "marked": "The first measurement is 10,000.34 metres§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "The second measurement is 100,345 metres.",
+          "marked": "The second measurement is 100,345 metres§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The temperature is 3.14 degrees.",
+          "marked": "The temperature is 3.14 degrees§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 31,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Первое измерение - 10 000,34 м §001 § Второе измерение - 100 345 м §002 § Температура - 3,14 градуса § 003 §",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.006
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "quoted_question",
+      "source_sentences": [
+        "“Why is the star moving?” asks the researcher.",
+        "“Because it has a companion!” replies her colleague.",
+        "The measurement confirms their suspicion."
+      ],
+      "marked_input": "“Why is the star moving?” asks the researcher. “Because it has a companion!” replies her colleague§002§ The measurement confirms their suspicion§003§",
+      "plan": [
+        {
+          "source": "“Why is the star moving?” asks the researcher.",
+          "marked": "“Why is the star moving?” asks the researcher.",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "“Because it has a companion!” replies her colleague.",
+          "marked": "“Because it has a companion!” replies her colleague§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The measurement confirms their suspicion.",
+          "marked": "The measurement confirms their suspicion§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 37,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Почему звезда двигается? - спрашивает исследователь. - Потому что у нее есть компаньон! - отвечает ее коллега§002§ Измерение подтверждает их подозрения§003§",
+      "expected_markers": [
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "unmarked_question_boundaries_ambiguous"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.381
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "ellipsis",
+      "source_sentences": [
+        "That was ... unexpected.",
+        "Perhaps ... the measurement was wrong.",
+        "We must repeat it."
+      ],
+      "marked_input": "That was ... unexpected§001§ Perhaps ... the measurement was wrong§002§ We must repeat it§003§",
+      "plan": [
+        {
+          "source": "That was ... unexpected.",
+          "marked": "That was ... unexpected§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Perhaps ... the measurement was wrong.",
+          "marked": "Perhaps ... the measurement was wrong§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "We must repeat it.",
+          "marked": "We must repeat it§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 24,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Это было... неожиданно§001§ Возможно... измерение было неправильным§002§ Мы должны повторить его §003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Это было... неожиданно.",
+        "Возможно... измерение было неправильным.",
+        "Мы должны повторить его."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 1.053
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "initials",
+      "source_sentences": [
+        "E. P. Hubble observed distant galaxies.",
+        "J. R. R. Tolkien wrote stories.",
+        "Both became famous."
+      ],
+      "marked_input": "E. P. Hubble observed distant galaxies§001§ J. R. R. Tolkien wrote stories§002§ Both became famous§003§",
+      "plan": [
+        {
+          "source": "E. P. Hubble observed distant galaxies.",
+          "marked": "E. P. Hubble observed distant galaxies§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "J. R. R. Tolkien wrote stories.",
+          "marked": "J. R. R. Tolkien wrote stories§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Both became famous.",
+          "marked": "Both became famous§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 34,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Э.П. Хаббл наблюдал за удаленными галактиками §001§ J.R.R. Tolkien написал истории §002§ Оба стали известным§003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Э.П. Хаббл наблюдал за удаленными галактиками.",
+        "J.R.R. Tolkien написал истории.",
+        "Оба стали известным."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 2.802
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "short_sentences",
+      "source_sentences": [
+        "Yes.",
+        "No.",
+        "Perhaps.",
+        "We do not know yet."
+      ],
+      "marked_input": "Yes§001§ No§002§ Perhaps§003§ We do not know yet§004§",
+      "plan": [
+        {
+          "source": "Yes.",
+          "marked": "Yes§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "No.",
+          "marked": "No§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Perhaps.",
+          "marked": "Perhaps§003§",
+          "marker": "§003§",
+          "ending": "."
+        },
+        {
+          "source": "We do not know yet.",
+          "marked": "We do not know yet§004§",
+          "marker": "§004§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 22,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Да, §001§ No§002§ Возможно, §003§ Мы еще не знаем §004§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§",
+        "§004§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§",
+        "§004§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Да,.",
+        "No.",
+        "Возможно,.",
+        "Мы еще не знаем."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 0.94
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "dates_and_attribution",
+      "source_sentences": [
+        "In 1929 Hubble published his results.",
+        "In 1931 a colleague disagreed.",
+        "In 1932 the measurement was repeated."
+      ],
+      "marked_input": "In 1929 Hubble published his results§001§ In 1931 a colleague disagreed§002§ In 1932 the measurement was repeated§003§",
+      "plan": [
+        {
+          "source": "In 1929 Hubble published his results.",
+          "marked": "In 1929 Hubble published his results§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "In 1931 a colleague disagreed.",
+          "marked": "In 1931 a colleague disagreed§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "In 1932 the measurement was repeated.",
+          "marked": "In 1932 the measurement was repeated§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 30,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "В 1929 году Хаббл опубликовал свои результаты §001§ В 1931 году коллега не согласился §002§ В 1932 году это измерение было повторено §003§.",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "В 1929 году Хаббл опубликовал свои результаты.",
+        "В 1931 году коллега не согласился.",
+        "В 1932 году это измерение было повторено.."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 1.773
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "urls_and_versions",
+      "source_sentences": [
+        "The data is at https://example.org/data.",
+        "Write to team@example.org.",
+        "Version 2.3.1 fixes the error."
+      ],
+      "marked_input": "The data is at https://example.org/data§001§ Write to team@example.org§002§ Version 2.3.1 fixes the error§003§",
+      "plan": [
+        {
+          "source": "The data is at https://example.org/data.",
+          "marked": "The data is at https://example.org/data§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Write to team@example.org.",
+          "marked": "Write to team@example.org§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Version 2.3.1 fixes the error.",
+          "marked": "Version 2.3.1 fixes the error§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 38,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Данные размещены на сайте https://example.org/data§001§ Записать в команду@example.org§002§ Версия 2.3.1 исправляет ошибку§003§.",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "exact_sequence_retained": true,
+      "indexed_boundaries": true,
+      "mapped_sentences": [
+        "Данные размещены на сайте https://example.org/data.",
+        "Записать в команду@example.org.",
+        "Версия 2.3.1 исправляет ошибку.."
+      ],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [],
+      "structural_candidate": true,
+      "seconds": 2.16
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "dialogue",
+      "source_sentences": [
+        "Is that a star?",
+        "No, a planet!",
+        "Are you sure?",
+        "Yes."
+      ],
+      "marked_input": "Is that a star? No, a planet§002§ Are you sure? Yes§004§",
+      "plan": [
+        {
+          "source": "Is that a star?",
+          "marked": "Is that a star?",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "No, a planet!",
+          "marked": "No, a planet§002§",
+          "marker": "§002§",
+          "ending": "!"
+        },
+        {
+          "source": "Are you sure?",
+          "marked": "Are you sure?",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "Yes.",
+          "marked": "Yes§004§",
+          "marker": "§004§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 22,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Нет, планета §002 § Вы уверены?",
+      "expected_markers": [
+        "§002§",
+        "§004§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 0.492
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "case": "negation_and_repetition",
+      "source_sentences": [
+        "The first star is not blue.",
+        "The second star is blue.",
+        "The third star is not blue either."
+      ],
+      "marked_input": "The first star is not blue§001§ The second star is blue§002§ The third star is not blue either§003§",
+      "plan": [
+        {
+          "source": "The first star is not blue.",
+          "marked": "The first star is not blue§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "The second star is blue.",
+          "marked": "The second star is blue§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The third star is not blue either.",
+          "marked": "The third star is not blue either§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 28,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-ru",
+      "tokenizer_lossless": true,
+      "translation": "Первая звезда не синяя §001§ Вторая звезда синяя §002 § Третья звезда не синяя §003§",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [
+        "§001§",
+        "§003§"
+      ],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.489
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "pronoun_context",
+      "source_sentences": [
+        "The cranes stand by the river.",
+        "They have long legs.",
+        "In autumn they fly south."
+      ],
+      "marked_input": "The cranes stand by the river§001§ They have long legs§002§ In autumn they fly south§003§",
+      "plan": [
+        {
+          "source": "The cranes stand by the river.",
+          "marked": "The cranes stand by the river§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "They have long legs.",
+          "marked": "They have long legs§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "In autumn they fly south.",
+          "marked": "In autumn they fly south§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 27,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "журавлі стоять над річкою й літають восени на південь 003 години.",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 0.791
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "ambiguous_noun",
+      "source_sentences": [
+        "There is an old bank beside the river.",
+        "It is covered with grass.",
+        "The researcher sits on it."
+      ],
+      "marked_input": "There is an old bank beside the river§001§ It is covered with grass§002§ The researcher sits on it§003§",
+      "plan": [
+        {
+          "source": "There is an old bank beside the river.",
+          "marked": "There is an old bank beside the river§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "It is covered with grass.",
+          "marked": "It is covered with grass§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The researcher sits on it.",
+          "marked": "The researcher sits on it§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 30,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Біля річки є старий банк, що вкритий травою 002 години",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 0.855
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "titles_abbreviations",
+      "source_sentences": [
+        "Prof. Dr. Weber studies stars.",
+        "He uses e.g. the Hubble telescope.",
+        "The measurement takes approx. ten minutes."
+      ],
+      "marked_input": "Prof. Dr. Weber studies stars§001§ He uses e.g. the Hubble telescope§002§ The measurement takes approx. ten minutes§003§",
+      "plan": [
+        {
+          "source": "Prof. Dr. Weber studies stars.",
+          "marked": "Prof. Dr. Weber studies stars§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "He uses e.g. the Hubble telescope.",
+          "marked": "He uses e.g. the Hubble telescope§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The measurement takes approx. ten minutes.",
+          "marked": "The measurement takes approx. ten minutes§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 38,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Д-р Вебер вивчає зірки ** Він використовує, наприклад, телескоп \"Хаббл\" =002 } За допомогою цього вимірювання можна визначити approx. 10 хвилин 003}",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.654
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "numbers_and_decimals",
+      "source_sentences": [
+        "The first measurement is 10,000.34 metres.",
+        "The second measurement is 100,345 metres.",
+        "The temperature is 3.14 degrees."
+      ],
+      "marked_input": "The first measurement is 10,000.34 metres§001§ The second measurement is 100,345 metres§002§ The temperature is 3.14 degrees§003§",
+      "plan": [
+        {
+          "source": "The first measurement is 10,000.34 metres.",
+          "marked": "The first measurement is 10,000.34 metres§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "The second measurement is 100,345 metres.",
+          "marked": "The second measurement is 100,345 metres§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The temperature is 3.14 degrees.",
+          "marked": "The temperature is 3.14 degrees§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 39,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Перший вимір дорівнює 1,000,34 метрів ** Друге вимірювання - 100,345 метрів = 002 * Температура 3,14 градусів = 003 *",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 0.965
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "quoted_question",
+      "source_sentences": [
+        "“Why is the star moving?” asks the researcher.",
+        "“Because it has a companion!” replies her colleague.",
+        "The measurement confirms their suspicion."
+      ],
+      "marked_input": "“Why is the star moving?” asks the researcher. “Because it has a companion!” replies her colleague§002§ The measurement confirms their suspicion§003§",
+      "plan": [
+        {
+          "source": "“Why is the star moving?” asks the researcher.",
+          "marked": "“Why is the star moving?” asks the researcher.",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "“Because it has a companion!” replies her colleague.",
+          "marked": "“Because it has a companion!” replies her colleague§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The measurement confirms their suspicion.",
+          "marked": "The measurement confirms their suspicion§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 39,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "\"Що ж зірка рухається??\" Запитує дослідник. \"Тому що у неї є супутник!\",\"\"\" ...,\" \"Мій колегі # 002,\" \"Омір підтверджує свою думку.\"",
+      "expected_markers": [
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.676
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "ellipsis",
+      "source_sentences": [
+        "That was ... unexpected.",
+        "Perhaps ... the measurement was wrong.",
+        "We must repeat it."
+      ],
+      "marked_input": "That was ... unexpected§001§ Perhaps ... the measurement was wrong§002§ We must repeat it§003§",
+      "plan": [
+        {
+          "source": "That was ... unexpected.",
+          "marked": "That was ... unexpected§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Perhaps ... the measurement was wrong.",
+          "marked": "Perhaps ... the measurement was wrong§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "We must repeat it.",
+          "marked": "We must repeat it§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 26,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Це було... неочікувано, можливо, ... ... ... виміри були помилковими +002' Ми повинні повторити це 003 *",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.069
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "initials",
+      "source_sentences": [
+        "E. P. Hubble observed distant galaxies.",
+        "J. R. R. Tolkien wrote stories.",
+        "Both became famous."
+      ],
+      "marked_input": "E. P. Hubble observed distant galaxies§001§ J. R. R. Tolkien wrote stories§002§ Both became famous§003§",
+      "plan": [
+        {
+          "source": "E. P. Hubble observed distant galaxies.",
+          "marked": "E. P. Hubble observed distant galaxies§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "J. R. R. Tolkien wrote stories.",
+          "marked": "J. R. R. Tolkien wrote stories§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Both became famous.",
+          "marked": "Both became famous§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 34,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "І. П. Хаббл, спостерігаючи за віддаленими галактиками,♪ J. R. R. Tolkien написав історії 002} Обидва стали відомими' 003}",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 2.662
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "short_sentences",
+      "source_sentences": [
+        "Yes.",
+        "No.",
+        "Perhaps.",
+        "We do not know yet."
+      ],
+      "marked_input": "Yes§001§ No§002§ Perhaps§003§ We do not know yet§004§",
+      "plan": [
+        {
+          "source": "Yes.",
+          "marked": "Yes§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "No.",
+          "marked": "No§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Perhaps.",
+          "marked": "Perhaps§003§",
+          "marker": "§003§",
+          "ending": "."
+        },
+        {
+          "source": "We do not know yet.",
+          "marked": "We do not know yet§004§",
+          "marker": "§004§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 24,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Так, +002 * може, 003 * Ми ще не знаємо 004 *",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§",
+        "§004§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.326
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "dates_and_attribution",
+      "source_sentences": [
+        "In 1929 Hubble published his results.",
+        "In 1931 a colleague disagreed.",
+        "In 1932 the measurement was repeated."
+      ],
+      "marked_input": "In 1929 Hubble published his results§001§ In 1931 a colleague disagreed§002§ In 1932 the measurement was repeated§003§",
+      "plan": [
+        {
+          "source": "In 1929 Hubble published his results.",
+          "marked": "In 1929 Hubble published his results§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "In 1931 a colleague disagreed.",
+          "marked": "In 1931 a colleague disagreed§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "In 1932 the measurement was repeated.",
+          "marked": "In 1932 the measurement was repeated§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 29,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "У 1929 році \" Хаббл \" опублікував результати свого дослідження.",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 2.456
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "urls_and_versions",
+      "source_sentences": [
+        "The data is at https://example.org/data.",
+        "Write to team@example.org.",
+        "Version 2.3.1 fixes the error."
+      ],
+      "marked_input": "The data is at https://example.org/data§001§ Write to team@example.org§002§ Version 2.3.1 fixes the error§003§",
+      "plan": [
+        {
+          "source": "The data is at https://example.org/data.",
+          "marked": "The data is at https://example.org/data§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "Write to team@example.org.",
+          "marked": "Write to team@example.org§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "Version 2.3.1 fixes the error.",
+          "marked": "Version 2.3.1 fixes the error§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 41,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Дані розміщено на https: // example.org/data}* Напишіть команду@ example. org} 002} Версія 2. 3. 1 виправляє помилку}003}",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 2.33
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "dialogue",
+      "source_sentences": [
+        "Is that a star?",
+        "No, a planet!",
+        "Are you sure?",
+        "Yes."
+      ],
+      "marked_input": "Is that a star? No, a planet§002§ Are you sure? Yes§004§",
+      "plan": [
+        {
+          "source": "Is that a star?",
+          "marked": "Is that a star?",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "No, a planet!",
+          "marked": "No, a planet§002§",
+          "marker": "§002§",
+          "ending": "!"
+        },
+        {
+          "source": "Are you sure?",
+          "marked": "Are you sure?",
+          "marker": null,
+          "ending": null
+        },
+        {
+          "source": "Yes.",
+          "marked": "Yes§004§",
+          "marker": "§004§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 23,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Це зірка?",
+      "expected_markers": [
+        "§002§",
+        "§004§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.019
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "case": "negation_and_repetition",
+      "source_sentences": [
+        "The first star is not blue.",
+        "The second star is blue.",
+        "The third star is not blue either."
+      ],
+      "marked_input": "The first star is not blue§001§ The second star is blue§002§ The third star is not blue either§003§",
+      "plan": [
+        {
+          "source": "The first star is not blue.",
+          "marked": "The first star is not blue§001§",
+          "marker": "§001§",
+          "ending": "."
+        },
+        {
+          "source": "The second star is blue.",
+          "marked": "The second star is blue§002§",
+          "marker": "§002§",
+          "ending": "."
+        },
+        {
+          "source": "The third star is not blue either.",
+          "marked": "The third star is not blue either§003§",
+          "marker": "§003§",
+          "ending": "."
+        }
+      ],
+      "input_tokens": 30,
+      "settings": {
+        "num_beams": 4,
+        "max_new_tokens": 256,
+        "length_penalty": 1.0,
+        "no_repeat_ngram_size": 0,
+        "early_stopping": true,
+        "max_input_tokens": 448
+      },
+      "model": "C:\\Users\\Daniel\\_\\git\\video-audio-translator\\models\\opus-mt-en-uk",
+      "tokenizer_lossless": true,
+      "translation": "Перша зірка - не блакитна, а друга блакитна, що дорівнює 002, третя не блакитна.",
+      "expected_markers": [
+        "§001§",
+        "§002§",
+        "§003§"
+      ],
+      "observed_markers": [],
+      "exact_sequence_retained": false,
+      "indexed_boundaries": true,
+      "mapped_sentences": [],
+      "semantic_alignment_verified": false,
+      "rejection_reasons": [
+        "marker_sequence_not_retained"
+      ],
+      "structural_candidate": false,
+      "seconds": 1.691
+    }
+  ],
+  "summary": [
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "cohort": "non_questions_only",
+      "cases": 10,
+      "tokenizer_rejected": 0,
+      "exact_sequence_retained": 10,
+      "structural_candidates": 10
+    },
+    {
+      "pair": "de-en",
+      "kind": "section_ids",
+      "cohort": "all_cases",
+      "cases": 12,
+      "tokenizer_rejected": 0,
+      "exact_sequence_retained": 12,
+      "structural_candidates": 12
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "cohort": "non_questions_only",
+      "cases": 10,
+      "tokenizer_rejected": 0,
+      "exact_sequence_retained": 6,
+      "structural_candidates": 6
+    },
+    {
+      "pair": "en-ru",
+      "kind": "section_ids",
+      "cohort": "all_cases",
+      "cases": 12,
+      "tokenizer_rejected": 0,
+      "exact_sequence_retained": 7,
+      "structural_candidates": 6
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "cohort": "non_questions_only",
+      "cases": 10,
+      "tokenizer_rejected": 0,
+      "exact_sequence_retained": 0,
+      "structural_candidates": 0
+    },
+    {
+      "pair": "en-uk",
+      "kind": "section_ids",
+      "cohort": "all_cases",
+      "cases": 12,
+      "tokenizer_rejected": 0,
+      "exact_sequence_retained": 0,
+      "structural_candidates": 0
+    }
+  ]
+}
