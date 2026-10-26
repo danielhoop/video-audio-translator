@@ -53,6 +53,8 @@ def translate_again(document, source_text, source_language, config_path=None, au
         return remembered, {"backend": "language-config", "path": str(language_config_path(document)),
                             "source": source_language, "target": document.get("target_language"), "remembered": True}
     recipe = translation_recipe(document,source_language)
+    # Interactive review stays on CPU even when the original CLI run used CUDA.
+    recipe["device"] = "cpu"
     from .translation_cleanup import TranslationCleanup
     cleanup = TranslationCleanup.from_config(config_path)
     if progress:

@@ -9,6 +9,21 @@ from video_audio_translator.visual_overlap import arrange_boxes, compose_patches
 
 
 class OverlapLayoutTests(unittest.TestCase):
+    def test_compact_patch_erases_full_source_even_without_relocation(self):
+        image = Image.new('RGB', (100, 100), 'white')
+        image.paste('black', (10, 10, 90, 90))
+        original = image.tobytes()
+        prepared = [{'id': 'compact', 'patch': Image.new('RGB', (80, 20), 'red'),
+                     'layout': {'bbox': [10, 40, 90, 60], 'erase_bbox': [10, 10, 90, 90],
+                                'font_size': 20, 'background': [100, 100, 100]}}]
+        result, diagnostics = compose_patches(image, prepared, (100, 100), 10)
+        self.assertFalse(diagnostics['placements'][0]['moved'])
+        self.assertEqual(result.getpixel((20, 20)), (100, 100, 100))
+        self.assertEqual(result.getpixel((20, 80)), (100, 100, 100))
+        self.assertEqual(result.getpixel((20, 50)), (255, 0, 0))
+        self.assertEqual(result.getpixel((0, 0)), (255, 255, 255))
+        self.assertEqual(image.tobytes(), original)
+
     def plan(self, boxes, dimensions=(200, 200), fonts=None, minimum=10):
         return arrange_boxes(boxes, dimensions, fonts or [20]*len(boxes), minimum)
 

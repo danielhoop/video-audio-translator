@@ -475,8 +475,6 @@ def analyze_video(args, media, path, model, model_path, settings, glossary):
                         style = measured("background_estimation", estimate_background, image, polygon, settings)
                         if moving:
                             reasons.append("moving-text")
-                        if not style["flat"]:
-                            reasons.append("complex-background")
                         if style["contrast"] < settings["minimum_contrast"]:
                             reasons.append("low-contrast")
                         if group["vertical"] or any(rotation(l["polygon"]) > settings["max_rotation_degrees"] for l in group["lines"]):
@@ -621,11 +619,14 @@ def validate_visual(document, media=None, source_language=None, target_language=
             raise ValueError("Visual track timing exceeds the source timeline.")
         from .visual_timeline import validate_display_spans
         validate_display_spans(track, source["duration"])
-        if not isinstance(track.get("text"), str) or not track["text"].strip():
+        manual = track.get("manual_created") is True
+        if "manual_created" in track and type(track["manual_created"]) is not bool:
+            raise ValueError("Visual manual_created must be boolean.")
+        if not isinstance(track.get("text"), str) or (not track["text"].strip() and not manual):
             raise ValueError("Visual tracks require nonempty source text.")
         if normalize_language(track.get("language",primary)) not in (primary,secondary):
             raise ValueError("Visual track language must match the declared primary or secondary language.")
-        validate_lines([{"text": track["text"], "polygon": track["polygon"], "confidence": track["confidence"]}],
+        validate_lines([{"text": track["text"] or "manual region", "polygon": track["polygon"], "confidence": track["confidence"]}],
                        source["width"], source["height"])
         if track.get("bbox") != bounds(track["polygon"]):
             raise ValueError("Visual track bbox must match its polygon.")
@@ -723,6 +724,9 @@ def translate_tracks(args, document, path, model, model_path):
             track.pop("_translation_request", None)
             track["translation_status"] = "missing-pivot-source"
             continue
+        if not track["text"].strip():
+            track["translation_status"] = "manual-text-required"
+            continue
         language = track.get("language",args.source_language)
         if language == args.target_language:
             # A literal copy needs no inference or OCR-review approval. Keep
@@ -793,6 +797,20 @@ def _translate_track_group(args, document, path, model, model_path):
                 "files": [file_identity(p) for p in sorted(model_path.rglob("*")) if p.is_file()],
                 "runtime": runtime_identity(adapter)}
     cache = VisualCache(path.with_suffix(".translation-cache.jsonl"), identity, args.resume)
+    from .translation_diagnostics import set_translation_contexts, report_translation_split
+    tracks_by_text = {}
+    for track in eligible:
+        tracks_by_text.setdefault(normalized_text(track["text"]), []).append(track)
+
+    def split_context(text):
+        matches = tracks_by_text[text]
+        return {"source_track_ids": [track["id"] for track in matches],
+                "source_start": min(track["start"] for track in matches),
+                "source_end": max(track["end"] for track in matches),
+                "source_language": args.source_language, "target_language": args.target_language,
+                "source_block_text": text}
+
+    split_diagnostics = {}
     backend = None
     unique = {normalized_text(t["text"]): None for t in eligible}
     from .language_config import load_language_config, language_config_path, remembered_translation
@@ -810,6 +828,19 @@ def _translate_track_group(args, document, path, model, model_path):
         key = digest({"text": text, "identity": identity})
         if key in cache.records:
             value = cache.records[key]
+            if isinstance(value, dict) and set(value) == {"text", "translation_splits"}:
+                records = value["translation_splits"]
+                if not isinstance(records, list) or any(
+                        not isinstance(record, dict) or not isinstance(record.get("source_text"), str)
+                        or not isinstance(record.get("source_chunks"), list)
+                        or not all(isinstance(chunk, str) for chunk in record["source_chunks"])
+                        or record.get("chunk_count") != len(record["source_chunks"])
+                        for record in records):
+                    raise ValueError("Corrupt visual translation split diagnostics.")
+                split_diagnostics[text] = [{**record, **split_context(text)} for record in records]
+                for record in split_diagnostics[text]:
+                    report_translation_split(record)
+                value = value["text"]
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("Corrupt visual translation cache.")
             unique[text] = value
@@ -834,14 +865,19 @@ def _translate_track_group(args, document, path, model, model_path):
                               initial_percent=initial_percent), file=sys.stderr, flush=True)
         for offset in range(0, len(units), args.batch_size):
             batch = units[offset:offset+args.batch_size]
+            set_translation_contexts(backend, [split_context(unit[0]) for unit in batch])
             values = gpu_call(setup, backend.translate_batch, [u[2] for u in batch])
+            for record in getattr(backend, "last_translation_splits", []):
+                split_diagnostics.setdefault(record["source_block_text"], []).append(copy.deepcopy(record))
             if len(values) != len(batch) or any(not isinstance(v, str) or not v.strip() for v in values):
                 raise ValueError("Translation backend returned invalid visual text results.")
             for (text, key, _), value in zip(batch, values):
                 outputs[text].append(value)
                 if len(outputs[text]) == counts[text]:
                     unique[text] = " ".join(outputs[text])
-                    cache.put(key, unique[text])
+                    cached = ({"text": unique[text], "translation_splits": split_diagnostics[text]}
+                              if split_diagnostics.get(text) else unique[text])
+                    cache.put(key, cached)
                     completed += 1
             percent = completed*100//max(1, len(unique))
             if percent > last_percent:
@@ -880,15 +916,15 @@ def _translate_track_group(args, document, path, model, model_path):
 
 
 def visual_output_paths(args, media):
-    from .artifact_naming import requested_source, range_stem
+    from .artifact_naming import requested_source, artifact_stem
 
     source = getattr(args, "range_naming_source", None) or requested_source(args, media)
-    stem = range_stem(media.stem, source)
-    folder = media.parent / f"{media.stem}_generated"
+    visual_input = getattr(args, "visual_input_path", None)
+    folder = visual_input.parent if visual_input else media.parent / f"{media.stem}_generated"
     return tuple(path.expanduser().resolve() for path in (
-        args.ocr_output or folder / f"{stem}.visual.{args.source_language}.json",
-        args.translation_output or folder / f"{stem}.visual.{args.target_language}.json",
-        args.output or folder / f"{stem}.visual.{args.target_language}.mp4"))
+        args.ocr_output or folder / f"{artifact_stem(media.stem, args.source_language, 'visuals', source)}.json",
+        args.translation_output or folder / f"{artifact_stem(media.stem, args.target_language, 'visuals', source)}.json",
+        args.output or folder / f"{artifact_stem(media.stem, args.target_language, 'visuals', source)}.mp4"))
 
 
 @warning_stage('translate-video-text')
@@ -911,6 +947,30 @@ def run_video_translation(args):
         return run_mirror_back(args)
     if getattr(args, "regroup", False):
         return run_group_similar_frames(args)
+    visual_input = None
+    input_document = None
+    input_path = args.input.expanduser().resolve()
+    if input_path.suffix.lower() == ".json":
+        visual_input = input_path
+        input_document = load_visual(visual_input, None, None)
+        recorded_media = input_document["source"].get("path")
+        if not isinstance(recorded_media, str) or not recorded_media.strip():
+            raise ValueError("Visual JSON must record the original video in source.path.")
+        args.visual_input_path = visual_input
+        args.range_naming_source = input_document["source"]
+        args.skip = list(dict.fromkeys([*args.skip, "ocr"]))
+        if args.ocr_output is not None and args.ocr_output.expanduser().resolve() != visual_input:
+            raise ValueError("With visual JSON --input, --ocr-output must be omitted or refer to that same JSON.")
+        if "translate" not in args.skip:
+            args.ocr_output = visual_input
+        else:
+            if args.translation_output is not None and args.translation_output.expanduser().resolve() != visual_input:
+                raise ValueError("With visual JSON --input and --skip translate, omit --translation-output or select that same JSON.")
+            args.translation_output = visual_input
+        from .time_range import has_range
+        selection = input_document["source"].get("time_range")
+        if selection and not has_range(args):
+            args.range_from, args.range_to = selection["start"], selection["end"]
     args.source_language = normalize_language(args.source_language)
     if args.secondary_source_language:
         args.secondary_source_language = normalize_language(args.secondary_source_language)
@@ -954,10 +1014,12 @@ def run_video_translation(args):
         raise ValueError("--translated-audio requires an enabled render stage.")
     if args.audio_stream is not None and (args.audio_stream < 0 or not args.translated_audio):
         raise ValueError("--audio-stream must be nonnegative and requires --translated-audio.")
-    media = args.input.expanduser().resolve()
-    if not media.is_file():
+    media = (Path(input_document["source"]["path"]).expanduser().resolve()
+             if visual_input else input_path)
+    requires_media = visual_input is None or "render" in stages
+    if requires_media and not media.is_file():
         raise ValueError(f"Input video not found: {media}")
-    if has_range(args):
+    if has_range(args) and not visual_input:
         from .artifact_naming import requested_source
         from .media import media_duration
 
@@ -980,9 +1042,12 @@ def run_video_translation(args):
     document = None
     if "ocr" not in stages and "translate" in stages:
         from .visual_pivot import select_translation_source
-        document = select_translation_source(load_visual(ocr_path, media, None), args.source_language)
+        saved = (validate_visual(input_document, media if requires_media else None)
+                 if visual_input else load_visual(ocr_path, media, None))
+        document = select_translation_source(saved, args.source_language)
     if "translate" not in stages and "render" in stages:
-        document = load_visual(translated_path,media,args.source_language,args.target_language)
+        document = (validate_visual(input_document, media, args.source_language, args.target_language)
+                    if visual_input else load_visual(translated_path,media,args.source_language,args.target_language))
     if document is not None:
         inherit_warnings(document)
         secondary = document.get("secondary_source_language")
@@ -1003,7 +1068,7 @@ def run_video_translation(args):
         if not isinstance(glossary, dict) or any(not isinstance(k, str) or not k.strip() or
                                                not isinstance(v, str) or not v.strip() for k, v in glossary.items()):
             raise ValueError("--glossary requires a JSON object of nonempty source text corrections.")
-    protected = [media]
+    protected = [media, *([visual_input] if visual_input else [])]
     if args.translated_audio:
         args.translated_audio = args.translated_audio.expanduser().resolve()
         if not args.translated_audio.is_file():
@@ -1080,6 +1145,7 @@ def run_video_translation(args):
     if "translate" in stages:
         args.active_command, args.active_device = "translate", args.translation_device
         document = translate_tracks(args, document, translated_path, translation_model, translation_model_path)
+        print("Translation inference complete. Checking dictionary coverage and preparing the final JSON...", flush=True)
         from .visual_dictionary import DictionaryReview
         assessor = DictionaryReview(config, config_path=args.config_path, auto_install=args.auto_install)
         if assessor.settings["enabled"]:

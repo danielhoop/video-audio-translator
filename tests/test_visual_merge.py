@@ -16,6 +16,51 @@ from video_audio_translator.visual_transfer import frames_for_transfer
 
 
 class MergeTests(unittest.TestCase):
+    def test_merging_pending_or_mixed_review_states_produces_valid_status(self):
+        from video_audio_translator.video_translation import validate_visual
+        cases = ((False, False, True, True, None), (True, False, True, True, None),
+                 (True, True, True, True, 'accepted'), (True, True, False, False, 'rejected'))
+        for first_reviewed, second_reviewed, first_enabled, second_enabled, expected in cases:
+            with self.subTest(reviewed=(first_reviewed, second_reviewed), enabled=(first_enabled, second_enabled)):
+                data = fixture()
+                for track, reviewed, enabled in zip(data['tracks'][:2],
+                        (first_reviewed, second_reviewed), (first_enabled, second_enabled)):
+                    track.update(reviewed=reviewed, enabled=enabled)
+                    track.pop('review_status', None)
+                    if reviewed:
+                        track['review_status'] = 'accepted' if enabled else 'rejected'
+                before = copy.deepcopy(data)
+                merged, _, identifier = merge_regions(data, ['s1', 's2'])
+                track = next(track for track in merged['tracks'] if track['id'] == identifier)
+                self.assertEqual(track.get('review_status'), expected)
+                if expected is None:
+                    self.assertNotIn('review_status', track)
+                    self.assertFalse(track['reviewed'])
+                validate_visual(merged)
+                self.assertEqual(data, before)
+
+    def test_pending_merge_can_save_split_reactivate_and_undo(self):
+        from video_audio_translator.video_translation import validate_visual
+        data = fixture()
+        for track in data['tracks'][:2]:
+            track.update(enabled=True, reviewed=False)
+            track.pop('review_status', None)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'visual.json'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            session = ReviewSession(path)
+            identifier = session.merge_selected(['s1', 's2'])
+            validate_visual(ReviewSession(path).document)
+            session.split_element(identifier)
+            validate_visual(ReviewSession(path).document)
+            self.assertEqual(session.merge_selected(['s1', 's2']), identifier)
+            validate_visual(ReviewSession(path).document)
+            session.undo()
+            restored = ReviewSession(path)
+            self.assertTrue(restored.track(identifier)['merge_hidden'])
+            self.assertNotIn('review_status', restored.track(identifier))
+            self.assertFalse(restored.track('s1')['merge_hidden'])
+
     def test_concatenation_uses_axis_with_less_overlap_independent_of_selection_order(self):
         layouts = {
             'vertical': [[100, 10, 300, 30], [10, 35, 210, 55], [40, 60, 240, 80]],
@@ -53,12 +98,12 @@ class MergeTests(unittest.TestCase):
                   {'id': 'top', 'bbox': [10, 10, 50, 50]}]
         self.assertEqual([track['id'] for track in merge_reading_order(tracks)], ['top', 'right'])
 
-    def test_numbered_ids_start_at_zero_and_include_hidden_merges_in_maximum(self):
+    def test_numbered_ids_start_at_one_and_include_hidden_merges_in_maximum(self):
         merged, _, first = merge_regions(fixture(), ['s1', 's2'])
-        self.assertEqual(first, 'm-00000')
+        self.assertEqual(first, 'm-00001')
         split, _, _ = split_region(merged, first)
         merged, _, second = merge_regions(split, ['t1', 't2'])
-        self.assertEqual(second, 'm-00001')
+        self.assertEqual(second, 'm-00002')
         reactivated, _, reused = merge_regions(merged, ['s2', 's1'])
         self.assertEqual(reused, first)
         self.assertEqual(len(reactivated['tracks']), 6)

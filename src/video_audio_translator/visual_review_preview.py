@@ -11,6 +11,7 @@ class ImagePreview(tk.Canvas):
                          background=ttk.Style(parent).lookup("TFrame", "background"))
         self._original = None
         self._photo = None
+        self.image = None
         self._image_item = self.create_image(0, 0, anchor="center")
         self._text_item = self.create_text(0, 0, text=text, anchor="center")
         self.bind("<Configure>", self._redraw)
@@ -18,6 +19,7 @@ class ImagePreview(tk.Canvas):
     def set_message(self, text):
         self._original = None
         self._photo = None
+        self.image = None
         self.itemconfigure(self._image_item, image="")
         self.itemconfigure(self._text_item, text=text)
         self._redraw()
@@ -42,6 +44,7 @@ class ImagePreview(tk.Canvas):
         shown = original.resize((max(1, int(original.width * scale)),
                                  max(1, int(original.height * scale))), Image.Resampling.LANCZOS)
         self._photo = ImageTk.PhotoImage(shown, master=self)
+        self.image = self._photo
         self.coords(self._image_item, width / 2, height / 2)
         self.itemconfigure(self._image_item, image=self._photo)
 

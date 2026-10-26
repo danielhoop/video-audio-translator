@@ -45,7 +45,7 @@ search scope: each launch processes one selected input, rather than a batch.
 Search includes subfolders and skips model, environment, Git and clip-cache
 directories. Suggestions identify transcript/translation JSON, visual-text JSON,
 subtitles and narration, prioritizing related source metadata and names such as
-`<stem>_generated/<stem>.<language>.json` and `<stem>.<language>.voices.m4a`.
+`<stem>_generated/<stem>.<language>.transcript.json` and `<stem>.<language>.voices.m4a`.
 Use the editable input dropdown, **Suggestions…**, or **Browse…** to choose a file.
 Output fields do not offer existing-file suggestions. Leave them blank to use
 the command's standard output location and naming (or configured overrides),
@@ -108,7 +108,11 @@ in a log path beside the input, retaining its base name and language suffix and
 adding the subcommand name and `.log` (for example,
 `documentary.de.review-transcript.log`). If that path exists, it adds a number.
 The live window
-retains a bounded recent history. The GUI runs the CLI noninteractively: explicitly
+retains output across restarts. After a command stops, completes or fails,
+**Stop command** becomes **Start command**, which reruns the same command in the
+same window with a restart marker and all earlier output preserved. With file
+logging enabled, restarts create numbered `.restart-N.log` files beside the
+original log; existing files are never overwritten. The GUI runs the CLI noninteractively: explicitly
 set `--auto-install=true` to authorize missing dependencies/model downloads and
 `--overwrite=true` to replace outputs. Without those settings, the CLI may stop
 with instructions instead of asking terminal questions. Stopping a command keeps
@@ -190,8 +194,8 @@ in interactive terminals. Add **`--auto-install`** to authorize both dependency
 installation and model downloads without questions. Downloads can be large.
 After setup, inference runs locally. No separate FFmpeg executable is needed.
 
-**Hardware:** transcription and synthesis default to NVIDIA CUDA; translation
-defaults to CPU. Without a compatible NVIDIA GPU, including on macOS, select CPU
+**Hardware:** transcription, translation and synthesis default to NVIDIA CUDA.
+Translation inside the visual and speech review GUIs uses CPU. Without a compatible NVIDIA GPU, including on macOS, select CPU
 explicitly. There is no silent switch to CPU. Automatic setup does not install
 NVIDIA drivers.
 
@@ -314,8 +318,8 @@ older integer timestamps mean whole seconds (`1` means `1.000`). No migration is
 Default filenames for partial processing insert the effective original-media range
 immediately after the media stem. For `documentary.mp4` with
 `--from "00:01:40.123" --to "00:02:00"`, examples are
-`documentary.100,123-120.de.json`, `documentary.100,123-120.en.json`, and
-`documentary.100,123-120.en.voices.m4a` with its matching JSON report. SRT,
+`documentary.de.transcript.100,123-120.json`, `documentary.en.translation.100,123-120.json`, and
+`documentary.en.voices.100,123-120.m4a` with its matching JSON report. SRT,
 visual intermediates, recovery journals and generated video clips follow the same naming.
 Whole seconds have no decimal part; nonzero milliseconds use a comma and three
 digits. Names use the actual capped end, including for `--sequence-length` or an
@@ -356,7 +360,7 @@ transcription model together with the speech, without separation.
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
 | `--input PATH` | Local video/audio. Required unless listing backend options. | None |
-| `--output PATH` | Output base filename, `.json`, or `.srt` path; always writes both formats. | `<input-folder>/<input-stem>_generated/<input-stem>.<language>.json` |
+| `--output PATH` | Output base filename, `.json`, or `.srt` path; always writes both formats. | `<input-folder>/<input-stem>_generated/<input-stem>.<language>.transcript.json` |
 | `--backend NAME` | Registered transcription adapter; available names come from the config. | Configured backend: `faster-whisper` |
 | `--list-backends` | List registered transcription adapters without input, installation, or model loading. | Disabled |
 | `--model-path DIR` | Local transcription model directory in the format required by the backend (currently CTranslate2). | `models/faster-whisper-large-v3` |
@@ -389,7 +393,7 @@ transcription model together with the speech, without separation.
 python -m video_audio_translator transcribe --input media/documentary.mp4 --auto-install
 ```
 
-For German audio, writes `media/documentary_generated/documentary.de.json` and `.srt`.
+For German audio, writes `media/documentary_generated/documentary.de.transcript.json` and `.srt`.
 The transcription model detects the language automatically by default and uses
 its code in the filename. Use `--source-language de`, for example, to specify German
 explicitly. Add `--device cpu` for CPU execution. Explicit `--output` names are
@@ -461,8 +465,8 @@ language metadata, frame groups and inclusion decisions are preserved.
 | `--pause-on-error auto\|never` | Pause after errors in an interactive terminal. | `auto` |
 
 ```powershell
-python -m video_audio_translator mirror-config --input movie.visual.en.json --output movie.visual.fr.json --overwrite
-python -m video_audio_translator mirror-config --input movie.visual.en.json --output src/video_audio_translator/config.json --overwrite
+python -m video_audio_translator mirror-config --input movie.en.visuals.json --output movie.fr.visuals.json --overwrite
+python -m video_audio_translator mirror-config --input movie.en.visuals.json --output src/video_audio_translator/config.json --overwrite
 ```
 
 Changes to the packaged `config.json` become defaults for later processes. If using
@@ -493,7 +497,7 @@ candidates as **suggested removal**; reviewing never applies those suggestions.
 **Example — inspect a transcript:**
 
 ```sh
-python -m video_audio_translator review-transcript --input media/documentary_generated/documentary.de.json
+python -m video_audio_translator review-transcript --input media/documentary_generated/documentary.de.transcript.json
 ```
 
 Add `--output media/documentary_generated/documentary.de.review.srt` to save the same report.
@@ -575,10 +579,10 @@ saved source text with the current source JSON; no artificial SRT edits are need
 **Example — import corrections:**
 
 ```sh
-python -m video_audio_translator sync-srt-to-json --input media/documentary_generated/documentary.de.srt
+python -m video_audio_translator sync-srt-to-json --input media/documentary_generated/documentary.de.transcript.srt
 ```
 
-Updates `media/documentary_generated/documentary.de.json` and normalizes the given SRT
+Updates `media/documentary_generated/documentary.de.transcript.json` and normalizes the given SRT
 in place: cue numbers run consecutively from 1, timestamps use comma-separated
 three-digit milliseconds, and blocks have blank separators. Subtitle text, line
 breaks, and styling are preserved. This SRT normalization requires no overwrite
@@ -613,7 +617,7 @@ on `transcribe` or `run` from the start.
 | Argument | Description | Default |
 | --- | --- | --- |
 | `--input PATH` | Completed source transcription JSON. | Required |
-| `--output PATH` | Output base, JSON, or SRT path; writes both formats. | `<input-folder>/<input-stem>.diarized.json` |
+| `--output PATH` | Output base, JSON, or SRT path; writes both formats. | `<input-folder>/<media-stem>.<language>.transcript.diarized.json` |
 | `--media PATH` | Override original media location, e.g. after moving it. | `source.path` from JSON |
 | `--audio-stream N` | Override original zero-based audio track. | `source.audio_stream` from JSON, otherwise `0` |
 | `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
@@ -630,7 +634,7 @@ on `transcribe` or `run` from the start.
 **Example — detect speakers in an existing German interview:**
 
 ```sh
-python -m video_audio_translator diarize --input media/interview_generated/interview.de.json --auto-install
+python -m video_audio_translator diarize --input media/interview_generated/interview.de.transcript.json --auto-install
 ```
 
 Writes `interview.de.diarized.json` and `.srt` beside the input. Translate the new
@@ -661,7 +665,7 @@ Select the output language with `--target-language`, or configure a default for
 | `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--source-language CODE` | Optional assertion of the source language; must match the JSON. | Read from input JSON |
 | `--target-language CODE` | Requested output language. Required unless configured in defaults or listing backend options/backends. No automatic target detection. | None |
-| `--device DEVICE` | `cpu` or `cuda`. Required GPU dependencies are checked during setup. | `cpu` |
+| `--device DEVICE` | `cpu` or `cuda`. Required GPU dependencies are checked during setup. | `cuda` |
 | `--batch-size N` | Number of grouped text units per batch; lower it if memory is limited. | `4` |
 | `--resume` / `--no-resume` | Reuse completed batches from a matching checkpoint, or start again. | Enabled |
 | `--backend-option KEY=VALUE` | Repeatable translation setting, such as `num_beams=5`. | Backend defaults |
@@ -672,13 +676,24 @@ Select the output language with `--target-language`, or configure a default for
 | `--pause-on-error MODE` | `auto` pauses on interactive errors; `never` disables pauses. | `auto` |
 | `-h`, `--help` | Print command help and exit. | — |
 
+If a translation reaches its output-token limit, the translation engine retries
+only affected blocks as smaller source chunks, preferring nearby sentence
+boundaries. It discards incomplete attempts and preserves all source words.
+If even a single-word chunk cannot finish, translation stops with guidance.
+This also applies to visual-text and review translation. Rerunning a failed
+command with unchanged settings reuses its completed translation cache.
+Affected blocks appear in the final console warning summary and JSON
+`processing.warnings`, with source text, region/segment IDs, timing and retry
+chunks. New cache records retain these diagnostics for resumed runs; older
+cache records created without split diagnostics cannot identify past retries.
+
 **Example — translate the German transcript into English on CPU:**
 
 ```sh
-python -m video_audio_translator translate --input media/documentary_generated/documentary.de.json --target-language en --auto-install
+python -m video_audio_translator translate --input media/documentary_generated/documentary.de.transcript.json --target-language en --auto-install
 ```
 
-Writes `media/documentary_generated/documentary.en.json` and `.srt`. The detected source
+Writes `media/documentary_generated/documentary.en.translation.json` and `.srt`. The detected source
 language is read from the JSON. Review names, technical terms, and meaning;
 the default translation model is a compact baseline.
 
@@ -737,7 +752,7 @@ user, either as a CLI argument or a config default.
 Model downloads follow the normal prompts/`--auto-install` behavior for every
 required pair. Unsupported pairs fail with guidance rather than using another
 language. If the overall source language equals the target, multilingual output
-uses `<stem>.translated.<target>.json` to protect the input.
+uses `<stem>.<target>.translation.json` to protect the input.
 
 ### prevent-sync-problems
 
@@ -931,7 +946,7 @@ reusable FLAC clips in a separate `.clips/` directory.
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
 | `--input PATH` | Completed transcript or translation JSON. Required unless listing backend options. | None |
-| `--output PATH` | M4A, JSON report, or base path. Legacy `.wav` suffixes are normalized to `.m4a`. | `<input-folder>/<input-stem>.voices.m4a`; previews add `.preview` |
+| `--output PATH` | M4A, JSON report, or base path. Legacy `.wav` suffixes are normalized to `.m4a`. | `<input-folder>/<media-stem>.<language>.voices.m4a`; previews add `.preview` |
 | `--synth-model NAME` | Configured synthesis model: `kokoro`, `silero-ru`, `piper-ru`, or `piper-uk`. Independent of the voice. | Language routing: `ru` → `silero-ru`, `uk` → `piper-uk`; otherwise `kokoro` |
 | `--list-backends` | List registered synthesis adapters without input, installation, or model loading. | Disabled |
 | `--voice VOICES` | One voice ID/alias or comma-separated pool, e.g. `liam,michael`. Speaker N uses pool index N modulo pool length. | Language-specific ranked `default_voice_ids` array; English: `am_liam,am_michael` |
@@ -961,7 +976,7 @@ reusable FLAC clips in a separate `.clips/` directory.
 **Example — synthesize English narration with Liam:**
 
 ```sh
-python -m video_audio_translator synthesize --input media/documentary_generated/documentary.en.json --voice liam --speed 1.0 --auto-install
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.en.translation.json --voice liam --speed 1.0 --auto-install
 ```
 
 Writes `documentary.en.voices.m4a` and its report beside the input.
@@ -1004,7 +1019,7 @@ table is required. Startup output prints the selected models and languages.
 **Example — translate an English transcript and synthesize Russian:**
 
 ```sh
-python -m video_audio_translator translate --input media/documentary_generated/documentary.en.json --target-language ru --auto-install
+python -m video_audio_translator translate --input media/documentary_generated/documentary.en.translation.json --target-language ru --auto-install
 python -m video_audio_translator synthesize --input media/documentary_generated/documentary.ru.json --auto-install
 ```
 
@@ -1154,7 +1169,7 @@ To automatically shorten overrunning passages, enable `--auto-speedup` (or
 `--auto-speedup true`) on `synthesize` or `run`:
 
 ```sh
-python -m video_audio_translator synthesize --input media/documentary_generated/documentary.en.json --auto-speedup --auto-install
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.en.translation.json --auto-speedup --auto-install
 ```
 
 Each passage first uses your requested `--speed`. If it would overrun the next
@@ -1196,6 +1211,10 @@ other audio tracks. It uses the same rendering and review rules as
 `translate-video-text --translated-audio`; both entry points remain available.
 This assembly step performs no OCR, translation or speech synthesis.
 
+Preparation runs without percentage progress. The **Rendering visual text**
+timer starts after patch preparation and worker initialization. Progress
+updates only when the completed integer percentage increases.
+
 | Argument | Description | Default |
 | --- | --- | --- |
 | `--from TIME` | Start time in seconds or `HH:MM:SS` (fractional seconds accepted). | `0` |
@@ -1204,10 +1223,13 @@ This assembly step performs no OCR, translation or speech synthesis.
 | `--input PATH` | Original video. | Required |
 | `--audio PATH` | Replacement AAC audio in M4A, normally produced by `synthesize`. | Required |
 | `--with-text PATH` | Prepared translated visual JSON to render while replacing audio. Must match the input video and `--language`. Writes an adjacent `.render.json` report. | None |
+| `--render-threads N` | Independent video-chunk processes with `--with-text`; try `4` or `8`. Each process decodes, paints and encodes with one native codec thread. `1` uses sequential rendering with automatic codec threading. | 75% of available logical CPUs, rounded down; minimum 1 |
 | `--font NAME_OR_PATH` | Configured font name or file for visual text when using `--with-text`. | Visual rendering configuration, then system font |
 | `--text-background-sampling single\|grouped` | Sample overlapping rendered text backgrounds together on each frame, or independently with `single`. Used with `--with-text`. | `grouped` |
+| `--text-motion-distance-percent N` | With `--with-text`, maximum relative text distance for motion matching between consecutive OCR samples. At `0`, compare normalized strings directly. | `video-translation.text_motion_distance_percent` (`3`) |
+| `--render-text-motion [true\|false]` | With `--with-text`, animate text positions and interpolate colors between motion anchors. `false` uses saved static positions and visibility, skipping motion matching and anchor-color preparation. | `true` |
 | `--hide-text-for-review [true\|false]` | With `--with-text`, hide overlays with unresolved blocking review flags. Rejected/excluded regions always stay hidden. | `false` |
-| `--output PATH` | Final MP4 path. | `<audio-folder>/<original-video-stem>.<language>.mp4` |
+| `--output PATH` | Final MP4 path. | `<audio-folder>/<original-video-stem>.<language>.video.mp4` |
 | `--language CODE` | Override narration language for the audio track tag and default filename. | Adjacent synthesis report's language, otherwise `en` |
 | `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--audio-stream N` | Original zero-based audio track to replace and use for timing alignment. Overrides the recorded selection. | `source.audio_stream` from the narration's adjacent JSON report; otherwise `0` |
@@ -1226,7 +1248,7 @@ python -m video_audio_translator mux --input media/documentary.mp4 --audio media
 **Example — assemble reviewed visual text and narration together:**
 
 ```sh
-python -m video_audio_translator mux --input media/documentary.mp4 --audio media/documentary_generated/documentary.en.voices.m4a --with-text media/documentary_generated/documentary.visual.en.json --language en --output media/documentary_generated/documentary.en.mp4
+python -m video_audio_translator mux --input media/documentary.mp4 --audio media/documentary_generated/documentary.en.voices.m4a --with-text media/documentary_generated/documentary.en.visuals.json --language en --output media/documentary_generated/documentary.en.video.mp4
 ```
 
 `--from`, `--to` and `--sequence-length` can select a covered portion of the visual
@@ -1235,7 +1257,7 @@ video and narration remain unchanged. Video and render report each follow the
 normal overwrite controls. Only media decoding and image/font dependencies are
 needed; missing packages follow `--auto-install` consent.
 
-Writes `media/documentary_generated/documentary.en.mp4`. For packet-copy muxing, the video codec must be compatible
+Writes `media/documentary_generated/documentary.en.video.mp4`. For packet-copy muxing, the video codec must be compatible
 with MP4. Retained audio codecs must be compatible in both modes. Existing subtitle/data tracks are omitted. Unequal audio/video durations
 are preserved for full-length muxing: speech is not trimmed and the picture is not extended.
 An explicit time range cuts both picture and narration at the selected boundaries. If narration
@@ -1263,7 +1285,7 @@ and narration together requires mixing them into one track; mux does not mix.
 
 Auto merge runs immediately after OCR by default, before frame grouping and translation.
 It scans enabled regions chronologically, merging connected candidates within the same
-frame when both overlap thresholds match. Merges create sequential `m-00000` elements;
+frame when both overlap thresholds match. Merges create sequential `m-00001` elements;
 originals remain in the JSON with `merge_hidden: true` for later splitting.
 Translation includes merged elements and their hidden originals, as well as excluded
 regions; inclusion and merge visibility continue to control rendering. An explicit
@@ -1272,22 +1294,22 @@ regions; inclusion and merge visibility continue to control rendering. An explic
 Merge an existing OCR or translated JSON without running OCR, translation or rendering:
 
 ```powershell
-python -m video_audio_translator translate-visual-text --merge-existing movie.visual.en.json --overwrite
-python -m video_audio_translator translate-visual-text --merge-existing movie.visual.en.json --output merged.json --merge-horizontal-overlap 15 --merge-vertical-overlap -8
+python -m video_audio_translator translate-visual-text --merge-existing movie.en.visuals.json --overwrite
+python -m video_audio_translator translate-visual-text --merge-existing movie.en.visuals.json --output merged.json --merge-horizontal-overlap 15px --merge-vertical-overlap=-8px
 ```
 
 The first form updates the input in place; `--output` selects another JSON. Standard
 overwrite approval applies. CLI merge settings, including configured defaults, are
-saved with the resulting JSON. Use `--auto-merge false` to disable merging after OCR.
+saved with the resulting JSON. Use `--ocr-auto-merge false` to disable merging after OCR.
 
 For German → English → Russian, first create and review the English visual JSON.
 Reuse it with English selected as the source language:
 
 ```powershell
-python -m video_audio_translator translate-video-text --input media/documentary.mp4 --skip ocr --source-language en --target-language ru --ocr-output media/documentary_generated/documentary.visual.en.json --stop-after translate
+python -m video_audio_translator translate-video-text --input media/documentary_generated/documentary.en.visuals.json --source-language en --target-language ru --stop-after translate
 ```
 
-The resulting `documentary.visual.ru.json` stores English as corrected source text
+The resulting `documentary.ru.visuals.json` stores English as corrected source text
 and Russian as target text. Raw German OCR, observations and frame OCR remain
 unchanged. Review candidates do not block this command. Outdated or pending English
 translations are reused with a console warning. Regions without saved English text
@@ -1299,7 +1321,7 @@ as the existing visual JSON when processing a range.
 After editing English text in the Russian file, sync back:
 
 ```powershell
-python -m video_audio_translator translate-visual-text --mirror-back --input media/documentary_generated/documentary.visual.ru.json --output media/documentary_generated/documentary.visual.en.json --overwrite
+python -m video_audio_translator translate-visual-text --mirror-back --input media/documentary_generated/documentary.ru.visuals.json --output media/documentary_generated/documentary.en.visuals.json
 ```
 
 This detects English as the unique shared language and copies English source
@@ -1317,8 +1339,20 @@ German OCR as destination source text. All modes preserve existing German source
 text and raw OCR in the destination.
 Files must describe the same media and range. Ambiguous shared languages, pending
 target translations and new regions lacking original-language evidence fail
-before saving. Save and close active review sessions before mirroring. Omit
-`--overwrite` to ask before replacing the destination interactively.
+before saving. Save and close active review sessions before mirroring.
+`--mirror-back` authorizes destination replacement without prompting, including
+in scripts. Explicit `--overwrite false` still refuses replacement.
+With `--mirror-added-deleted-regions`, a destination containing more merged or
+manually created text regions than the source requires a separate safety
+confirmation, even with `--overwrite`. Hidden and excluded regions count too;
+regions that are both manual and merged count once. Enter, No or EOF cancels.
+Noninteractive runs stop without reading stdin when this confirmation is needed.
+
+Mirroring a translated file back to its original OCR JSON copies corrected source
+text, including native secondary-language regions. Added source regions can be
+copied with `--mirror-attributes --mirror-added-deleted-regions`; their declared
+source-language text is retained without requiring raw OCR for manually added regions.
+Sub-microsecond rounding differences in saved timeline metadata are tolerated.
 
 The GUI's **translate-video-text** form exposes **mirror-back**, **mirror-attributes**,
 **mirror-added-deleted-regions**, **input**,
@@ -1336,8 +1370,8 @@ to combine visual translation and audio replacement in a single output pass.
 python -m video_audio_translator translate-video-text --input media/documentary.mp4 --source-language de --target-language en --video-translation-interval 1 --sequence-length 30 --auto-install
 ```
 
-OCR and visual rendering use CPU. Text translation defaults to CPU and accepts
-`--translation-device cuda`. First use offers the optional packages and OCR model
+OCR and visual rendering use CPU. CLI text translation defaults to CUDA; use
+`--translation-device cpu` for CPU execution. Review-GUI translation uses CPU. First use offers the optional packages and OCR model
 files through the usual setup prompts. For manual package installation, use
 `python -m pip install -e ".[video-text]"`. Existing GPU ONNX Runtime installations
 are accepted by automatic dependency checks; do not install a second ONNX Runtime
@@ -1348,23 +1382,23 @@ distribution alongside one already used for synthesis.
 | `--from TIME` | Start time in seconds or `HH:MM:SS` (fractional seconds accepted). | `0` |
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
-| `--input PATH` | Original video; with `--regroup`, existing OCR or translated visual JSON. | Required unless `--merge-existing` is used |
+| `--input PATH` | Original video or saved visual JSON. JSON input automatically skips OCR; rendering uses the recorded video path. | Required unless `--merge-existing` is used |
 | `--merge-existing PATH` | Merge an existing visual JSON in one pass, in place or into `--output`. No OCR, translation or rendering. | Disabled |
-| `--auto-merge [true\|false]` | Automatically merge matching regions immediately after OCR. | `true` |
-| `--merge-horizontal-overlap NUMBER` | Minimum horizontal overlap; a negative value means maximum gap. Decimals accepted. | `20` |
-| `--merge-horizontal-unit px\|%` | Horizontal threshold unit; `%` uses the smaller rectangle width. | `px` |
-| `--merge-vertical-overlap NUMBER` | Minimum vertical overlap; a negative value means maximum gap. Decimals accepted. | `-5` |
-| `--merge-vertical-unit px\|%` | Vertical threshold unit; `%` uses the smaller rectangle height. | `px` |
+| `--ocr-auto-merge [true\|false]` | Automatically merge matching regions immediately after OCR. | `true` |
+| `--merge-horizontal-overlap NUMBERpx\|NUMBER%` | Minimum horizontal overlap, e.g. `20px` or `20%` of the smaller rectangle width. Negative values allow gaps; decimals accepted. Bare numbers use pixels. | `20px` |
+| `--merge-vertical-overlap NUMBERpx\|NUMBER%` | Minimum vertical overlap; `%` uses the smaller rectangle height. Use `--merge-vertical-overlap=-5px` for negative gaps. Bare numbers use pixels. | `-5px` |
 | `--merge-remove-hyphen [true\|false]` | Remove attached trailing hyphens during merging. | `true` |
 | `--merge-dictionary-check [true\|false]` | Require dictionary acceptance before removing a hyphen; includes the movie language config. | `true` |
-| `--output PATH` | Rendered MP4; with `--regroup`, destination JSON; with `--mirror-back`, existing JSON to update. | `<input-folder>/<stem>_generated/<stem>.visual.<target>.mp4`; regroup defaults to input |
+| `--merge-auto-translate [true\|false]` | Save the GUI auto-translate-after-merge setting in visual JSON. Pipeline translation follows stage selection. | `true` |
+| `--output PATH` | Rendered MP4; with `--regroup`, destination JSON; with `--mirror-back`, existing JSON to update. | `<input-folder>/<stem>_generated/<stem>.<target>.visuals.mp4`; regroup defaults to input |
 | `--regroup` | Rebuild saved frame families only, without OCR, translation or rendering. Normal overwrite approval applies, including in-place updates. | Disabled |
-| `--mirror-back` | Sync only the unique overlapping language's text for matching track IDs from `--input` into existing `--output`. No inference. Requires overwrite approval; cannot combine with `--regroup`. | Disabled |
+| `--mirror-back` | Sync shared source text for matching track IDs from `--input` into existing `--output`. Authorizes replacement without prompting. No inference; cannot combine with `--regroup`. | Disabled |
 | `--mirror-attributes` | With `--mirror-back`, also sync inclusion (Incl.), review/layout attributes and parent/child frame families. Region IDs must still match. | Disabled |
 | `--mirror-added-deleted-regions` | Explicitly allow added/deleted region IDs to follow the input's layout. Requires `--mirror-back --mirror-attributes`; otherwise mismatches abort before saving. | Disabled |
-| `--ocr-output PATH` | Editable source visual-text JSON; with `--skip ocr`, selects corrected source or translated target text according to `--source-language` and saved language metadata. | Same folder, `<stem>.visual.<source>.json` |
-| `--translation-output PATH` | Editable translated visual-text JSON. | Same folder, `<stem>.visual.<target>.json` |
+| `--ocr-output PATH` | Output path for editable source visual-text JSON when running OCR. | Same folder, `<stem>.<source>.visuals.json` |
+| `--translation-output PATH` | Editable translated visual-text JSON. | Same folder, `<stem>.<target>.visuals.json` |
 | `--translated-audio PATH` | Optional AAC/M4A narration to replace the selected original audio track during rendering. Other audio tracks are copied. | None; copy original audio |
+| `--render-threads N` | Independent video-chunk processes; try `4` or `8`. Chunks are concatenated without another video encode; audio is attached once. `1` uses sequential rendering. | 75% of available logical CPUs, rounded down; minimum 1 |
 | `--audio-stream N` | Zero-based original audio track to replace; requires `--translated-audio`. | Narration report's `source.audio_stream`, otherwise `0` |
 | `--source-language CODE` | Explicit OCR language, or the primary source/saved target language to read from reused JSON. The shipped OCR model declares `de`, `en`, `fr`, `it`, `es`, `pt`, `nl`. | `de` |
 | `--secondary-source-language CODE` | Optional second source language. Select the more plausible language per block using dictionary evidence. Must differ from primary. | None |
@@ -1388,10 +1422,12 @@ distribution alongside one already used for synthesis.
 | `--translation-backend NAME` | Existing registered text translation adapter. | Configured translation backend |
 | `--translation-model-path PATH` | Local translation model directory. | Resolved language-pair directory |
 | `--translation-backend-option KEY=VALUE` | Repeatable translation settings, as in `translate`. | None |
-| `--translation-device cpu\|cuda` | Text translation hardware. | `cpu` |
+| `--translation-device cpu\|cuda` | Text translation hardware. | `cuda` |
 | `--batch-size N` | Maximum translation batch size. | `4` |
 | `--font NAME_OR_PATH` | Configured font name or file with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
 | `--text-background-sampling single\|grouped` | Share one median background across the corners and border midpoints of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
+| `--text-motion-distance-percent N` | Maximum relative Levenshtein distance (0–100%) for matching moving text between consecutive OCR samples. At `0`, use exact strings after normalizing line breaks. Also available on `run`. | `video-translation.text_motion_distance_percent` (`3`) |
+| `--render-text-motion [true\|false]` | Animate text positions and interpolate motion colors. `false` uses saved static positions and visibility. Also available on `run`, which inherits this command's default. | `true` |
 | `--hide-text-for-review [true\|false]` | Restore review filtering: skip low-confidence/ambiguous unaccepted OCR during translation and hide overlays with unresolved blocking review flags. Bare flag means `true`. | `false` |
 | `--glossary PATH` | UTF-8 JSON object mapping exact recognized blocks to accepted source-language corrections. | None |
 | `--skip STAGE` | Reuse saved artifacts; repeat for `ocr`, `translate`, `render`. Skipped backends are not initialized. | None |
@@ -1436,10 +1472,10 @@ thresholds. The command updates the input by default and follows the usual
 overwrite confirmation; `--output` can write a separate JSON.
 
 ```powershell
-python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.visual.en.json" --family-builder dynamic --lookahead-seconds 60 --position-threshold 2.5 --count-threshold 15 --parent-position 2 --overwrite
+python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.en.visuals.json" --family-builder dynamic --lookahead-seconds 60 --position-threshold 2.5 --count-threshold 15 --parent-position 2 --overwrite
 ```
 
-Add `--output "regrouped.visual.en.json"` to keep the original JSON. Regrouping
+Add `--output "regrouped.en.visuals.json"` to keep the original JSON. Regrouping
 preserves text, translations and review decisions; it replaces only family groups.
 No target language, original video or model setup is needed. Static grouping also
 accepts `--minimum-frames N`; dynamic grouping ignores this minimum. The existing
@@ -1453,7 +1489,7 @@ families lose their selected members, which are regrouped independently; remaini
 families with fewer than two members are dissolved.
 
 ```powershell
-python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.visual.en.json" --from "00:01:40.123" --to "00:02:00,456" --family-builder dynamic --parent-position 2 --overwrite
+python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.en.visuals.json" --from "00:01:40.123" --to "00:02:00,456" --family-builder dynamic --parent-position 2 --overwrite
 ```
 
 In **Review frames**, use **Regroup families…** at the bottom left. It is hidden
@@ -1559,7 +1595,7 @@ Set the usual threshold with `"ocr_review_confidence": 0.9` under
 `defaults.translate-video-text.ocr-review-confidence` overrides the processing setting;
 an explicit CLI value wins over both. To apply a changed threshold, rerun with OCR
 enabled: existing OCR cache entries are reused and review flags are rebuilt.
-`--skip ocr` retains saved review decisions. The review threshold is separate from
+Using visual JSON as `--input` retains saved review decisions. The review threshold is separate from
 the backend's `text_score`, which discards recognition results below its cutoff.
 
 Short-text filtering happens before dictionary review and OCR crop retries.
@@ -1570,7 +1606,7 @@ them. They are excluded from translation/rendering until accepted. Short real
 labels such as `O2` are also filtered: use `--ocr-min-length 2`
 to keep them, or `0` to disable filtering. Configure the default under
 `defaults.translate-video-text.ocr-min-length`. Raw OCR cache results remain
-reusable; changing this filter does not repeat matching inference. `--skip ocr`
+reusable; changing this filter does not repeat matching inference. Visual JSON input
 retains saved tracks, so rerun OCR to apply the new filter.
 
 For mixed German/English frames, add `--secondary-source-language en`:
@@ -1596,18 +1632,22 @@ settings are inherited when reusing JSON.
 Continue without repeating OCR, including optional narration replacement:
 
 ```powershell
-python -m video_audio_translator translate-video-text --input media/documentary.mp4 --target-language en --skip ocr --translated-audio media/documentary_generated/documentary.en.voices.m4a
+python -m video_audio_translator translate-video-text --input media/documentary_generated/documentary.de.visuals.json --target-language en --translated-audio media/documentary_generated/documentary.en.voices.m4a
 ```
 
 To review translations before encoding, add `--stop-after translate`. Edit
-`translated_text` in the translated JSON, then render with `--skip ocr --skip translate`.
-Use `--ocr-output` / `--translation-output` for other saved artifact locations.
+`translated_text` in the translated JSON, then render with `--input documentary.en.visuals.json --skip translate`.
+Use `--translation-output` to choose the new translation JSON destination.
 Range-limited visual outputs include their effective range before `.visual` in default artifact names.
-When reusing these artifacts, supply the same `--from` and `--to`/`--sequence-length` range.
+Visual JSON input inherits its saved time range unless you explicitly select a range.
+Translation-only JSON input does not require the original video to be present.
+Default outputs go beside the input JSON, named from its recorded video and target language.
 `--sequence-length` replaces the former `--preview-seconds` flag.
 
 Commands print progress only when the completed integer percentage increases,
 including cached work. Unknown totals show one progress line and then completion.
+Each progress line includes the current local time in 24-hour `HH:MM` format
+immediately after the percentage, followed by elapsed time and ETA.
 OCR, text translation and rendering each report percentage progress. OCR/rendering
 use video timestamps relative to the picture start and the analyzed video duration;
 previews use the shorter preview range. OCR also shows calls, tracks and reused
@@ -1637,6 +1677,9 @@ If it still does not fit, the font stays at the configured `minimum_font_size`
 (default 10 pixels) and the box grows by the smallest fitting equal amount on all
 four sides. At frame edges, growth moves to the opposite side; the box stays within
 the frame. The render report records enlargement, font size and final box bounds.
+After fitting, surplus vertical space is removed around the lettering while
+retaining padding. Overlap prevention uses the tighter boxes, with or without
+labels; clearing the original text uses its full source area separately.
 Text that cannot fit even in the full frame or has missing glyphs can still
 leave the original region unchanged. With `--hide-text-for-review`, unresolved
 blocking review flags also preserve the original region. Text is never silently
@@ -1660,7 +1703,7 @@ may need dictionary package/file setup. Python must include Tcl/Tk support (norm
 with Windows/macOS Python; Linux distributions may require `python3-tk`).
 
 ```powershell
-python -m video_audio_translator review-video-text --input "media/documentary_generated/documentary.visual.de.json"
+python -m video_audio_translator review-video-text --input "media/documentary_generated/documentary.de.visuals.json"
 ```
 
 | Argument | Description | Default |
@@ -1849,7 +1892,7 @@ translations. Source-only JSONs do not trigger translation.
 Right-click a merged region and choose **Split element** to restore its originals.
 The merged record stays hidden in the JSON; merging exactly the same originals
 again reactivates it, including saved edits. Merge and split support undo.
-New merges use IDs `m-00000`, `m-00001`, and so on, continuing above the highest
+New merges use IDs `m-00001`, `m-00002`, and so on, continuing above the highest
 existing numbered ID, including hidden merges. Reactivated merges keep their ID.
 The **Merged** filter lists active merged regions. Both **Merge candidates (vertical)**
 and **Merge candidates (horizontal)** require the horizontal and vertical conditions
@@ -2073,6 +2116,40 @@ chooses which saved language to preview. The target language is selected initial
 source-language previews use corrected source text. Both review windows share
 the selection, saved per JSON, without changing text or video export settings.
 
+**Labelled**, to the left of the render controls in both review windows, adds a
+small track ID at the lower-right of each rendered text box. Enable **Render text**
+to see these labels. The preview adds a small footer and uses the enlarged boxes
+when preventing overlap. The toggle is shared between the two windows and saved
+per JSON under `processing.visual_review.labelled`, restoring it when reopened.
+
+**Framed**, immediately left of **Labelled**, outlines the selected element in
+purple using the merge preview's frame style. With rendered text, the outline
+follows the element's final position and includes its label footer. It also works
+on the original picture, including when the selected element is hidden or excluded.
+The shared setting is saved per JSON under `processing.visual_review.framed`.
+
+The **Overlapping elements** filter is available in both **Review frames** and
+**Video text review**. A frame matches when at least two enabled, non-hidden
+element rectangles overlap with positive area; touching edges do not count.
+The check uses the sample's positions, including text motion, before automatic
+overlap rearrangement. Accepted status is not required for an enabled element.
+**Review frames** lists matching frames; **Video text review** lists all elements
+on those frames, including separate elements that provide context. Existing search,
+family and Hide children settings still apply. Hiding or excluding elements updates
+the results; editor drafts are preserved while you work.
+
+Right-click an element and choose **Show frames displaying element**, immediately
+below **Show all in this frame**, to open **Review frames** with only that element's
+enabled, non-hidden appearances. This includes child frames and samples where a
+continuous element was not separately detected. A **Showing element: ID** badge
+identifies the filter; **Clear** or Escape removes it. The results update when
+the element's inclusion or frame visibility changes.
+
+In **Review frames**, right-click a child and choose **Jump to parent**, below
+**Release all children**, to select and scroll to its parent frame. If filters
+conceal the parent, they are cleared to reveal it; existing visible-parent
+navigation keeps the current filters.
+
 Both **Video text review** and **Review frames** offer **Render text**
 (initially off). **Render text** and **Hide children** share their current values
 between both screens and are saved in the opened JSON. Reopening the JSON restores
@@ -2081,6 +2158,39 @@ settings (initial defaults: final text off, children hidden).
 Explicit navigation to a child can reveal that frame without changing the saved
 Hide children setting. In the frame list, **[child]** marks children; the **Family**
 column identifies their parent.
+
+To add missing text, right-click the full-frame image and choose **Add text**.
+New manual elements use sequential IDs `mn-00001`, `mn-00002`, and so on,
+continuing above the highest existing `mn-` number. Existing element IDs are preserved.
+This also works in the focused image popup opened by double-clicking the frame.
+Click and hold, then drag in any direction to draw a green rectangle. Release
+to choose **Text rotation** (0°, 90°, −90°) and **Apply to** (**Frame family** or
+**Single frame**). **OK** creates and selects the element; **Cancel** discards it.
+Escape cancels drawing. The rectangle uses original video coordinates even when
+the preview is scaled. A single frame lasts until the next frame's timestamp
+(or video end for the last frame); a family
+element lasts from the first family sample through the last member's interval.
+OCR reads the selected crop once from the original video with the recorded model
+and options, then immediately queues translation when the document has a target
+language. The interface stays responsive. Empty or failed OCR leaves an editable
+element; errors appear in its details. Manually created elements have **Delete
+element** directly below **Copy -> selected** in the text list's context menu.
+Creation and deletion support **Undo** and the normal background save queue.
+Later using **Copy 1:1 -> family** on that frame expands the manual element's
+display intervals to all members of the family, even if it was created for a
+single frame.
+
+Text motion in previews and export matches elements between consecutive OCR
+samples. Line breaks become spaces; case is preserved. Candidate pairs are ranked
+by relative Levenshtein distance first, then top-left spatial proximity. Each
+element is matched once. The relative distance is edit distance divided by the
+mean character count, multiplied by 100. The independent setting
+`video-translation.text_motion_distance_percent` defaults to `3`; override it with
+`--text-motion-distance-percent` on `translate-video-text`, `mux --with-text`, or
+`run`. At `0`, exact equality bypasses edit-distance calculation. Positions move
+linearly in video pixels between actual sample timestamps. Box sizes stay fixed
+within each interval; unmatched elements retain their sampled positions. Scene
+cuts are not considered by motion matching.
 
 **Render text** overlays the current saved translations on the displayed
 context frame using the video renderer's font, layout and inclusion rules.
@@ -2263,13 +2373,13 @@ the first save and removed when the review GUI closes. JSON is replaced atomical
 overwriting and require reopening the file.
 
 Review the **source/German JSON** first, then rerun `translate-video-text` with
-`--skip ocr --overwrite` and your usual input, target and `--translated-audio`.
+the reviewed visual JSON as `--input`, plus your usual target and `--translated-audio`.
 Translation uses reviewed text, skips rejected regions and reuses unaffected
 cache entries. Neither cache file is needed to use the GUI. An OCR rerun regenerates
-tracks and review decisions; use `--skip ocr` to retain the review.
+tracks and review decisions; use visual JSON input to retain the review.
 
 A reviewed translated JSON can become your authoritative source for any supported
-new target language. Supply it as `--ocr-output` with `--skip ocr`, and choose a
+new target language. Supply it as `--input`, and choose a
 distinct `--translation-output`. Translation uses corrected source text and its
 language, never the old translation. Correcting source text or language marks
 that entry's retained translation outdated. When translating again, old target text is
@@ -2277,11 +2387,11 @@ cleared from excluded regions so it cannot enter a new target's render. The inpu
 JSON, original OCR, geometry, review decisions and history are preserved.
 
 ```powershell
-python -m video_audio_translator translate-video-text --input "media/documentary.mp4" --source-language de --target-language fr --skip ocr --ocr-output "media/documentary_generated/documentary.visual.en.json" --translation-output "media/documentary_generated/documentary.visual.fr.json" --overwrite
+python -m video_audio_translator translate-video-text --input "media/documentary_generated/documentary.en.visuals.json" --source-language de --target-language fr --translation-output "media/documentary_generated/documentary.fr.visuals.json" --overwrite
 ```
 
 For translation wording, open the **translated/English JSON**, edit in Translation
-mode, then render with `--skip ocr --skip translate --overwrite`. A source-text or
+mode, then render with that visual JSON as `--input` and `--skip translate --overwrite`. A source-text or
 source-language edit invalidates that track's saved translation. Make source
 corrections in the source JSON before regenerating translations.
 
@@ -2326,7 +2436,7 @@ The following differences apply when combining the stages:
   `--output PATH` selects translated JSON/SRT; `--speech-output PATH` selects the
   narration M4A/base; `--video-output PATH` selects the final MP4. Defaults follow
   the individual commands. The MP4 defaults to
-  `<narration-folder>/<original-video-stem>.<target>.mp4`. An explicit video output
+  `<narration-folder>/<original-video-stem>.<target>.video.mp4`. An explicit video output
   requires video input, enabled mux, and no synthesis preview.
 - **Model paths:** use `--transcription-model-path DIR`,
   `--translation-model-path DIR`, and `--synthesis-model-path DIR` instead of
@@ -2346,7 +2456,28 @@ The following differences apply when combining the stages:
   Explicit `--transcription-device`, `--translation-device`, `--synthesis-device`,
   and `--diarization-device` override it for their respective stages, regardless
   of argument order. Without a global selection, stage defaults remain:
-  transcription, synthesis and speaker detection `cuda`; translation `cpu`.
+  transcription, translation, synthesis and speaker detection `cuda`.
+- **Rendering:** `--render-threads 4` or `--render-threads 8` selects independent
+  video-chunk processes. Defaults inherit `defaults.translate-video-text.render-threads`
+  (`null` selects 75% of available logical CPUs, rounded down; minimum 1). Short
+  previews use fewer workers when there are fewer chunks. `--render-threads 1`
+  retains sequential rendering. Chunk rendering requires the default libx264 encoder;
+  select one worker for other configured encoders. Temporary video-only chunks are
+  stored beside the output and removed on completion or failure. Allow disk space
+  for both the chunks and the staged final video. Audio is attached once after
+  rendering. Plain muxing without visual text does not use rendering workers.
+  Chunk encoding uses the configured quality/preset, including its normal B-frame
+  compression. Joining chunks does not encode the video again.
+  Before rendering, a console summary estimates how many frames contain rendered
+  text, how many contain moving text, and the moving percentage. It uses the video
+  frame rate without an extra decode; variable-frame-rate counts may differ.
+  Moving text uses background colors sampled at the motion's source/target frames
+  and interpolates RGB between them. This reduces repeated sampling, but approximates
+  any abrupt background changes between those frames. Anchor colors are prepared
+  before the rendering timer starts.
+  Use `--render-text-motion false` to render saved static text positions without
+  motion matching, motion-based timeline extensions or motion-color interpolation.
+  Saved visibility spans and review decisions still apply. Motion is enabled by default.
 - **Synthesis timing:** use `--synthesis-timing aligned|sequential` instead of
   `--timing`; the default is `aligned`. Other synthesis controls, including
   `--voice`, `--speaker-voice`, `--synth-model`, `--pronunciation-map`, `--speed`, `--audio-bitrate`,
@@ -2457,15 +2588,24 @@ For German audio in `media/documentary.mp4`, a default run targeting English cre
 
 ```text
 media/documentary_generated/
-  documentary.de.json                         Source transcript
-  documentary.de.srt                          Source subtitles
-  documentary.en.json                         Translation
-  documentary.en.srt                          Translated subtitles
-  documentary.en.voices.m4a            Narration
-  documentary.en.voices.json           Timing/encoding report
-  documentary.en.voices.clips/         Reusable FLAC clips
-  documentary.en.mp4                          Video with replacement audio
+  documentary.de.transcript.json        Source transcript
+  documentary.de.transcript.srt         Source subtitles
+  documentary.en.translation.json       Translation
+  documentary.en.translation.srt        Translated subtitles
+  documentary.en.voices.m4a             Narration
+  documentary.en.voices.json            Timing/encoding report
+  documentary.en.voices.clips/          Reusable FLAC clips
+  documentary.de.visuals.json           Source visual text (optional)
+  documentary.en.visuals.json           Translated visual text (optional)
+  documentary.en.visuals.mp4            Video with translated visuals (optional)
+  documentary.en.video.mp4              Final video with replacement audio
 ```
+
+Default filenames use `<media-stem>.<language>.<purpose>` before the extension.
+Selected ranges follow the purpose, such as `documentary.en.translation.100-120.json`.
+Existing files are not renamed; explicit output names are preserved. Old transcript
+names remain discoverable when skipping transcription. Narration replaces the
+transcript/translation label with `voices` rather than stacking stage labels.
 
 Transcription creates `<input-stem>_generated/` beside the input media. Translation and synthesis write beside
 their input. Explicit output paths override these defaults; parent directories
@@ -2519,7 +2659,7 @@ Press Ctrl+C to stop. Rerunning the same command resumes available work by defau
 
 | Step | Saved work | Restart behavior |
 | --- | --- | --- |
-| Transcription | `<output-stem>.partial.jsonl`; automatic naming uses `<media-stem>.auto.partial.jsonl` | Keeps completed prefix and reprocesses about 30 seconds of overlap for context. Replaces the old tail to avoid duplicated text. |
+| Transcription | `<output-stem>.partial.jsonl`; automatic naming uses `<media-stem>.auto.transcript.partial.jsonl` | Keeps completed prefix and reprocesses about 30 seconds of overlap for context. Replaces the old tail to avoid duplicated text. |
 | Translation | `<output-stem>.partial.jsonl` | Reuses completed batches; repeats the unfinished batch. |
 | Multilingual translation | `<output-stem>.partial.<source-language>.jsonl` per translated language | Reuses completed batches for each model; restores original ordering after all languages complete. |
 | Synthesis | `<output-stem>.clips/` | Reuses matching complete clips; rebuilds the final M4A. |

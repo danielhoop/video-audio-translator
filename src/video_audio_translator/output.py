@@ -52,9 +52,9 @@ def millisecond_timestamps(value, field=None):
 
 
 def default_transcription_output(input_path: Path, language: str, source=None) -> Path:
-    from .artifact_naming import range_stem
+    from .artifact_naming import artifact_stem
 
-    return input_path.parent / f"{input_path.stem}_generated" / f"{range_stem(input_path.stem, source)}.{language}.json"
+    return input_path.parent / f"{input_path.stem}_generated" / f"{artifact_stem(input_path.stem, language, 'transcript', source)}.json"
 
 
 def output_paths(output: Path) -> tuple[Path, Path]:

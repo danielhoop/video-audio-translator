@@ -1,7 +1,6 @@
 """Reversible visual region merges, retaining every constituent in the JSON."""
 
 import copy
-import re
 from datetime import datetime, timezone
 
 from .visual_timeline import display_spans, merge_spans, stored_spans
@@ -18,9 +17,8 @@ def enclosing_box(tracks):
 
 
 def next_merge_id(tracks):
-    numbers = [int(match.group(1)) for track in tracks
-               if (match := re.fullmatch(r"m-([0-9]+)", track["id"]))]
-    return f"m-{max(numbers, default=-1) + 1:05d}"
+    from .visual_ids import next_numbered_id
+    return next_numbered_id(tracks, "m")
 
 
 def merge_reading_order(tracks):
@@ -85,8 +83,13 @@ def merge_regions(document, identifiers, *, word_checker=None):
                       reviewed=all(track["reviewed"] for track in selected),
                       done=all(track.get("done", False) for track in selected), sample_background=True,
                       review_reasons=sorted({reason for track in selected for reason in track["review_reasons"]}))
-        merged["review_status"] = ("accepted" if merged["reviewed"] and merged["enabled"] else
-                                   "rejected" if not merged["enabled"] else "pending")
+        # Pending review is represented by an absent status, as in OCR output.
+        # Do not retain an accepted status copied from only the first element.
+        merged.pop("review_status", None)
+        if not merged["enabled"]:
+            merged["review_status"] = "rejected"
+        elif merged["reviewed"]:
+            merged["review_status"] = "accepted"
         target = prepared["translated_text"]
         if target:
             merged["translated_text"] = target

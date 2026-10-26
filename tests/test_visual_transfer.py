@@ -135,7 +135,7 @@ class TransferSessionTests(unittest.TestCase):
         original_raw = {frame["name"]:frame["raw_text"] for frame in frames_for_transfer(self.session.document)}
         self.target["track_ids"] = ["t1"]
         self.session.transfer_frames(self.sources,[self.target],"replace_layout")
-        created = [track for track in self.session.document["tracks"] if track["id"].startswith("transfer-")]
+        created = [track for track in self.session.document["tracks"] if track["id"].startswith("tr-")]
         self.assertEqual(created, [])
         self.assertEqual(len(self.session.document["tracks"]), len(self.data["tracks"]))
         displayed = {frame["name"]: frame["track_ids"] for frame in frames_for_transfer(self.session.document)}

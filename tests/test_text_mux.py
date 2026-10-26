@@ -21,9 +21,10 @@ class TextMuxOptionsTests(unittest.TestCase):
     def test_both_entry_points_accept_their_independent_arguments(self):
         parser = build_parser()
         mux = parser.parse_args(["mux", "--input", "movie.mp4", "--audio", "speech.m4a",
-                                 "--with-text", "visual.en.json", "--font", "font.ttf"])
+                                 "--with-text", "visual.en.json", "--font", "font.ttf", "--render-threads", "4"])
         self.assertEqual(mux.with_text, Path("visual.en.json"))
         self.assertEqual(mux.font, "font.ttf")
+        self.assertEqual(mux.render_threads, 4)
         visual = parser.parse_args(["translate-video-text", "--input", "movie.mp4",
                                     "--translated-audio", "speech.m4a"])
         self.assertEqual(visual.translated_audio, Path("speech.m4a"))

@@ -233,9 +233,9 @@ def run_diarization(args) -> int:
     if type(stream) is not int or stream < 0:
         raise ValueError("--audio-stream must be a nonnegative integer.")
     setup = prepare_diarization(args)
-    from .artifact_naming import range_stem
+    from .artifact_naming import derived_stem
 
-    paths = output_paths((args.output or input_path.with_name(range_stem(input_path.stem, source) + ".diarized.json")).expanduser().resolve())
+    paths = output_paths((args.output or input_path.with_name(derived_stem(input_path.stem, "transcript.diarized", source, document["language"]) + ".json")).expanduser().resolve())
     args.overwrite = check_outputs(paths, input_path, setup["directory"], args.overwrite)
     if media in paths:
         raise ValueError("Diarization output must not replace its source media.")

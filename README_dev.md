@@ -100,8 +100,13 @@ output to Tk. Optional logs are exclusively created and flushed while streaming;
 an existing path fails before spawning a child. Windows uses a hidden child and
 `taskkill /T` for cancellation (including runtime-setup restart children); POSIX
 uses a new process group, TERM followed by KILL if needed. GUI close waits for
-active jobs to stop. Output windows bound visible history to about 15,000 lines;
-the disk log retains full output. Installation/overwrite consent is expressed
+active jobs to stop. Output windows retain displayed history across runs. After
+the terminal event is drained and the worker has closed its log, the button becomes
+Start command. Restart creates a fresh CommandProcess with the same argv/cwd,
+retains the window/output and records another history entry. Optional restart logs
+use unused numbered `.restart-N` siblings with the same exclusive-create protection;
+the original and prior logs remain intact. Closing disables restart while waiting
+for shutdown. Installation/overwrite consent is expressed
 through the existing explicit CLI options, since a pipe is not an interactive
 terminal. GUI-only help needs no model setup.
 
@@ -136,7 +141,7 @@ direct source IDs; `merged_into` links hidden constituents to their active merge
 `merge_hidden` suppresses a record in review, effective display spans, rendering,
 similarity candidates, dictionary assessment and translation inference without
 changing its inclusion decision or deleting its text. New rectangles enclose all
-source polygons. New merge IDs start at `m-00000` and increment above the maximum
+source polygons. New merge IDs start at `m-00001` and increment above the maximum
 `m-<number>` in the entire track inventory, including inactive/hidden records.
 Existing IDs and references remain stable when reactivating a saved merge.
 Display spans use the union of original intervals, retaining gaps.
@@ -192,11 +197,12 @@ merges and respects the existing pending-save and unsaved-edit handling.
 
 `visual_merge_cli.auto_merge_document` uses the same plan and merge implementation
 without Tk. It starts from all enabled, non-hidden regions in chronological order,
-directly after OCR and before frame-family grouping. Both overlap axes, their units,
+directly after OCR and before frame-family grouping. Both overlap axes (values include `px` or `%` units),
 hyphen removal and dictionary checks are CLI parameters under
-`defaults.translate-video-text`; auto-merge defaults true. Detection rounds px values
+`defaults.translate-video-text`; `--ocr-auto-merge` defaults true. Detection rounds px values
 only in memory. `--merge-existing PATH` is an exclusive JSON-only mode, preserving
 normal overwrite checks, source fingerprints, atomic publication and existing IDs.
+The CLI `--merge-auto-translate` persists `auto_translate_after_merge` for subsequent GUI merges; it does not change pipeline stage selection.
 Repeating a pass does not duplicate already active merges. Translation grouping and
 inference include hidden merged constituents and excluded regions, preserving their
 visibility/inclusion flags; copy backups remain archival and explicit review gating
@@ -247,8 +253,8 @@ name and parser-generated fields.
 
 ## Time ranges and optional pipeline visual text
 
-`artifact_naming.py` inserts effective ranges after the original media stem in
-default artifact names (`documentary.100,123-120.en.json`). Nonzero milliseconds
+`artifact_naming.py` places language directly after the media stem, then purpose and effective range in
+default artifact names (`documentary.en.translation.100,123-120.json`). Nonzero milliseconds
 use three comma-separated digits; whole seconds omit the fraction. Source metadata
 preserves original `path`, full `media_duration_seconds`, selected `duration_seconds`
 and absolute `time_range` start/end/duration with `is_partial` when known. This
@@ -256,7 +262,7 @@ distinguishes an oversized full-input request from a partial extraction. Nested
 selections replace existing markers and compose original-media offsets. Explicit
 output names are not changed. Visual intermediates use this range instead of the
 old generic `.preview` marker; segment-count narration previews retain `.preview`
-after `.voices` and also record their effective range.
+after the range (or `.voices` for full media).
 
 Transcription decodes ranged input before resolving default paths, so final files
 and recovery journals use the actual audio end. Pipeline names depending on that
@@ -334,7 +340,7 @@ to prevent rendering twice.
 | `visual_review.py` | Tk review GUI, atomic accept/edit/reject saves, backup, conflict detection and audit history. |
 
 Default transcription output paths use output.default_transcription_output:
-`<media-parent>/<media-stem>_generated/<media-stem>.<language>.json`. Standalone
+`<media-parent>/<media-stem>_generated/<media-stem>.<language>.transcript.json`. Standalone
 transcription, detected-language filenames and pipeline discovery share this helper.
 Translation and synthesis keep outputs beside their inputs. Explicit output paths
 override defaults; existing outputs are not migrated.
@@ -1067,6 +1073,23 @@ Split oversized units at word boundaries and mark proportional timing approximat
 Do not silently truncate input/output or attach source word timings to translated
 words. Deterministic beam search is the default.
 
+Marian detects missing EOS and EOS at the generation cap (which may be forced
+by the model). It retries only incomplete rows using progressively smaller source
+chunks, preferring sentence boundaries near the midpoint. Completed rows remain
+unchanged; truncated attempts are discarded. Recursion stops at one source word
+with an explicit error if still incomplete. Generation settings and cache
+identities remain unchanged, so successful cached blocks stay reusable. The
+`TRANSLATION_SPLIT_FOR_TOKEN_LIMIT` warnings record each affected input block,
+full source text, successful source chunks, token cap and source region/segment
+IDs and timing. Individual retries do not print warnings during inference; the
+normal final stage warning summary lists the affected blocks after completion.
+Visual cache values remain strings for ordinary translations; affected values
+store `text` and `translation_splits`. Existing string records remain readable.
+Reused diagnostic records rebind region IDs/timing to the current visual JSON.
+Transcript checkpoints retain diagnostics on completed translated segments and
+replay them on export. Older caches without diagnostics cannot reconstruct
+historical split events; no cache identity change or forced regeneration is used.
+
 SRT uses word timings where coverage is reliable, targeting 84 characters and six
 seconds per cue with 42-character wrapping. Preserve all recognized text when
 coverage is insufficient. These are heuristics, not guaranteed sentence boundaries.
@@ -1124,7 +1147,7 @@ retain all journals until final JSON/SRT publication succeeds. Completed languag
 groups still load their model to reconstruct/validate units on resume, but do not
 repeat generation. Processing records per-pair identity/settings/reuse counts;
 translated segments record source_language and target language. If fallback and
-target match, default to <stem>.translated.<target>.json to avoid input collision.
+target match, default to <stem>.<target>.translation.json to avoid input collision.
 
 `checkpoints.py` stores compact append-only JSONL, with no indentation or separator
 spaces. It buffers completed records and flushes/fsyncs about every 60 seconds
@@ -1136,8 +1159,8 @@ Keep journals until both final JSON/SRT files have been published.
 ### Transcription recovery
 
 Automatic source detection resolves default final filenames to the detected code
-(e.g. `.de.json`/`.de.srt`) when metadata arrives; explicit output names remain
-unchanged. Keep the `.auto.partial.jsonl` journal name stable across restarts.
+(e.g. `.de.transcript.json`/`.de.transcript.srt`) when metadata arrives; explicit output names remain
+unchanged. Keep the `.auto.transcript.partial.jsonl` journal name stable across restarts.
 Check detected final paths before consuming transcription segments and again at
 publication. The pipeline follows `result_json` and updates translation input;
 when skipping transcription, discover a unique source JSON by media path and
@@ -1309,7 +1332,137 @@ its file remains in the consented manifest. All files use explicit versioned URL
 from [the upstream model manifest](https://github.com/RapidAI/RapidOCR/blob/v3.8.1/python/rapidocr/default_models.yaml).
 The recognizer dictionary is embedded in the ONNX model. No engine-managed model
 downloads are needed. OCR is deliberately CPU-only in the initial adapter;
-translation retains the existing explicit CPU/CUDA controls and error context.
+CLI translation defaults to CUDA and retains explicit CPU/CUDA controls and
+error context. Visual and speech review translation use CPU regardless of the
+recorded inference device or CLI defaults.
+
+Visual export supports `--render-threads` on `translate-video-text`, `mux` with
+`--with-text`, and `run`. The default is 75% of available logical CPUs, rounded
+down with a minimum of one worker. Prefer `os.process_cpu_count()`, then process
+affinity, then `os.cpu_count()` (unknown counts use one). A null configured
+`render-threads` selects this hardware default; positive integers override it.
+Run inherits the visual command's validated default. Values above one select
+spawned worker processes that independently seek, decode, composite and encode
+video-only MP4 chunks. One worker retains sequential rendering with automatic
+native codec threading. Multiworker decoding/encoding uses one native thread per
+process to avoid oversubscription. Dynamic patch cache memory is divided across
+workers. The scheduler normally creates three chunks per worker, extends the count
+to keep long jobs near two minutes, and limits short previews to approximately one
+chunk per two seconds. Effective workers are capped by the chunk count. The render
+report records requested `render_threads`, actual `render_workers`, chunk intervals
+and frame counts, codec thread limits, initialization and encoding timings.
+Worker failure/cancellation signals running workers, cancels queued jobs and joins
+the pool before temporary files are removed. Rendering/muxing failures preserve
+existing final outputs. Video/report publication remains individually atomic,
+rather than a transaction spanning both files.
+
+Patch preparation uses the selected thread count without percentage progress.
+Frame-rendering elapsed time starts after patch preparation and process-worker
+initialization. Rendering
+updates progress only when the completed integer percentage increases.
+Motion and patch preparation timings
+are recorded separately in the render report. Font coverage is checked once at
+the selected size, while bounded thread-local font/measurement caches reuse
+repeated layout work. Expected excluded/hidden regions stay in report diagnostics
+and print individually only in verbose mode; layout errors still print normally.
+
+After patch preparation determines actual renderable intervals, the console prints
+estimated text-bearing frames, moving-text frames/percentage and static-only text
+frames before worker initialization. `text_motion_statistics` stores the same summary
+in the render report. Counts project unions of half-open visibility/motion intervals
+onto the video's nominal frame clock, accounting for range offsets; they require no
+extra picture decode and are explicitly estimated for variable frame rates. Hidden,
+excluded, review-filtered and failed-layout tracks do not contribute. Overlapping
+labels count each frame once. Nonzero interpolated movement, including subpixel
+movement, counts as motion; paths clamped stationary at picture edges and later
+static holds do not. These are frame-coverage statistics, not a timing profile or
+a count of frames that resample background colors.
+
+Workers receive prepared text layouts and grayscale glyph masks. Color changes
+fill a small background patch and composite the cached mask in the selected text
+color, without repeating font fitting, wrapping or glyph rasterization. Export
+composites directly onto its owned decoded RGB picture after all sampling; review
+previews retain copy-on-write behavior to preserve their source picture. Static motion intervals reuse
+position calculations until a movement/anchor event or visible-region change.
+Overlap-group and composition plans use geometry keys, allowing reuse across
+new region IDs on otherwise identical slides. Moving text invalidates static
+position reuse, but colors during motion are interpolated from sampled endpoints.
+
+Before frame rendering, `motion_colors.py` samples each needed source/target motion
+anchor picture once, at the element's exact clamped endpoint geometry. It decodes
+forward between nearby anchors, seeks across gaps, converts only requested pictures
+to RGB, and retains only the current picture. At media end it uses the final source
+picture. This adds preparation decoding; its time, unique anchor-frame count and
+motion-interval count are recorded separately. Workers receive only small RGB
+endpoint tables, shared across chunk boundaries. Each channel interpolates linearly
+using the motion interval's actual time; readable foreground selection still runs
+on the resulting color. A moving overlap group's members share the interpolated
+color (multiple moving members combine colors by median). Full timeline visibility
+is retained for endpoint grouping even when an excerpt's endpoints lie outside the
+selected window. Review previews use the same source-video endpoints when available.
+Abrupt background changes between anchors are approximated by a gradual color
+transition; this is an intentional accuracy/performance tradeoff, not exact per-frame
+sampling. Nonmoving resampling and ordinary saved-color behavior remain unchanged.
+
+`--render-text-motion [true|false]` defaults to true on `translate-video-text`,
+`mux --with-text` and `run`. Standalone defaults live in their respective command
+defaults; `run` inherits the visual command through `RUN_DEFAULT_SOURCES` and forwards
+overrides to the visual and mux stages. False initializes an empty motion adapter
+without frame matching, uses saved positions and visibility instead of motion-based
+timeline changes, and skips endpoint-color preparation. Normal explicit/grouped
+background resampling remains available. The report records `render_text_motion`,
+zero moving-frame counts and zero anchor-color counts when disabled. Saved visual
+JSON, manual geometry, hidden spans and review decisions are not modified.
+
+`tools/benchmark_render_chunks.py` compares sequential rendering, the former
+shared-memory frame-worker implementation and the current chunk renderer. The script
+runs the selected modes sequentially, limits excerpts to 120 seconds, and deletes its
+temporary media. It checks identical video frame timestamps and narration/retained
+audio packet contents and timestamps across modes. All benchmark modes use one native
+decoder/encoder thread and the configured preset's B-frame settings. The benchmark
+alone accepts `--b-frames N` for controlled comparisons; `0` disables B frames. It
+records final file size and the actual decoded B-frame count.
+Chunk workers seek backward to a nearby keyframe, own disjoint half-open presentation
+intervals, and encode video-only MP4s. They use the same prepared global motion and
+visibility timeline without independently cropping visual JSON. Ranged muxing builds
+motion from the complete saved timeline before rebasing timestamps and clipping
+display/hidden spans; anchors outside the window still define boundary motion. Packet
+concatenation restores original timestamps, checks codec compatibility and initial
+keyframes, and attaches audio once without another video encode. Process startup is
+excluded from rendering ETA and recorded separately. Temporary chunks remain until
+final muxing, so disk space must accommodate both chunks and the staged final video.
+Chunk rendering supports libx264 only; preflight directs other encoders to
+`--render-threads 1`. B frames follow the configured preset, as in sequential
+rendering. Each worker records its input presentation clock and measures actual
+packet reordering depth. Concatenation preserves packet order and presentation
+timestamps, and assigns DTS from one global frame clock delayed by the maximum
+measured depth. This handles variable frame spacing and short chunks with fewer
+reordered frames without a second encode or changing audio. Frame clocks remain
+transient; reports record B-frame enablement and decode reordering depth. First-packet
+keyframes, matching codec extradata, dimensions/time bases, packet counts, DTS <= PTS
+and strictly increasing DTS are checked before publication. Independent keyframes
+and encoder restarts can still make compression differ from a sequential encode.
+
+Example from Windows CMD (the package must be installed in the virtual environment):
+
+```cmd
+set "STEM=PlasmaVersum - Der Film"
+set "DIR=media\%STEM%_generated"
+.\.venv\Scripts\python.exe tools\benchmark_render_chunks.py --input "media\%STEM%.mp4" --visual "%DIR%\%STEM%.en.visuals.json" --audio "%DIR%\%STEM%.en.kokoro.am_liam.m4a" --seconds 30 --workers 4 --chunks 12 --repeats 2 --result chunk-benchmark.json
+```
+
+The following early trials disabled B frames in all modes. One sequential
+30-second/750-frame trial of the initial implementation on 2026-10-26 measured rendering plus final
+mux at 25.8 s serial, 18.6 s with four frame workers, and 14.7 s with four independent
+chunk workers serving twelve chunks. Total render calls, including preparation and
+startup, took 39.1/37.9/32.8 s respectively. These are short-run observations, not
+full-film speedup guarantees; preparation times varied and the trial was not repeated.
+Lossless fixture checks additionally compare decoded pictures, motion/layout reports,
+hidden/manual elements, non-frame-aligned range boundaries and both audio tracks.
+A subsequent 20-second excerpt starting at 6006 seconds, with complete motion
+context and automatic chunk sizing, matched all 500 frame timestamps and audio
+packets between sequential rendering and four chunk workers. Rendering plus mux
+took 28.3/17.4 seconds respectively in that single trial; temporary media was removed.
 
 `video-translation` holds validated processing/style defaults; `defaults.translate-video-text`
 holds only CLI arguments. OCR sampling defaults to one second. A bounded deque of
@@ -1341,7 +1494,8 @@ context images from crop modification times. Review falls back to source-video
 context, or a visible unavailable-image message while retaining text controls.
 
 `progress.format_progress` gives console progress a shared prefix:
-`PPP% | elapsed SSSSs | ETA SSSSs`, followed by the stage and its own counters.
+`PPP% | HH:MM | elapsed SSSSs | ETA SSSSs`, followed by the stage and its own counters.
+`HH:MM` is the current local wall-clock time in 24-hour format, read for each update.
 Fields reserve three percentage digits and four second digits, right-aligned;
 larger times expand rather than saturating. Unknown progress/remaining time uses
 `---%`/`----s`. ETA is ceil(elapsed*(100-percent)/(percent-initial_percent));
@@ -1747,7 +1901,8 @@ publishes that candidate. Without-review mode stages all candidates in one worki
 copy and publishes once. The default exact raw-text matching preserves rectangles; equal-cost
 duplicate assignments are marked ambiguous and require reviewed acceptance.
 Replace-layout mode assigns remaining regions by proximity, copies source geometry,
-disables extras and creates `transfer-*` IDs for additions. Original destination
+disables extras and creates `tr-*` IDs for additions. Existing `transfer-*` IDs
+remain valid. Original destination
 raw text/observations and precomputed raw frame summaries are preserved. Added
 regions have empty destination raw_text plus transfer_source_raw_text provenance.
 
@@ -1800,8 +1955,12 @@ still suppress pending target text. Review
 modifies only the chosen JSON; source changes are applied to downstream artifacts
 by rerunning translation with OCR skipped, and target-only changes by skipping
 both OCR and translation. Rerunning OCR regenerates its review decisions.
-A previously translated JSON is accepted through `--skip ocr --ocr-output PATH`
-for another target. Corrected source text drives inference/cache keys; previous
+A previously translated JSON is accepted as `--input` for another target.
+Visual JSON input automatically skips OCR, inherits its saved range and writes
+default outputs beside that JSON. Translation-only JSON input validates the saved
+artifact without requiring or opening the original video; rendering resolves and
+validates the recorded source.path. Conflicting reused JSON selectors are rejected.
+The original video-input and explicit skip/artifact flags remain compatible. Corrected source text drives inference/cache keys; previous
 target text/status is cleared before routing, including disabled/unclear tracks.
 Choose a distinct translation output; normal protected-input preflight prevents
 replacement of the reviewed source. Old audit history and original OCR survive.
@@ -1844,23 +2003,79 @@ Review previews use the same helper and configuration. Groups are rebuilt each
 frame; there is no temporal color smoothing. Render reports record the selected
 mode as `text_background_sampling`.
 
-Color estimation samples eight deterministic patches per polygon: outside its
-four corners and four border midpoints (`outside-border` in style metadata),
-offset according to text height, clamps to frame bounds, quantizes colors and
-compares per-patch modes/variation. Disagreement triggers inside fallback.
+`visual_manual.add_region` creates a unique `manual_created: true` track with
+numbered IDs `mn-00001`, `mn-00002`, and so on. Manual and merge IDs use
+`visual_ids.next_numbered_id`, starting at one and advancing above the highest
+existing number for their own prefix, including hidden elements. Legacy IDs remain
+valid and unchanged. The new track has
+video-pixel geometry, selected rotation, and a single sample window or the full
+family duration. Only manual tracks may have empty source text while awaiting
+OCR or user input. All text rendering uses the current rendered text's explicit
+line count, after rotating into upright coordinates, rather than the raw OCR
+detection count; correcting fragmented OCR therefore restores normal font sizing.
+Original OCR lines and `line_count` metadata remain intact.
+`_manual_ocr_request` is an immutable request ID processed by
+`ManualOCR` in `ReviewSaveQueue` before translation and dictionary assessment.
+It decodes original video pixels (never annotated/resized review JPEGs), applies
+the selected quarter-turn to the crop, and reuses the recorded local OCR adapter,
+model and options. Complete request results are reused across queued snapshots.
+Successful text queues the normal translation request; empty/error results keep
+the editable region. Result merging checks the request ID and preserves later
+edits, inclusion decisions and deletions. Undo supports both adding and removing
+tracks; external JSON fingerprint and atomic publication protections are shared
+with ordinary edits. No optional packages or models are installed by this job.
+`visual_manual_ui.AddTextTool` binds the main context preview, frame browser, and
+enlarged context popup; canvas image bounds handle scaling and letterboxing.
+Manual single-frame windows end at the next actual sample timestamp, or source
+duration for the last sample, without a configured-interval cap. Hard family
+copying extends their effective `display_spans` with those same full sample
+windows; creation `start`/`end` metadata and undo are preserved.
+
+`visual_motion.TextMotion` derives an ephemeral motion plan from adjacent sample
+frames and observation geometry. It normalizes line breaks, uses bounded relative
+Levenshtein distance (mean character count denominator), and greedily consumes
+candidate pairs ordered by distance, squared top-left pixel distance, then stable
+element indices. A zero threshold uses direct equality without calling distance.
+`video-translation.text_motion_distance_percent` and the corresponding
+`--text-motion-distance-percent` flag default to 3%, independently of review frame
+similarity. The flag is available for visual translation, visual mux, and run.
+Both preview and export use the same derived timeline and linear position helper;
+equal timestamps never create velocity records. Matched source overlays span
+the interval up to the following observation; incoming backdated tracks are
+suppressed there. Hidden spans remain in force. Final observations retain their
+positions. Width, height and rotation are not interpolated. Moving background
+sampling uses current source pixels; patch caching retains stable geometry and
+shifts layouts, avoiding font reflow as subpixel positions change. Render reports
+include the threshold, paired IDs, times, relative distances and x/y velocities
+in video pixels per second. Input JSON/OCR evidence is unchanged by rendering.
+
+Color estimation pools eight deterministic 3x3-pixel patches per polygon: outside
+its four corners and four border midpoints, offset according to text height.
+Each patch is translated just far enough along x/y to fit entirely inside the
+picture; positions are neither dropped nor clipped. Pictures smaller than 3 pixels
+use their available width/height. The channel-wise median of all 72 sampled pixels
+per polygon supplies the background (`outside-border-median-3x3` in style metadata).
+Overlapping groups pool all member polygons' samples. There are no color bins,
+per-patch modes, consistency tests or inside fallback. RGB pictures are sampled
+through small crops without first copying the whole frame into a pixel array.
+Old config keys `background_patch`, `color_bin_size`, `color_tolerance` and
+`minimum_dominance` remain accepted for compatibility but no longer affect sampling.
+New OCR no longer adds `complex-background` based on sampling; saved review reasons
+and decisions are preserved.
 The foreground palette is ranked by sRGB relative-luminance contrast. If the
 palette cannot meet minimum_contrast, black/white is used; if necessary, the box
 itself becomes black with white text. Rendering rechecks saved colors, including
 manually edited JSON. Actual RGB colors/contrast and fallback are recorded in the
 render report. Ordinary OCR tracks use a fixed style per interval. Child propagation
-and full-layout copies set `sample_background: true`: preview and export sample
-each actual picture before any overlays, using the track polygon (scaled for previews).
+and full-layout copies set `sample_background: true`: outside interpolated motion
+intervals, preview and export sample the current picture before any overlays, using
+the track polygon (scaled for previews). During motion they use the endpoint RGB table.
 Export caches patches by track and sampled colors, bounded to 64 entries/32 MiB.
 This also handles newly created regions and continuous tracks shared between frames.
 The background estimate
 is a heuristic, not an inpainting/masking model; uncertainty does not prevent
-drawing the opaque box. Do not treat border agreement as proof of a uniform
-interior. Overlapping patches are currently allowed during the feature test.
+drawing the opaque box. A median background color does not establish that the
+interior is uniform. Overlapping patches are currently allowed during the feature test.
 
 Layout first tries wrapping at progressively smaller font sizes in the padded
 source box. If none fits, fallback keeps exactly `minimum_font_size` and enlarges
@@ -1868,8 +2083,15 @@ the box uniformly on all four sides. A binary search finds the smallest fitting
 integer growth, keeping layout work logarithmic in frame dimensions. The box is
 centered on the original; frame-edge clamping transfers unavailable growth to the
 opposite side, still covering the original region. Dimensions stop at frame size.
-`enlarged`, `original_bbox`, `growth_pixels`, `bbox` and `font_size` in the render
-report describe the fallback. Missing glyphs, impossibly long unbreakable words,
+After fitting, `compact_text_patch` removes surplus vertical margins around the
+actual glyph extent, retaining configured padding and the selected font size.
+Compaction runs in upright coordinates before quarter-turn rotation. Overlap
+arrangement, label footers and selection outlines use these tighter bounds.
+`erase_bbox` separately retains the full source region to clear before drawing
+any patches, even when a compact box is not relocated. Motion transforms both
+drawing and erasure bounds. `fit_bbox` records the fallback's uniform growth before
+compaction; `enlarged`, `original_bbox`, `growth_pixels`, `bbox` and `font_size`
+describe its result. Missing glyphs, impossibly long unbreakable words,
 text that cannot fit the frame, and collisions with other active labels remain
 reported layout failures; source JSON geometry and text remain unchanged.
 
@@ -1886,8 +2108,11 @@ after every piece completes. Unrelated labels are never joined as narration.
 Both journals reuse the existing buffered 60-second flush/fsync primitives, force
 flush on successful completion or graceful failure, reject changed identities or
 corrupt complete records, and ignore only a torn final record. `--no-resume`
-resets caches. Caches remain after success for review-driven reruns; `--overwrite`
-independently protects completed JSON/video/report files. OCR review images can
+resets caches. OCR caches remain after success for review-driven reruns. Translation
+caches are removed after the final translated JSON is published, including all
+language-pair journals. They remain if inference, dictionary assessment or JSON
+publication fails. Inference reaching 100% precedes those finalization steps.
+`--overwrite` independently protects completed JSON/video/report files. OCR review images can
 be regenerated. Final video/report files are fully staged before publication;
 each replacement is atomic, the pair is not a transaction. Rendering restarts
 from the beginning, reusing saved tracks/translations. Previews use distinct
@@ -1963,7 +2188,7 @@ only then prune invisible selections, reset position to zero and regenerate tile
 Unchanged results retain page and selections, including region-matching-only edits.
 Invalid controls keep settings open for correction; stale search generations are ignored.
 
-Default narration paths are `<transcript-stem>.voices.m4a` and matching JSON,
+Default narration paths are `<media-stem>.<language>.voices.m4a` and matching JSON,
 with `.preview` appended for previews and `.clips/` for cached passages. Voice and
 model names remain in reports rather than generated path names. Explicit output
 paths are preserved. Reports and synthesis status list only voices assigned to
@@ -2165,6 +2390,17 @@ configured sampling interval and video duration. Changes use the ordered save
 queue and one undo entry without family propagation or changing `enabled`, text,
 translation, timing or OCR evidence. Unhiding subtracts only that sample window
 from the exclusions. These frame-local exclusions are not text-transfer fields.
+
+`visual_review_overlap.overlapping_frames` shares motion-adjusted timelines with
+the preview and sweeps sample membership before testing positive-area rectangle
+intersections. Disabled, hidden, merged-away and copy-backup regions cannot trigger
+matches. Both review filters share one cached result per document snapshot/save;
+the element view includes all members of each matching frame. This tests saved
+element geometry before automatic overlap correction, independently of labels.
+`Framed` is saved as the boolean `processing.visual_review.framed`, alongside
+`labelled`, and preserved through decision/family Undo. Selection outlines draw
+after preview composition using final placement bounds, including label footers;
+original-picture previews use the selected track's motion-adjusted geometry.
 
 For the matching modes, selected-frame copying freezes the focused source regions
 and rectangle matching settings, then applies the chosen `MODES` transfer mode to

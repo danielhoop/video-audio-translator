@@ -21,12 +21,13 @@ class ViewPreferenceTests(unittest.TestCase):
 
     def test_preferences_save_without_an_undo_entry_and_survive_family_undo(self):
         self.session.release_frames_from_parent([name(2)])
-        self.session.save_view_settings(show_final_text=True, hide_children=False)
+        self.session.save_view_settings(show_final_text=True, hide_children=False, labelled=True)
         self.assertEqual(len(self.session.undo_stack), 1)
         self.session.undo()
         restored = ReviewSession(self.path).document
         review = restored["processing"]["visual_review"]
         self.assertTrue(review["show_final_text"])
+        self.assertTrue(review["labelled"])
         self.assertFalse(review["hide_children"])
         self.assertEqual(review["similar_frame_groups"], self.data["processing"]["visual_review"]["similar_frame_groups"])
         self.assertEqual(restored["tracks"], self.data["tracks"])
@@ -65,6 +66,25 @@ class ViewPreferenceTests(unittest.TestCase):
 
 
 class ViewPreferenceWindowTests(unittest.TestCase):
+    def test_labelled_persists_per_file_and_restores_after_failed_save(self):
+        owner = self.owner
+        self.assertFalse(owner.labelled.get())
+        self.browser.labelled_box.invoke()
+        self.assertTrue(owner.labelled.get())
+        self.assertTrue(ReviewSession(self.path).document['processing']['visual_review']['labelled'])
+        owner.load(self.path)
+        self.assertTrue(owner.labelled.get())
+        other = self.path.with_name('other.json')
+        other.write_text(json.dumps(family_document()), encoding='utf-8')
+        owner.load(other)
+        self.assertFalse(owner.labelled.get())
+        owner.load(self.path)
+        with patch.object(owner.session, '_commit', side_effect=OSError('failed')), \
+                patch('tkinter.messagebox.showerror') as error:
+            owner.labelled_box.invoke()
+        self.assertTrue(owner.labelled.get())
+        error.assert_called_once()
+
     def setUp(self):
         import tkinter as tk
         try:

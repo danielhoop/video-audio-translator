@@ -128,6 +128,8 @@ def prepare_hard_copy(original, sources, frames, *, complete_review=False):
         interval = 1
     windows = merge_spans((frame["timestamp"], min(duration, frame["timestamp"] + interval,
                                                    next_times.get(frame["timestamp"], duration))) for frame in frames)
+    manual_windows = merge_spans((frame["timestamp"], min(duration, next_times.get(frame["timestamp"], duration)))
+                                for frame in frames)
     if not windows:
         return original, {}
     sources_by_id = {source["id"]: source for source in sources}
@@ -145,7 +147,8 @@ def prepare_hard_copy(original, sources, frames, *, complete_review=False):
                 else:
                     track.pop(key, None)
             track.pop("copy_backup", None)
-            track["display_spans"] = stored_spans(merge_spans([*display_spans(before, include_hidden=True), *windows]))
+            added_windows = manual_windows if track.get("manual_created") else windows
+            track["display_spans"] = stored_spans(merge_spans([*display_spans(before, include_hidden=True), *added_windows]))
             if complete_review:
                 track["done"] = True
         elif not track.get("copy_backup", False):
@@ -162,7 +165,8 @@ def prepare_hard_copy(original, sources, frames, *, complete_review=False):
             track.setdefault("review_history", []).append({
                 "action": "hard-frame-copy-source" if source is not None else "hard-frame-copy-suppressed",
                 "time": now, "destination_frames": [frame["name"] for frame in frames],
-                "display_spans": stored_spans(windows), "source_track_ids": list(sources_by_id)})
+                "display_spans": stored_spans(manual_windows if source is not None and track.get("manual_created") else windows),
+                "source_track_ids": list(sources_by_id)})
     if previous:
         validate_visual(working)
     return working, previous

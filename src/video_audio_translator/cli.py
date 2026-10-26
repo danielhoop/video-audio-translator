@@ -17,6 +17,8 @@ from .output import OperationCancelled, check_outputs, default_transcription_out
 from .gpu_errors import failure_message, gpu_call, print_cpu_fallback
 from .progress import format_progress
 from .visual_orientation import rotation_argument
+from .visual_review_settings import overlap_argument
+from .render_threads import default_render_threads
 from .time_range import add_range_arguments, requested_range, selected_range, has_range, range_metadata, time_argument
 
 
@@ -87,24 +89,24 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual_review.add_argument("--verbose", action="store_true")
     add_dependency_arguments(visual_review)
     visual = commands.add_parser("translate-video-text", help="OCR, translate and overlay sampled video text; preserve audio.")
-    visual.add_argument("--input", type=Path, help="Original video, or existing visual JSON with --regroup. Required unless --merge-existing is used.")
+    visual.add_argument("--input", type=Path, help="Original video or saved visual JSON. JSON input automatically skips OCR; rendering uses its recorded video path. Required unless --merge-existing is used.")
     visual.add_argument("--merge-existing", type=Path, help="Merge an existing visual JSON in one pass, without OCR/translation/rendering. Updates it in place unless --output selects another JSON.")
-    visual.add_argument("--auto-merge", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
+    visual.add_argument("--ocr-auto-merge", "--auto-merge", dest="auto_merge", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
                         help="Automatically merge matching text regions immediately after OCR (default: true).")
-    visual.add_argument("--merge-horizontal-overlap", type=float, default=20.0, help="Minimum horizontal overlap; negative means maximum gap (default: 20).")
-    visual.add_argument("--merge-horizontal-unit", choices=["px", "%"], default="px", help="Horizontal overlap unit (default: px).")
-    visual.add_argument("--merge-vertical-overlap", type=float, default=-5.0, help="Minimum vertical overlap; negative means maximum gap (default: -5).")
-    visual.add_argument("--merge-vertical-unit", choices=["px", "%"], default="px", help="Vertical overlap unit (default: px).")
+    visual.add_argument("--merge-horizontal-overlap", type=overlap_argument, default="20px", metavar="NUMBERpx|NUMBER%", help="Minimum horizontal overlap, e.g. 20px or 20%; negative means maximum gap. Bare numbers use px (default: 20px).")
+    visual.add_argument("--merge-vertical-overlap", type=overlap_argument, default="-5px", metavar="NUMBERpx|NUMBER%", help="Minimum vertical overlap, e.g. 20px or 20%; use =-5px for negative gaps. Bare numbers use px (default: -5px).")
     visual.add_argument("--merge-remove-hyphen", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
                         help="Remove attached trailing hyphens when joining merged text (default: true).")
     visual.add_argument("--merge-dictionary-check", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
                         help="Require dictionary acceptance before removing a merge hyphen (default: true).")
+    visual.add_argument("--merge-auto-translate", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
+                        help="Save the GUI auto-translate-after-merge setting in visual JSON; pipeline translation follows stage selection (default: true).")
     visual.add_argument("--output", type=Path, help="MP4 output; with --regroup or --merge-existing, JSON output; with --mirror-back, existing destination JSON.")
     visual.add_argument("--regroup", action="store_true", help="Rebuild families in an existing visual JSON without OCR, translation or rendering.")
-    visual.add_argument("--mirror-back", action="store_true", help="Sync only the unique shared language's text from --input visual JSON into existing --output visual JSON; no inference.")
+    visual.add_argument("--mirror-back", action="store_true", help="Sync shared source text from --input visual JSON into existing --output visual JSON; authorizes replacement without prompting; no inference.")
     visual.add_argument("--mirror-attributes", action="store_true", help="With --mirror-back, also sync inclusion/review flags, layout and parent/child relationships.")
     visual.add_argument("--mirror-added-deleted-regions", action="store_true", help="With --mirror-back --mirror-attributes, also sync added/deleted regions. Otherwise mismatched region IDs abort mirror-back.")
-    visual.add_argument("--ocr-output", type=Path, help="Editable OCR tracks JSON; with --skip ocr, also accepts a translated visual JSON as a pivot source.")
+    visual.add_argument("--ocr-output", type=Path, help="Output path for editable OCR tracks JSON.")
     visual.add_argument("--translation-output", type=Path, help="Editable translated visual tracks JSON.")
     visual.add_argument("--translated-audio", type=Path, help="Optional AAC/M4A narration: replace the selected audio track during rendering.")
     visual.add_argument("--audio-stream", type=int, help="Original audio track to replace; default from narration report, otherwise 0.")
@@ -142,11 +144,19 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--translation-backend", help="Reuse a registered text translation adapter.")
     visual.add_argument("--translation-model-path", type=Path)
     visual.add_argument("--translation-backend-option", action="append", default=[], metavar="KEY=VALUE")
-    visual.add_argument("--translation-device", choices=["cpu", "cuda"], default="cpu")
+    visual.add_argument("--translation-device", choices=["cpu", "cuda"], default="cuda")
+    visual.add_argument("--render-threads", type=int, default=default_render_threads(),
+                        help="Independent video-chunk processes; 1 uses sequential rendering (default: 75%% of available logical CPUs, rounded down; minimum 1).")
     visual.add_argument("--batch-size", type=int, default=4)
     visual.add_argument("--font", metavar="NAME_OR_PATH", help="Configured font name or TrueType/OpenType file covering the target alphabet.")
     visual.add_argument("--text-background-sampling", choices=["single", "grouped"],
                         help="Sample overlapping text backgrounds together per frame (grouped) or independently (single); default: grouped.")
+    from .visual_motion import distance_percent
+    visual.add_argument("--render-text-motion", nargs="?", const=True, default=True,
+                        type=boolean_argument, metavar="true|false",
+                        help="Animate text positions and interpolate motion colors; false uses saved static positions and visibility (default: true).")
+    visual.add_argument("--text-motion-distance-percent", type=distance_percent,
+                        help="Motion matching text distance, 0–100%%; 0 uses exact strings after line-break normalization. Default: video-translation.text_motion_distance_percent (3%%).")
     visual.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
                         type=boolean_argument, metavar="true|false",
                         help="Skip unresolved OCR review blocks during translation and hide overlays with blocking review flags (default: false).")
@@ -199,7 +209,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     sync.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
     diarize = commands.add_parser("diarize", help="Add speaker numbers to an existing transcript using its original media.")
     diarize.add_argument("--input", type=Path, required=True, help="Completed source transcription JSON.")
-    diarize.add_argument("--output", type=Path, help="JSON/SRT output; default: <input-stem>.diarized.json")
+    diarize.add_argument("--output", type=Path, help="JSON/SRT output; default: <media-stem>.<language>.transcript.diarized.json")
     diarize.add_argument("--media", type=Path, help="Override the original media path stored in the transcript.")
     diarize.add_argument("--audio-stream", type=int, help="Override the source audio track stored in the transcript.")
     diarize.add_argument("--global-config", dest="config_path", type=Path)
@@ -218,13 +228,20 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     mux.add_argument("--audio", type=Path, required=True, help="Synthesized AAC/M4A narration.")
     mux.add_argument("--with-text", type=Path,
                      help="Render an existing translated visual JSON while replacing audio; no OCR or translation.")
+    mux.add_argument("--render-threads", type=int, default=default_render_threads(),
+                     help="Independent video-chunk processes for --with-text; 1 uses sequential rendering (default: 75%% of available logical CPUs; minimum 1).")
     mux.add_argument("--font", metavar="NAME_OR_PATH", help="Configured font name or file for --with-text; default from visual rendering configuration.")
     mux.add_argument("--text-background-sampling", choices=["single", "grouped"],
                      help="Background sampling for --with-text: single or grouped per frame (default: grouped).")
+    mux.add_argument("--render-text-motion", nargs="?", const=True, default=True,
+                     type=boolean_argument, metavar="true|false",
+                     help="With --with-text, animate text positions; false uses saved static positions and visibility (default: true).")
+    mux.add_argument("--text-motion-distance-percent", type=distance_percent,
+                     help="Motion matching text distance for --with-text, 0–100%%; default from video-translation config (3%%).")
     mux.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
                      type=boolean_argument, metavar="true|false",
                      help="With --with-text, hide overlays with unresolved blocking review flags (default: false).")
-    mux.add_argument("--output", type=Path, help="MP4 path; default: <audio-folder>/<video-stem>.<language>.mp4")
+    mux.add_argument("--output", type=Path, help="MP4 path; default: <audio-folder>/<video-stem>.<language>.video.mp4")
     mux.add_argument("--language", help="Narration language; default: synthesis report language, otherwise en.")
     mux.add_argument("--audio-stream", type=int,
                      help="Original zero-based audio track to replace and align to. "
@@ -244,7 +261,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     transcribe.add_argument("--global-config", dest="config_path", type=Path, help="Select the global application config.json (default: packaged config.json).")
     transcribe.add_argument("--input", type=Path, help="Input video or audio file.")
     transcribe.add_argument("--output", type=Path,
-                            help="JSON or SRT path; writes both siblings. Default: <input-folder>/<input-stem>_generated/<input-stem>.<language>.json")
+                            help="JSON or SRT path; writes both siblings. Default: <input-folder>/<input-stem>_generated/<input-stem>.<language>.transcript.json")
     transcribe.add_argument("--source-language", "--language", dest="language", default="auto",
                             help="Source language code or auto (default: auto); --language is a compatibility alias.")
     transcribe.add_argument("--device", choices=["cpu", "cuda"], default="cuda",
@@ -276,15 +293,15 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     translate.add_argument("--list-backends", action="store_true", help="List registered translation backends and exit.")
     translate.add_argument("--input", type=Path, help="JSON transcript produced by transcribe.")
     translate.add_argument("--output", type=Path,
-                           help="Output base, JSON or SRT path. Default: <input-folder>/<stem>.<target-language>.json")
+                           help="Output base, JSON or SRT path. Default: <input-folder>/<stem>.<target-language>.translation.json")
     translate.add_argument("--model-path", type=Path,
                            help="Local translation model directory (default from config.json).")
     translate.add_argument("--global-config", dest="config_path", type=Path, help="Select the global application config.json (default: packaged config.json).")
     translate.add_argument("--source-language", help="Optional assertion; otherwise read from the transcript.")
     translate.add_argument("--target-language",
                            help="Required output language code; no default or automatic target selection.")
-    translate.add_argument("--device", type=str.lower, default="cpu",
-                           help="Translation device: cpu (default) or cuda.")
+    translate.add_argument("--device", type=str.lower, default="cuda",
+                           help="Translation device: cuda (default) or cpu.")
     translate.add_argument("--batch-size", type=int, default=4)
     translate.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                            help="Reuse completed batches from a matching translation checkpoint (default: enabled).")
@@ -377,6 +394,11 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
                           type=boolean_argument, metavar="true|false",
                           help="Hide visual text awaiting review; inherits the translate-video-text default (false).")
+    pipeline.add_argument("--render-text-motion", nargs="?", const=True, default=True,
+                          type=boolean_argument, metavar="true|false",
+                          help="Animate rendered visual text; false uses saved static positions and visibility (default: true, inherited from translate-video-text).")
+    pipeline.add_argument("--text-motion-distance-percent", type=distance_percent,
+                          help="Visual motion matching text distance, 0–100%%; default from video-translation config (3%%).")
     pipeline.add_argument("--skip", action="append", default=[],
                           choices=["validate-config", "transcribe", "translate", "prevent-sync-problems", "prepare-speech", "synthesize", "translate-video-text", "mux"], metavar="STAGE",
                           help="Skip a pipeline stage; repeat for multiple stages. "
@@ -410,7 +432,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                           help="Device for all inference stages unless a stage-specific device is given.")
     pipeline.add_argument("--transcription-device", choices=["cpu", "cuda"], default="cuda",
                           help="Override --device for transcription (stage default: cuda).")
-    pipeline.add_argument("--translation-device", choices=["cpu", "cuda"], default="cpu")
+    pipeline.add_argument("--translation-device", choices=["cpu", "cuda"], default="cuda")
+    pipeline.add_argument("--render-threads", type=int, default=default_render_threads(),
+                          help="Independent visual video-chunk processes; 1 uses sequential rendering (default: inherited from translate-video-text; 75%% of available logical CPUs).")
     pipeline.add_argument("--synthesis-device", choices=["cpu", "cuda"], default="cuda",
                           help="Synthesis device (default: cuda).")
     pipeline.add_argument("--compute-type", default="auto")
@@ -454,6 +478,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
 
 @warning_stage('transcribe', enabled=lambda args: args.command == 'transcribe')
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if hasattr(args, "render_threads"):
+        from .render_threads import render_thread_count
+        render_thread_count(args.render_threads)
     if args.command == "mirror-config":
         from .config_mirror import run_mirror_config
         return run_mirror_config(args)

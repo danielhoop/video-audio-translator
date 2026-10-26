@@ -25,7 +25,6 @@ class SentenceTranslator:
             raise ValueError("Enter a source sentence before translating.")
         setup = copy.copy(defaults)
         recorded = document.get("processing", {})
-        setup.device = recorded.get("device", setup.device)
         if isinstance(recorded.get("models"), list):
             recorded = next((model for model in recorded["models"] if model.get("source_language") == source
                              and model.get("target_language") == target), {})
@@ -34,9 +33,8 @@ class SentenceTranslator:
         setup.resolved_model = model_config("translate", setup.config_path, source, target, backend=setup.backend)
         model = setup.resolved_model
         setup.model_path = Path(recorded.get("model_path") or setup.model_path or model["directory"]).expanduser().resolve()
-        setup.device = recorded.get("device", setup.device)
-        if setup.device not in ("cpu", "cuda"):
-            raise ValueError("The recorded translation device must be cpu or cuda.")
+        # Review translation uses CPU independently of CLI or recorded defaults.
+        setup.device = "cpu"
         adapter = backend_class("translate", setup.backend, setup.config_path, model=model)
         raw_options = recorded.get("backend_options")
         options = parse_options([f"{key}={json.dumps(value)}" for key, value in raw_options.items()]

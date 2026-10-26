@@ -38,7 +38,7 @@ class MergeCliTests(unittest.TestCase):
         before = copy.deepcopy(self.document)
         merged = auto_merge_document(self.document, args)
         self.assertEqual(self.document, before)
-        self.assertEqual([t['id'] for t in merged['tracks'] if t.get('merged_from')], ['m-00000', 'm-00001'])
+        self.assertEqual([t['id'] for t in merged['tracks'] if t.get('merged_from')], ['m-00001', 'm-00002'])
         self.assertTrue(all(t['merge_hidden'] for t in merged['tracks'][:4]))
         self.assertEqual(auto_merge_document(merged, args)['tracks'], merged['tracks'])
 
@@ -83,15 +83,39 @@ class MergeCliTests(unittest.TestCase):
         self.assertFalse(result['processing']['visual_review']['merge_text']['remove_hyphen'])
         self.assertEqual(json.loads(self.path.read_text(encoding='utf-8')), self.document)
 
+    def test_ocr_auto_merge_flag(self):
+        self.assertTrue(self.args().auto_merge)
+        self.assertTrue(self.args('--ocr-auto-merge').auto_merge)
+        self.assertTrue(self.args('--ocr-auto-merge', 'true').auto_merge)
+        args = self.args('--ocr-auto-merge', 'false')
+        self.assertFalse(args.auto_merge)
+        self.assertEqual(auto_merge_document(self.document, args)['tracks'], self.document['tracks'])
+
+    def test_gui_auto_translate_setting_is_saved_even_when_merging_disabled(self):
+        args = self.args('--ocr-auto-merge', 'false', '--merge-auto-translate', 'false')
+        result = auto_merge_document(self.document, args)
+        self.assertFalse(result['processing']['visual_review']['auto_translate_after_merge'])
+        self.assertTrue(self.args().merge_auto_translate)
+
+    def test_overlap_units_are_embedded_in_values(self):
+        overlap, _ = merge_parameters(self.args('--merge-horizontal-overlap', '20%',
+                                                '--merge-vertical-overlap=-5.4px'))
+        self.assertEqual(overlap['horizontal'], {'value': 20, 'unit': '%'})
+        self.assertEqual(overlap['vertical'], {'value': -5.4, 'unit': 'px'})
+        for invalid in ('nan', 'inf', '20em', 'px', '20%%'):
+            with self.subTest(value=invalid), self.assertRaises(SystemExit):
+                self.args('--merge-horizontal-overlap', invalid)
+        with self.assertRaises(SystemExit):
+            self.args('--merge-horizontal-unit', '%')
+
     def test_disable_and_invalid_thresholds(self):
         self.assertEqual(auto_merge_document(self.document, self.args('--auto-merge', 'false'))['tracks'], self.document['tracks'])
-        with self.assertRaisesRegex(ValueError, 'finite'):
+        with self.assertRaises(SystemExit):
             merge_parameters(self.args('--merge-horizontal-overlap', 'nan'))
 
     def test_configured_merge_options_are_applied(self):
         config = read_config()
-        config['defaults']['translate-video-text'].update({'merge-horizontal-overlap': 12.5,
-                                                           'merge-horizontal-unit': '%', 'auto-merge': False})
+        config['defaults']['translate-video-text'].update({'merge-horizontal-overlap': '12.5%', 'ocr-auto-merge': False})
         path = self.root / 'config.json'
         path.write_text(json.dumps(config), encoding='utf-8')
         args = build_parser(path).parse_args(['translate-visual-text', '--merge-existing', str(self.path)])

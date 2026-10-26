@@ -3,14 +3,13 @@
 import copy
 from pathlib import Path
 
-from .visual_review_settings import validate_merge_overlap, validate_merge_text
+from .visual_review_settings import validate_merge_overlap, validate_merge_text, overlap_argument
 
 
 def merge_parameters(args):
-    overlap = validate_merge_overlap({axis: {
-        'value': getattr(args, f'merge_{axis}_overlap', default),
-        'unit': getattr(args, f'merge_{axis}_unit', 'px')}
-        for axis, default in (('horizontal', 20.0), ('vertical', -5.0))})
+    overlap = validate_merge_overlap({axis: overlap_argument(
+        getattr(args, f'merge_{axis}_overlap', default))
+        for axis, default in (('horizontal', '20px'), ('vertical', '-5px'))})
     text = validate_merge_text({
         'remove_hyphen': getattr(args, 'merge_remove_hyphen', True),
         'dictionary_check_after_removal': getattr(args, 'merge_dictionary_check', True)})
@@ -29,6 +28,7 @@ def auto_merge_document(document, args):
     result = copy.deepcopy(apply_review_defaults(document, read_config(getattr(args, 'config_path', None))))
     review = result.setdefault('processing', {}).setdefault('visual_review', {})
     review.update(auto_merge=getattr(args, 'auto_merge', True), merge_overlap=overlap, merge_text=text)
+    review['auto_translate_after_merge'] = getattr(args, 'merge_auto_translate', True)
     if not review['auto_merge']:
         return result
     # Full chronological scope, unaffected by table filters or saved selections.

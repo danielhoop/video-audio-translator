@@ -80,7 +80,7 @@ class MuxLanguageMediaTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 run_mux(args)
             self.assertEqual(args.language, "ru")
-            self.assertTrue(args.result_video.name.endswith(".ru.mp4"))
+            self.assertTrue(args.result_video.name.startswith("source.ru.video"))
             with av.open(str(args.result_video)) as result:
                 self.assertEqual(len(result.streams.audio), 2)
                 self.assertEqual(result.streams.audio[1].metadata["language"], "rus")
@@ -108,7 +108,7 @@ class MuxOverwriteSafetyTests(unittest.TestCase):
         for explicit in (False, True):
             for overwrite in (None, False):
                 with self.subTest(explicit=explicit, overwrite=overwrite):
-                    output = self.root / ("explicit.mp4" if explicit else self.video.stem + ".ru.mp4")
+                    output = self.root / ("explicit.mp4" if explicit else self.video.stem + ".ru.video.mp4")
                     output.write_bytes(b"existing output")
                     args = self.args(*(["--output", str(output)] if explicit else []))
                     args.overwrite = overwrite
@@ -124,7 +124,7 @@ class MuxOverwriteSafetyTests(unittest.TestCase):
     def test_declining_interactive_overwrite_preserves_both_output_forms(self):
         from video_audio_translator.output import OperationCancelled
         for explicit in (False, True):
-            output = self.root / ("explicit.mp4" if explicit else self.video.stem + ".ru.mp4")
+            output = self.root / ("explicit.mp4" if explicit else self.video.stem + ".ru.video.mp4")
             output.write_bytes(b"existing output")
             args = self.args(*(["--output", str(output)] if explicit else []))
             with patch("video_audio_translator.dependencies.interactive", return_value=True), \
@@ -139,7 +139,7 @@ class MuxOverwriteSafetyTests(unittest.TestCase):
     def test_cli_entry_point_preserves_existing_output_with_omitted_overwrite(self):
         from video_audio_translator.cli import main
         for explicit in (False, True):
-            output = self.root / ("explicit.mp4" if explicit else self.video.stem + ".ru.mp4")
+            output = self.root / ("explicit.mp4" if explicit else self.video.stem + ".ru.video.mp4")
             output.write_bytes(b"existing output")
             invocation = ["mux", "--input=" + str(self.video), "--audio=" + str(self.audio),
                           "--audio-stream=0", "--pause-on-error=never"]

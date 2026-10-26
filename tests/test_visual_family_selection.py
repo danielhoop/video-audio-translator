@@ -372,6 +372,7 @@ class FamilySelectionWindowTests(unittest.TestCase):
                 browser.context_menu(SimpleNamespace(y=0, x_root=0, y_root=0))
             self.assertEqual(browser.frame_menu.entrycget("Set as parent within family", "state"), promote)
             self.assertEqual(browser.frame_menu.entrycget("Release all children", "state"), release)
+            self.assertEqual(browser.frame_menu.entrycget("Jump to parent", "state"), promote)
             self.assertEqual(browser.frame_menu.entrycget("Select children for parent", "state"), "normal")
 
     def test_release_menu_uses_entire_selection_even_when_focused_frame_is_a_parent(self):

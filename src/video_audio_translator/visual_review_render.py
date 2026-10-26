@@ -28,6 +28,51 @@ def preview_tracks(document, language=None):
     return tracks
 
 
+def frame_selection(image, box, dimensions):
+    """Match the merge preview's purple outline and fixed four-pixel stroke."""
+    from PIL import ImageDraw
+    result = image.copy()
+    scaled = [value * (image.width / dimensions[0] if index % 2 == 0 else image.height / dimensions[1])
+              for index, value in enumerate(box)]
+    ImageDraw.Draw(result).rectangle(scaled, outline="#a020f0", width=4)
+    return result
+
+
+def frame_selected_track(image, document, identifier, timestamp):
+    from .visual_motion import TextMotion
+    from .visual_timeline import display_spans
+    track = next((track for track in document["tracks"] if track["id"] == identifier), None)
+    if track is None or timestamp is None:
+        return image
+    motion = TextMotion(document)
+    track = motion.timeline(track)
+    if not any(start <= timestamp < end for start, end in display_spans(track, include_hidden=True)):
+        return image
+    track = motion.move(track, timestamp)
+    return frame_selection(image, track["bbox"], (document["source"]["width"], document["source"]["height"]))
+
+
+def labelled_patch(patch, layout, identifier, font_path, dimensions):
+    """Add a small footer before arranging boxes, without changing cached patches."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    size = max(9, min(27, round(layout["font_size"] * 0.45)))
+    font = ImageFont.truetype(font_path, size)
+    while size > 1 and font.getlength(identifier) > max(1, patch.width - 6):
+        size -= 1
+        font = ImageFont.truetype(font_path, size)
+    bounds = font.getbbox(identifier)
+    footer = max(1, bounds[3] - bounds[1]) + 6
+    enlarged = Image.new("RGB", (patch.width, patch.height + footer), tuple(layout["background"]))
+    enlarged.paste(patch, (0, 0))
+    draw = ImageDraw.Draw(enlarged)
+    draw.text((max(0, patch.width - 3 - bounds[2]), patch.height + 3 - bounds[1]),
+              identifier, font=font, fill=tuple(layout["foreground"]))
+    x0, y0, x1, y1 = layout["bbox"]
+    overflow = max(0, y1 + footer - dimensions[1])
+    return enlarged, dict(layout, bbox=[x0, y0 - overflow, x1, y1 + footer - overflow])
+
+
 class FinalTextPreview:
     """Render one frame at a time, replacing queued work with the latest request."""
 
@@ -51,23 +96,27 @@ class FinalTextPreview:
         self.generation += 1
         self.pending = None
 
-    def request(self, image, document, frame_name, timestamp, callback, *, language=None):
+    def request(self, image, document, frame_name, timestamp, callback, *, language=None, labelled=False,
+                selected_id=None):
         self.invalidate()
         # Session edits replace these values; keep a detached top-level snapshot
         # so the worker never reads the session's changing track list.
         tracks = preview_tracks(document, language)
         dimensions = (document["source"]["width"], document["source"]["height"])
         settings = dict(self.settings)
+        settings["preview_labelled"] = labelled
+        settings["preview_selected_id"] = selected_id
         from .visual_review_settings import target_font
         settings["font"] = target_font(document) or settings["font"]
-        self.pending = (self.generation, image, tracks, dimensions, settings, frame_name, timestamp, callback)
+        motion_document = dict(document, tracks=[dict(track) for track in document["tracks"]])
+        self.pending = (self.generation, image, tracks, dimensions, settings, frame_name, timestamp, motion_document, callback)
         if self.future is None:
             self._start()
 
     def _start(self):
         request, self.pending = self.pending, None
         self.active = request
-        self.future = self.executor.submit(self._render, *request[1:-1])
+        self.future = self.executor.submit(self._render_request, *request[1:-1])
         self.poll = self.window.after(40, self._poll)
 
     def _poll(self):
@@ -86,6 +135,31 @@ class FinalTextPreview:
         if self.pending is not None:
             self._start()
 
+    def _render_request(self, image, tracks, dimensions, settings, frame_name, timestamp, document):
+        if timestamp is not None:
+            import math
+            from pathlib import Path
+            from fractions import Fraction
+            from .visual_motion import TextMotion
+            from .visual_render import track_render_reason
+            from .visual_timeline import display_spans
+            motion = TextMotion(document, settings.get("text_motion_distance_percent", 3.0))
+            tracks = [motion.timeline(track) for track in tracks]
+            media = document.get("source", {}).get("path")
+            if media and Path(media).is_file():
+                from .motion_colors import prepare_motion_colors
+                eligible = {track["id"]: track for track in tracks if not track_render_reason(track)}
+                intervals = [(start, end, identifier) for identifier, track in eligible.items()
+                             for start, end in display_spans(track)]
+                window = [(max(start, timestamp), min(end, math.nextafter(timestamp, math.inf)), identifier)
+                          for start, end, identifier in intervals if start <= timestamp < end]
+                colors, _ = prepare_motion_colors(
+                    Path(media), Fraction(str(document["source"]["time_origin"])), motion, eligible, window, settings,
+                    sampling_tracks=eligible, sampling_intervals=intervals)
+                settings = dict(settings, preview_motion_styles=colors.styles_at(timestamp, eligible, settings))
+            tracks = [motion.move(track, timestamp) for track in tracks]
+        return self._render(image, tracks, dimensions, settings, frame_name, timestamp)
+
     def _render(self, image, tracks, dimensions, settings, frame_name, timestamp):
         from .visual_render import resolve_font, make_patch, track_render_reason, check_patch_overlap, frame_sampled_tracks
         from .visual_review import frame_references
@@ -98,27 +172,49 @@ class FinalTextPreview:
         active_tracks = [track for track in tracks if not track_render_reason(track) and (
             active_at(track, timestamp) if timestamp is not None else
             frame_name in frame_references(track))]
-        sampled_tracks = frame_sampled_tracks(active_tracks, image, dimensions, settings)
+        sampled_tracks = frame_sampled_tracks(active_tracks, image, dimensions, settings,
+                                              style_overrides=settings.get("preview_motion_styles"))
         for original in active_tracks:
             track = sampled_tracks[original["id"]]
+            dx, dy = track.get("_motion_offset", (0, 0))
+            patch_track = track
+            if dx or dy:
+                box = track["bbox"]
+                patch_track = dict(track, bbox=[box[0]-dx, box[1]-dy, box[2]-dx, box[3]-dy])
             keys = ("id", "translated_text", "bbox", "rotation", "line_count", "style")
-            key = json.dumps([dimensions, font, settings, {k: track.get(k) for k in keys}], sort_keys=True)
+            patch_settings = {key: value for key, value in settings.items() if not key.startswith("preview_")}
+            key = json.dumps([dimensions, font, patch_settings, {k: patch_track.get(k) for k in keys}], sort_keys=True)
             try:
                 if key not in self.cache:
-                    self.cache[key] = make_patch(track, dimensions, font, settings)
+                    self.cache[key] = make_patch(patch_track, dimensions, font, settings)
                     cached_patch = self.cache[key][0]
                     self.cache_bytes += cached_patch.width * cached_patch.height * 3
                 patch, _, layout = self.cache[key]
+                if dx or dy:
+                    from .visual_motion import shifted_layout
+                    layout = shifted_layout(layout, dx, dy)
                 self.cache.move_to_end(key)
                 while len(self.cache) > 64 or self.cache_bytes > 32 * 1024 * 1024:
                     old_patch = self.cache.popitem(last=False)[1][0]
                     self.cache_bytes -= old_patch.width * old_patch.height * 3
                 check_patch_overlap(track, layout, tracks, timestamp=timestamp)
+                if settings.get("preview_labelled"):
+                    patch, layout = labelled_patch(patch, layout, track["id"], font, dimensions)
                 prepared.append({"id": track["id"], "patch": patch, "layout": layout})
             except ValueError as error:
                 skipped.append(f"{track['id']}: {error}")
         from .visual_overlap import compose_patches
         result, diagnostics = compose_patches(image, prepared, dimensions, settings["minimum_font_size"])
+        selected = next((placement for placement in diagnostics["placements"]
+                         if placement["id"] == settings.get("preview_selected_id")), None)
+        if selected is not None:
+            result = frame_selection(result, selected["bbox"], dimensions)
+        elif settings.get("preview_selected_id") and timestamp is not None:
+            from .visual_timeline import display_spans
+            selected_track = next((track for track in tracks if track["id"] == settings["preview_selected_id"]), None)
+            if selected_track and any(start <= timestamp < end for start, end in
+                                      display_spans(selected_track, include_hidden=True)):
+                result = frame_selection(result, selected_track["bbox"], dimensions)
         fallbacks = [item["id"] for item in diagnostics["placements"] if item["fallback_reason"]]
         layout_note = (" · Original positions retained: " + ", ".join(fallbacks) if fallbacks else "")
         if diagnostics["remaining_overlaps"]:

@@ -3,6 +3,17 @@
 from .visual_profiling import measured
 
 
+def frames_showing_element(document, frames, identifier, *, motion_threshold=3.0):
+    """Visible occurrences of this exact element, including unobserved samples."""
+    from .visual_motion import TextMotion
+    from .visual_timeline import active_at
+    track = next((track for track in document["tracks"] if track["id"] == identifier), None)
+    if track is None or not track.get("enabled", True) or track.get("merge_hidden") or track.get("copy_backup"):
+        return set()
+    track = TextMotion(document, motion_threshold).timeline(track)
+    return {frame["name"] for frame in frames if active_at(track, frame["timestamp"])}
+
+
 def review_frame_mode(document):
     """Older documents retain disk-first review behavior."""
     return document.get("processing", {}).get("ocr_save_review_frames", "all")

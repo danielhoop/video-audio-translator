@@ -111,4 +111,5 @@ def suggestions(inventory, role, selection, *, anchor=None, language=""):
             value += 30
         return -value, str(item.path).casefold()
 
-    return sorted((item for item in inventory.candidates if item.kind in kinds.get(role, set())), key=score)
+    return sorted((item for item in inventory.candidates if item.kind in kinds.get(role, set())
+                   and (role != "visual-or-media" or item.kind != "media" or item.path.suffix.lower() in VIDEO)), key=score)

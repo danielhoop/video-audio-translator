@@ -15,13 +15,13 @@ REVIEW_KEYS = frozenset({
 def merge_cli_values(review):
     values = {}
     if 'auto_merge' in review:
-        values['auto-merge'] = review['auto_merge']
+        values['ocr-auto-merge'] = review['auto_merge']
+    if 'auto_translate_after_merge' in review:
+        values['merge-auto-translate'] = review['auto_translate_after_merge']
     for axis, settings in review.get('merge_overlap', {}).items():
         if axis in ('horizontal', 'vertical'):
             if 'value' in settings:
-                values[f'merge-{axis}-overlap'] = settings['value']
-            if 'unit' in settings:
-                values[f'merge-{axis}-unit'] = settings['unit']
+                values[f'merge-{axis}-overlap'] = f"{settings['value']:g}{settings.get('unit', 'px')}"
     for key, option in (('remove_hyphen', 'merge-remove-hyphen'),
                         ('dictionary_check_after_removal', 'merge-dictionary-check')):
         if key in review.get('merge_text', {}):
@@ -33,13 +33,15 @@ def merge_cli_values(review):
 
 def review_from_cli(values):
     review = {}
-    if 'auto-merge' in values:
-        review['auto_merge'] = values['auto-merge']
+    if 'ocr-auto-merge' in values or 'auto-merge' in values:
+        review['auto_merge'] = values.get('ocr-auto-merge', values.get('auto-merge'))
+    if 'merge-auto-translate' in values:
+        review['auto_translate_after_merge'] = values['merge-auto-translate']
     for axis in ('horizontal', 'vertical'):
-        for suffix, key in (('overlap', 'value'), ('unit', 'unit')):
-            option = f'merge-{axis}-{suffix}'
-            if option in values:
-                review.setdefault('merge_overlap', {}).setdefault(axis, {})[key] = values[option]
+        option = f'merge-{axis}-overlap'
+        if option in values:
+            from .visual_review_settings import overlap_argument
+            review.setdefault('merge_overlap', {})[axis] = overlap_argument(values[option])
     for option, key in (('merge-remove-hyphen', 'remove_hyphen'),
                         ('merge-dictionary-check', 'dictionary_check_after_removal')):
         if option in values:

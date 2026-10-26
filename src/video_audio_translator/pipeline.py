@@ -123,6 +123,11 @@ def run_pipeline(args, parser) -> int:
         visual.translated_audio = None  # Narration is added by the final mux stage.
         visual.audio_stream = None
         visual.hide_text_for_review = args.hide_text_for_review
+        visual.render_threads = getattr(args, "render_threads", None)
+        if run_override("render-text-motion"):
+            visual.render_text_motion = args.render_text_motion
+        if getattr(args, "text_motion_distance_percent", None) is not None:
+            visual.text_motion_distance_percent = args.text_motion_distance_percent
         if args.device is not None or run_override("translation-device"):
             visual.translation_device = args.translation_device
         for key in ("range_from", "range_to", "sequence_length"):
@@ -149,17 +154,17 @@ def run_pipeline(args, parser) -> int:
             prefix = input_path.stem + "."
             if not candidate.name.startswith(prefix):
                 continue
-            tag = candidate.stem.rsplit(".", 1)[-1]
-            if tag != "auto" and not (tag.isalpha() and 2 <= len(tag) <= 3):
-                continue
             try:
                 document = load_transcript(candidate)
-                if "original_transcription" in document:
+                tag = document["language"]
+                if ("original_transcription" in document
+                        or (document.get("processing") or {}).get("task") == "translate"):
                     continue
                 metadata = document.get("source") or {}
                 expected = default_transcription_output(input_path, tag, requested_source(
                     args, input_path, metadata.get("media_duration_seconds")))
-                if candidate.name != expected.name or (source != "auto" and document["language"] != source):
+                legacy = f"{range_stem(input_path.stem, requested_source(args, input_path, metadata.get('media_duration_seconds')))}.{tag}.json"
+                if candidate.name not in {expected.name, legacy} or (source != "auto" and document["language"] != source):
                     continue
                 original = metadata.get("path")
                 if (original and Path(original).expanduser().resolve() == input_path
@@ -399,7 +404,7 @@ def run_pipeline(args, parser) -> int:
         # Explicit existing M4A needs no synthesis model/voice configuration.
         return synthesis_paths(translation.output, args.speech_output,
                                synthesis_config["name"] if synthesis_config else "unused",
-                               voice or "unused", args.max_segments is not None, speech_source())[0]
+                               voice or "unused", args.max_segments is not None, speech_source(), target)[0]
 
     def speech_source():
         from .time_range import segment_preview
@@ -451,8 +456,14 @@ def run_pipeline(args, parser) -> int:
         mux.default_output = args.video_output is None
         mux.original_video_path = input_path
         mux.language = target
+        if run_override("render-threads"):
+            mux.render_threads = args.render_threads
         if run_override("hide-text-for-review"):
             mux.hide_text_for_review = args.hide_text_for_review
+        if run_override("render-text-motion"):
+            mux.render_text_motion = args.render_text_motion
+        if getattr(args, "text_motion_distance_percent", None) is not None:
+            mux.text_motion_distance_percent = args.text_motion_distance_percent
         for key in ("range_from", "range_to", "sequence_length"):
             setattr(mux, key, getattr(args, key))
         # With no override, mux recovers the track from the synthesis JSON,
@@ -485,7 +496,7 @@ def run_pipeline(args, parser) -> int:
             raise ValueError("Speech preparation must not replace the pronunciation map.")
     if "synthesize" in enabled and (names_known or args.speech_output is not None):
         narration_paths = synthesis_paths(translation.output, args.speech_output,
-                                         synthesis_config["name"], voice, args.max_segments is not None, speech_source())
+                                         synthesis_config["name"], voice, args.max_segments is not None, speech_source(), target)
         synthesis.overwrite = check_outputs(narration_paths, translation.output,
                                            (args.synthesis_model_path or Path(synthesis_config["directory"])).expanduser().resolve(),
                                            synthesis.overwrite)
@@ -542,7 +553,7 @@ def run_pipeline(args, parser) -> int:
             synthesis.input = translation.output
             synthesis.output = synthesis_paths(translation.output, args.speech_output,
                                                synthesis_config["name"], voice,
-                                               args.max_segments is not None, speech_source())[0]
+                                               args.max_segments is not None, speech_source(), target)[0]
             if uses_prepared:
                 require_prepared()
             elif "translate" not in enabled:

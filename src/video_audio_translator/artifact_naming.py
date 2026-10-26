@@ -9,6 +9,43 @@ from .time_range import has_range, requested_range, selected_range, range_metada
 _RANGE = re.compile(r"\.\d+(?:,\d{1,3})?-\d+(?:,\d{1,3})?(?=\.|$)")
 
 
+def artifact_stem(stem, language, kind, source=None):
+    """Language first, artifact purpose second, optional selected range last."""
+    return f"{stem}.{language}.{kind}{range_suffix(source)}"
+
+
+def transcript_basename(stem, language=None, source=None):
+    """Strip generated labels, accepting current and legacy transcript names.
+
+    Only inspect the tail after the recorded media stem so dots and range-like
+    text in original filenames remain intact. Preserve custom input basenames.
+    """
+    original = Path((source or {}).get("path") or "").stem
+    prefix = original if original and (stem == original or stem.startswith(original + ".")) else ""
+    tail = stem[len(prefix):]
+    tail = _RANGE.sub("", tail)
+    tail = re.sub(r"\.(transcript|translation|translated)$", "", tail)
+    if language:
+        tail = re.sub(r"\." + re.escape(language) + r"$", "", tail, flags=re.IGNORECASE)
+    else:
+        tail = re.sub(r"\.([a-zA-Z]{2,3}(?:-[a-zA-Z]{2,8})?)$", "", tail)
+    return prefix + tail
+
+
+def derived_stem(stem, kind, source=None, language=None):
+    """Change a transcript purpose while retaining its language."""
+    original = Path((source or {}).get("path") or "").stem
+    prefix = original if original and stem.startswith(original + ".") else ""
+    tail = stem[len(prefix):]
+    previous_range = _RANGE.search(tail)
+    suffix = range_suffix(source) if source is not None else (previous_range.group() if previous_range else "")
+    if language:
+        return f"{transcript_basename(stem, language, source)}.{language}.{kind}{suffix}"
+    tail = _RANGE.sub("", tail)
+    tail = re.sub(r"\.(transcript|translation|translated)$", "", tail)
+    return prefix + tail + "." + kind + suffix
+
+
 def seconds_label(seconds):
     value = round(float(seconds), 3)
     return str(int(value)) if value.is_integer() else f"{value:.3f}".replace(".", ",")

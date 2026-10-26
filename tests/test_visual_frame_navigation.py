@@ -10,6 +10,30 @@ from video_audio_translator.visual_review import ReviewWindow
 
 
 class FrameNavigationTests(unittest.TestCase):
+    def test_jump_to_parent_keeps_filters_when_visible_and_clears_blocking_scopes(self):
+        self.owner.open_frames()
+        browser = self.owner._frame_browser
+        before = self.path.read_bytes()
+        browser.search.set('sample-')
+        browser.refresh()
+        browser.tree.selection_set('sample-000001.jpg')
+        browser.tree.focus('sample-000001.jpg')
+        index = browser.frame_menu.index('Release all children')
+        self.assertEqual(browser.frame_menu.entrycget(index + 1, 'label'), 'Jump to parent')
+        browser.frame_menu.invoke(index + 1)
+        self.assertEqual(browser.tree.focus(), 'sample-000002.jpg')
+        self.assertEqual(browser.tree.selection(), ('sample-000002.jpg',))
+        self.assertEqual(browser.search.get(), 'sample-')
+        browser.search.set('sample-000001')
+        browser.refresh()
+        self.assertFalse(browser.tree.exists('sample-000002.jpg'))
+        self.assertEqual(browser.tree.focus(), 'sample-000001.jpg')
+        browser.frame_menu.invoke(index + 1)
+        self.assertEqual(browser.search.get(), '')
+        self.assertEqual(browser.tree.focus(), 'sample-000002.jpg')
+        self.assertEqual(browser.tree.selection(), ('sample-000002.jpg',))
+        self.assertEqual(self.path.read_bytes(), before)
+
     def setUp(self):
         import tkinter as tk
         self.root = tk.Tk()

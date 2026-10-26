@@ -3,7 +3,6 @@
 import math
 import re
 import unicodedata
-from collections import Counter
 
 
 DEFAULTS = {
@@ -11,6 +10,8 @@ DEFAULTS = {
     "probe_interval": 0.1, "probe_width": 480, "scene_threshold": 0.22,
     "change_threshold": 0.035, "region_change_threshold": 0.16,
     "force_ocr_seconds": 5.0, "background_offset": 0.12,
+    # Retained for compatibility with existing configs; median sampling ignores
+    # these former patch-size and consistency-check settings.
     "background_patch": 0.12, "color_bin_size": 24, "color_tolerance": 40,
     "minimum_dominance": 0.65, "foreground_palette": ["#ffffff", "#111111"],
     "minimum_contrast": 4.5, "padding": 0.10, "minimum_font_size": 10,
@@ -24,6 +25,7 @@ DEFAULTS = {
     "similar_frame_count_percent": 20.0,
     "family_builder": "dynamic",
     "text_background_sampling": "grouped",
+    "text_motion_distance_percent": 3.0,
 }
 
 
@@ -62,6 +64,8 @@ def settings_from_config(config, *, ocr_review_confidence=None):
             raise ValueError(f"video-translation.{key} must be in [0, 1].")
     if settings["color_bin_size"] > 256 or settings["crf"] > 51:
         raise ValueError("color_bin_size must be <=256 and crf <=51.")
+    from .visual_motion import distance_percent
+    distance_percent(settings["text_motion_distance_percent"])
     if (settings["similar_frame_position_percent"] > 100 or settings["similar_frame_count_percent"] > 100
             or settings["similar_frame_minimum_frames"] != int(settings["similar_frame_minimum_frames"])
             or settings["similar_frame_parent_position"] != int(settings["similar_frame_parent_position"])):
@@ -255,60 +259,43 @@ def readable_colors(background, palette, minimum):
 
 
 def estimate_background(image, polygon, settings, *, pixels=None, polygons=None):
-    """Sample corners and border midpoints outside, then inside if inconsistent."""
+    """Pool eight 3x3 border patches per polygon and take their RGB median."""
     import numpy as np
 
-    if pixels is None:
-        pixels = np.asarray(image.convert("RGB"))
-    regions = []
+    if image.width <= 0 or image.height <= 0:
+        raise ValueError("Cannot sample background from an empty image.")
+    # Rendering already provides RGB pictures. Crop just the tiny patches rather
+    # than copying the entire frame into an array to read 72 pixels per region.
+    rgb = (image if image.mode == "RGB" else image.convert("RGB")) if pixels is None else None
+    patch_width, patch_height = min(3, image.width), min(3, image.height)
+    samples = []
     for region in polygons if polygons is not None else [polygon]:
         points = np.array(region, dtype=float)
         center = points.mean(axis=0)
         height = max(1, (np.linalg.norm(points[3]-points[0]) + np.linalg.norm(points[2]-points[1]))/2)
         offset = max(2, height * settings["background_offset"])
-        radius = max(1, round(height * settings["background_patch"] / 2))
-        regions.append((points, center, offset, radius))
-
-    def patches(direction):
-        results = []
-        for points, center, offset, radius in regions:
-            midpoints = (points + np.roll(points, -1, axis=0)) / 2
-            for point in np.concatenate((points, midpoints)):
-                vector = point - center
-                vector /= max(1, np.linalg.norm(vector))
-                # Offset sampling patches away from the text boundary.
-                x, y = np.rint(point + direction * vector * (offset + radius)).astype(int)
-                x0, x1 = max(0, x-radius), min(image.width, x+radius+1)
-                y0, y1 = max(0, y-radius), min(image.height, y+radius+1)
-                if x0 >= x1 or y0 >= y1:
-                    continue
-                patch = pixels[y0:y1, x0:x1].reshape(-1, 3)
-                patch = patch[np.linspace(0, len(patch)-1, min(25, len(patch)), dtype=int)]
-                bins = patch.astype(int) // settings["color_bin_size"]
-                dominant = Counter(map(tuple, bins)).most_common(1)[0][0]
-                selected = patch[np.all(bins == dominant, axis=1)]
-                results.append((np.median(selected, axis=0), len(selected)/len(patch)))
-        return results
-
-    def summarize(results):
-        if not results:
-            return [0, 0, 0], False, 0.0
-        colors = np.array([r[0] for r in results])
-        color = np.median(colors, axis=0)
-        spread = float(np.max(np.linalg.norm(colors-color, axis=1)))
-        valid = (len(results) >= 3 and spread <= settings["color_tolerance"]
-                 and min(r[1] for r in results) >= settings["minimum_dominance"])
-        return [int(v) for v in color], valid, spread
-
-    color, flat, spread = summarize(patches(1))
-    method = "outside-border"
-    if not flat:
-        color, flat, spread = summarize(patches(-1))
-        method = "inside-fallback"
+        midpoints = (points + np.roll(points, -1, axis=0)) / 2
+        for point in np.concatenate((points, midpoints)):
+            vector = point - center
+            vector /= max(1, np.linalg.norm(vector))
+            x, y = np.rint(point + vector * (offset + 1)).astype(int)
+            # Translate the whole patch into the picture, preserving all nine
+            # samples at edges instead of clipping or dropping a position.
+            x0 = min(max(0, x-1), image.width-patch_width)
+            y0 = min(max(0, y-1), image.height-patch_height)
+            x1, y1 = x0+patch_width, y0+patch_height
+            if pixels is None:
+                patch = np.asarray(rgb.crop((x0, y0, x1, y1)))
+            else:
+                patch = pixels[y0:y1, x0:x1]
+            samples.append(patch.reshape(-1, 3))
+    if not samples:
+        raise ValueError("Background sampling needs at least one polygon.")
+    color = np.median(np.concatenate(samples), axis=0).astype(int).tolist()
     palette = [tuple(bytes.fromhex(v[1:])) for v in settings["foreground_palette"]]
     color, foreground, ratio, fallback = readable_colors(color, palette, settings["minimum_contrast"])
-    return {"background": color, "foreground": foreground, "flat": flat,
-            "method": method, "spread": spread, "contrast": ratio, "color_fallback": fallback}
+    return {"background": color, "foreground": foreground, "method": "outside-border-median-3x3",
+            "contrast": ratio, "color_fallback": fallback}
 
 
 def rotation(polygon):

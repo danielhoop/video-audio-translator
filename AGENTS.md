@@ -33,7 +33,8 @@
   and word timestamps are defaults. Explicit --source-language de selects German.
   Transcribe and run use --source-language as the primary flag; --language remains
   a compatibility alias. Translate's --source-language asserts the JSON language.
-  Transcription and synthesis default to CUDA; translation defaults to CPU.
+  Transcription, translation and synthesis default to CUDA. Visual and speech
+  review GUI translation uses CPU regardless of CLI defaults or recorded device.
   Explicit --device cpu enables CPU transcription with automatic INT8 precision.
   No silent CPU fallback.
 - Media decoding uses PyAV's bundled FFmpeg libraries, selecting a zero-based audio
@@ -132,7 +133,7 @@
   --source-language defaults to auto; --target-language is required unless a valid
   defaults.translate.target-language is configured (also inherited by run).
   --device selects transcription hardware; --translation-device and --synthesis-device
-  select hardware for the other stages, defaulting to CPU for translation and CUDA
+  select hardware for the other stages, defaulting to CUDA for translation and CUDA
   for synthesis. Separate model
   paths, intermediate/final output paths and backend options are exposed per stage.
   Saved transcription survives translation failure; retry via standalone translate.
@@ -163,11 +164,11 @@
   Join adjacent fragments up to sentence/pause/speaker/token boundaries. Split
   oversized source segments at word boundaries and mark proportional timing
   approximate. English words must not inherit German word timestamps.
-- Translation defaults: CPU, batch size 4, deterministic beam search. Options:
+- Translation CLI defaults: CUDA, batch size 4, deterministic beam search. Options:
   num_beams, max_new_tokens, length_penalty, no_repeat_ngram_size, early_stopping,
   max_input_tokens. Never silently truncate source text or incomplete generation.
-- Translation supports explicit --device cuda using CUDA-enabled PyTorch; CPU is
-  the default. Move the model and input tensors to the selected device.
+- Translation uses CUDA-enabled PyTorch by default; explicit --device cpu selects
+  CPU. Move the model and input tensors to the selected device.
 - Translation dependencies (torch, transformers 4.x, sentencepiece, sacremoses)
   are optional and checked only when translating. Use existing install prompts,
   auto-install and pause behavior. Offer missing model downloads during setup.

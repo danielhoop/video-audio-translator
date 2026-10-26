@@ -76,7 +76,7 @@ class RangeTests(unittest.TestCase):
             audio.write_bytes(b"narration")
             audio.with_suffix(".json").write_text(json.dumps({"task": "synthesize", "source": {
                 "path": str(media), "audio_stream": 1, "time_range": {"start": 10, "end": 20}}}), encoding="utf-8")
-            visual = root / "movie_generated" / "movie.10-20.visual.en.mp4"
+            visual = root / "movie_generated" / "movie.en.visuals.10-20.mp4"
             visual.parent.mkdir()
             visual.write_bytes(b"rendered")
             visual.with_suffix(".render.json").write_text(json.dumps({"kind": "visual-render", "target_language": "en",
@@ -179,7 +179,8 @@ class RangeTests(unittest.TestCase):
                 invocation = ["run", "--input", str(media), "--source-language", "de", "--target-language", "en",
                               "--from", "10", "--to", "20", "--translate-visual-text", mode,
                               "--hide-text-for-review", str(mode == "extract").lower(),
-                              "--skip", "validate-config", "--device", "cpu"]
+                              "--skip", "validate-config", "--device", "cpu", "--render-threads", "4",
+                              "--render-text-motion", "false"]
                 if skip_mux:
                     invocation += ["--skip", "mux"]
                 args = parser.parse_args(invocation)
@@ -206,11 +207,15 @@ class RangeTests(unittest.TestCase):
                     elif stage.command == "synthesize":
                         stage.result_audio = stage.output
                     elif stage.command == "translate-video-text":
+                        self.assertEqual(stage.render_threads, 4)
+                        self.assertFalse(stage.render_text_motion)
                         self.assertEqual(stage.hide_text_for_review, mode == "extract")
                         self.assertEqual(stage.stop_after, "translate" if mode == "extract" else "render")
                         if mode == "extract-and-integrate":
                             stage.result_video = root / "visual.mp4"
                     elif stage.command == "mux":
+                        self.assertEqual(stage.render_threads, 4)
+                        self.assertFalse(stage.render_text_motion)
                         self.assertEqual(stage.hide_text_for_review, mode == "extract")
                         self.assertEqual(stage.input, root / "visual.mp4" if mode == "extract-and-integrate" else media)
                         stage.result_video = stage.output
@@ -365,7 +370,7 @@ class MediaRangeTests(unittest.TestCase):
             audio.with_suffix(".json").write_text(json.dumps({"task": "synthesize", "source": {
                 "path": str(source), "audio_stream": 0, "time_range": {"start": 0.6, "end": 1.8}}}), encoding="utf-8")
             visual = build_parser().parse_args(["translate-video-text", "--input", str(source), "--target-language", "en",
-                                                "--from", "0.6", "--to", "1.8", "--overwrite"])
+                                                "--from", "0.6", "--to", "1.8", "--overwrite", "--render-threads", "4"])
             document = {"source": {"width": 64, "height": 48, "time_origin": 2.6, "duration": 1.2,
                                    "time_range": {"start": 0.6, "end": 1.8}}, "tracks": []}
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):

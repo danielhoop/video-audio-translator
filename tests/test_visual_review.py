@@ -1035,7 +1035,9 @@ class DesktopReviewTests(unittest.TestCase):
             self.assertEqual(window.translation_editor.get("1.0", "end-1c"), "Sun")
             with patch.object(window, "text_dialog") as dialog:
                 window.translation_help()
-                self.assertIn("--ocr-output", dialog.call_args.args[1])
+                self.assertIn("--input", dialog.call_args.args[1])
+                self.assertNotIn("--ocr-output", dialog.call_args.args[1])
+                self.assertNotIn("--skip ocr", dialog.call_args.args[1])
                 self.assertIn(str(self.path), dialog.call_args.args[1])
                 window.show_reference("Original OCR")
                 self.assertEqual(dialog.call_args.args[1], "S0nne")

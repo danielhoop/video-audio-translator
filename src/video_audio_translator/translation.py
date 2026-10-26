@@ -1,6 +1,7 @@
 """Translate canonical transcripts, retaining their source and approximate timeline."""
 
 import hashlib
+import copy
 import json
 import math
 import re
@@ -59,13 +60,10 @@ def load_transcript(path: Path) -> dict:
 
 
 def default_output(input_path: Path, source_language: str, target_language: str, source=None) -> Path:
-    from .artifact_naming import range_stem
+    from .artifact_naming import artifact_stem, transcript_basename
 
-    stem = re.sub(r"\." + re.escape(source_language) + r"$", "", input_path.stem, flags=re.IGNORECASE)
-    stem = range_stem(stem, source)
-    if source_language == target_language:
-        return input_path.parent / f"{stem}.translated.{target_language}.json"
-    return input_path.parent / f"{stem}.{target_language}.json"
+    stem = transcript_basename(input_path.stem, source_language, source)
+    return input_path.parent / f"{artifact_stem(stem, target_language, 'translation', source)}.json"
 
 
 def join_compound_fragments(segments: list[dict], fallback_language: str | None = None):
@@ -237,12 +235,24 @@ def run_translation(args) -> int:
                                   f"{resumed_units}/{len(units)} units | cached"), file=sys.stderr, flush=True)
         for offset in range(resumed_units, len(units), args.batch_size):
             batch = units[offset:offset + args.batch_size]
+            from .translation_diagnostics import set_translation_contexts
+            set_translation_contexts(backend, [
+                {"translation_unit_id": f"translation-{offset + index + 1:06d}",
+                 "source_segment_ids": unit["source_segment_ids"],
+                 "source_start": unit["start"], "source_end": unit["end"],
+                 "source_language": source_language, "target_language": target_language}
+                for index, unit in enumerate(batch)])
             texts = gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch])
             if len(texts) != len(batch):
                 raise ValueError("Translation backend returned the wrong number of results.")
             completed = [{"id": f"translation-{offset + index + 1:06d}", **unit,
                           "text": text, "words": []}
                          for index, (unit, text) in enumerate(zip(batch, texts))]
+            for segment in completed:
+                diagnostics = [copy.deepcopy(record) for record in getattr(backend, "last_translation_splits", [])
+                               if record.get("translation_unit_id") == segment["id"]]
+                if diagnostics:
+                    segment["translation_split_diagnostics"] = diagnostics
             # Validate completed batches immediately; disk writes are buffered
             # to the wall-clock checkpoint interval.
             checkpoint.add_batch(completed)
@@ -262,6 +272,10 @@ def run_translation(args) -> int:
     # Checkpoints retain raw model text. Apply current cleanup once on export,
     # including resumed units, without invalidating inference checkpoints.
     translated = cleanup.segments(translated)
+    from .translation_diagnostics import report_translation_split
+    for segment in translated:
+        for record in segment.get("translation_split_diagnostics", []):
+            report_translation_split(record)
     output = {
         "schema_version": "1.0", "created_at": datetime.now(timezone.utc).isoformat(),
         "language": target_language, "source_language": source_language,

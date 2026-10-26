@@ -13,7 +13,7 @@ from video_audio_translator.pronunciation_review import PronunciationReviewWindo
 
 class SentenceTranslatorTests(unittest.TestCase):
     def test_cached_sentence_translation_and_optional_context_adapter(self):
-        defaults = SimpleNamespace(backend='marian', config_path=None, model_path=None, device='cpu',
+        defaults = SimpleNamespace(backend='marian', config_path=None, model_path=None, device='cuda',
                                    backend_option=[], auto_install=False, command='translate')
         engine = SimpleNamespace(settings={'max_input_tokens': 100}, token_count=lambda text: len(text.split()),
                                  translate_batch=Mock(return_value=['Перевод.']))
@@ -28,9 +28,11 @@ class SentenceTranslatorTests(unittest.TestCase):
             stack.enter_context(patch('video_audio_translator.speech_review_preview.ensure_packages'))
             stack.enter_context(patch('video_audio_translator.models.ensure_model'))
             for _ in range(2):
-                result = translator.translate(defaults, {}, 'Ein Satz.', 'de', 'ru', 'Davor.', 'Danach.',
+                result = translator.translate(defaults, {'processing': {'device': 'cuda'}}, 'Ein Satz.', 'de', 'ru', 'Davor.', 'Danach.',
                                               Mock(), Mock(), threading.Event())
             self.assertEqual(adapter.call_count, 1)
+            self.assertEqual(adapter.call_args.kwargs['device'], 'cpu')
+            self.assertEqual(dependencies.call_args.args[0].device, 'cpu')
             self.assertEqual(dependencies.call_count, 1)
             self.assertEqual(result['text'], 'Перевод.')
             self.assertEqual(result['translation_model_text'], 'Перевод.')

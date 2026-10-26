@@ -24,9 +24,9 @@ def video_output_path(video: Path, audio_folder: Path, language: str,
         if output.suffix.lower() != ".mp4":
             raise ValueError("Video output must have an .mp4 suffix (or no suffix).")
         return output
-    from .artifact_naming import range_stem
+    from .artifact_naming import artifact_stem
 
-    return audio_folder / f"{range_stem(video.stem, source)}.{normalize_language(language)}.mp4"
+    return audio_folder / f"{artifact_stem(video.stem, normalize_language(language), 'video', source)}.mp4"
 
 
 def check_video_output(output: Path, inputs: list[Path], overwrite: bool | None) -> bool | None:

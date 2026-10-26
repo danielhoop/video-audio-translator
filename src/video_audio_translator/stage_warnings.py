@@ -152,6 +152,8 @@ def summary_text(mapping):
             context = []
             if record.get('source_segment_ids'):
                 context.append('segments ' + ', '.join(map(str, record['source_segment_ids'])))
+            if record.get('source_track_ids'):
+                context.append('regions ' + ', '.join(map(str, record['source_track_ids'])))
             if 'source_start' in record:
                 value = record['source_start']
                 context.append(f'at {value:.3f}s' if type(value) in (int, float) else f'at {value}')

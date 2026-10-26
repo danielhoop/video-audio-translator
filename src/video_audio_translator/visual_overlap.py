@@ -137,7 +137,7 @@ def arrange_boxes(boxes, dimensions, font_sizes, minimum_font_size):
             for index, (original, box, scale) in enumerate(zip(originals, current, scales))], pass_changes
 
 
-def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_cache=None):
+def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_cache=None, in_place=False):
     """Erase moved source regions, then draw all relocated patches together.
 
     Call after sampling backgrounds on the unmodified frame. Prepared entries
@@ -146,7 +146,7 @@ def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_ca
     """
     from PIL import Image, ImageDraw
 
-    key = tuple((item["id"], tuple(item["layout"]["bbox"]), item["layout"]["font_size"])
+    key = tuple((tuple(item["layout"]["bbox"]), item["layout"]["font_size"])
                 for item in prepared)
     cache_key = (dimensions, minimum_font_size, key)
     plan = layout_cache.get(cache_key) if layout_cache is not None else None
@@ -158,7 +158,9 @@ def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_ca
             while len(layout_cache) > 64:
                 layout_cache.pop(next(iter(layout_cache)))
     placements, passes = plan
-    result = image.copy()
+    # Export owns this decoded picture and has already sampled all backgrounds.
+    # Preview callers retain copy-on-write behavior unless explicitly requested.
+    result = image if in_place else image.copy()
     sx, sy = result.width/dimensions[0], result.height/dimensions[1]
 
     def scaled(box):
@@ -166,8 +168,11 @@ def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_ca
 
     draw = ImageDraw.Draw(result)
     for item, placement in zip(prepared, placements):
-        if placement["moved"]:
-            x0, y0, x1, y1 = scaled(placement["original_bbox"])
+        erase_box = item["layout"].get("erase_bbox")
+        if erase_box is None and placement["moved"]:
+            erase_box = placement["original_bbox"]
+        if erase_box is not None:
+            x0, y0, x1, y1 = scaled(erase_box)
             if x1 > x0 and y1 > y0:
                 draw.rectangle((x0, y0, x1-1, y1-1), fill=tuple(item["layout"]["background"]))
     for item, placement in zip(prepared, placements):

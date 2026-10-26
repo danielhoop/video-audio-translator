@@ -22,7 +22,10 @@ RUN_DEFAULT_SOURCES = {
     "batch-size": ("translate", "batch-size"),
     "transcription-output": ("transcribe", "output"), "speech-output": ("synthesize", "output"),
     "video-output": ("mux", "output"),
+    "render-threads": ("translate-video-text", "render-threads"),
     "hide-text-for-review": ("translate-video-text", "hide-text-for-review"),
+    "render-text-motion": ("translate-video-text", "render-text-motion"),
+    "text-motion-distance-percent": ("translate-video-text", "text-motion-distance-percent"),
     "transcription-model-path": ("transcribe", "model-path"),
     "translation-model-path": ("translate", "model-path"), "synthesis-model-path": ("synthesize", "model-path"),
     "transcription-backend": ("transcribe", "backend"), "translation-backend": ("translate", "backend"),
@@ -43,6 +46,17 @@ def command_parsers(parser):
 
 
 def default_value(action, raw, key: str, command: str, config: dict):
+    if key in ("merge-horizontal-overlap", "merge-vertical-overlap"):
+        from .visual_review_settings import overlap_argument
+        return overlap_argument(raw)
+    if key == "render-threads" and raw is None:
+        from .render_threads import default_render_threads
+        return default_render_threads()
+    if key == "text-motion-distance-percent":
+        from .visual_motion import distance_percent
+        if type(raw) not in (int, float, str):
+            raise ValueError("Expected a percentage in [0, 100].")
+        return distance_percent(raw)
     if key in ("from", "to", "sequence-length", "video-translation-interval"):
         from .time_range import time_argument
 
@@ -115,7 +129,7 @@ def default_value(action, raw, key: str, command: str, config: dict):
         raise ValueError("Speed must be in [0.5, 2].")
     if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length") and value < 0:
         raise ValueError("Expected a nonnegative number.")
-    if key in ("max-segments", "batch-size", "video-translation-interval", "ocr-threads",
+    if key in ("max-segments", "batch-size", "video-translation-interval", "ocr-threads", "render-threads",
                "lookahead-seconds", "minimum-frames", "parent-position", "similar-frame-parent-position") and value <= 0:
         raise ValueError("Expected a positive integer.")
     if key in ("position-threshold", "count-threshold") and not 0 <= value <= 100:
@@ -249,6 +263,8 @@ def apply_config_defaults(parser, config_path: Path | None, invocation: list[str
                 if source == "arguments":
                     continue
                 values = sources[source]
+                if key == "ocr-auto-merge" and "auto-merge" in values:
+                    values = {"ocr-auto-merge": values["auto-merge"], **values}
                 if key not in values:
                     continue
                 try:

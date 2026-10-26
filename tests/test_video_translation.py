@@ -51,7 +51,7 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(build_parser(path).parse_args(["run", "--input", "movie.mp4", "--target-language", "en"]).hide_text_for_review)
 
     def test_target_language_copy_is_literal_even_when_review_filtered_or_excluded(self):
-        args = SimpleNamespace(source_language="de", target_language="en", hide_text_for_review=True)
+        args = SimpleNamespace(source_language="de", target_language="en", hide_text_for_review=True, config_path=None)
         tracks = [{"id":str(index), "text":"  The Sun\n& Earth  ", "language":"en",
                    "enabled":enabled, "reviewed":False, "review_reasons":["low-confidence"],
                    "translated_text":"Old text", "translation_outdated":True}
@@ -184,7 +184,19 @@ class CoreTests(unittest.TestCase):
         lines = output.getvalue().splitlines()
         self.assertEqual([line.split(" |")[0].strip() for line in lines], ["0%","10%","50%","99%","100%"])
         self.assertIn("100.0/200.0s",lines[2])
-        self.assertTrue(lines[2].startswith(" 50% | elapsed    5s | ETA    5s | Visual OCR"))
+        self.assertRegex(lines[2], r"^ 50% \| \d{2}:\d{2} \| elapsed    5s \| ETA    5s \| Visual OCR")
+
+    def test_render_progress_suppresses_same_percentage_even_after_long_delays(self):
+        from video_audio_translator.visual_progress import VideoProgress
+        output = io.StringIO()
+        with redirect_stderr(output), patch("video_audio_translator.visual_progress.time.monotonic", side_effect=[0, 0, 10, 30, 60, 120]):
+            progress = VideoProgress("Rendering visual text", 10212.8)
+            for elapsed, frames in ((0.04, 1), (1, 25), (2, 50), (3, 75), (4, 100)):
+                progress.update(elapsed, f"{frames} frames")
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(all(line.strip().startswith("0%") for line in lines))
+        self.assertIn("1 frames", lines[0])
 
     def test_progress_duration_uses_video_length_and_preview_without_timestamp_offset(self):
         from video_audio_translator.visual_progress import video_duration, VideoProgress
@@ -365,6 +377,7 @@ class MediaTests(unittest.TestCase):
         self.args = build_parser().parse_args(["translate-video-text", "--input", str(self.media), "--target-language", "en",
                                               "--overwrite", "--auto-install", "false", "--font", self.font])
         self.args.invocation = ["translate-video-text"]
+        self.args.render_threads = 1  # Baseline media tests; explicit process parity is exercised separately.
         # General media tests need no spellchecker package or downloaded dictionaries.
         dictionary = SimpleNamespace(accepts=lambda word: wordfreq.zipf_frequency(word, "de") >= 2)
         patcher = patch("video_audio_translator.visual_dictionary.DictionaryReview.dictionary", return_value=dictionary)
@@ -464,17 +477,17 @@ class MediaTests(unittest.TestCase):
                             "reviewed": True, "enabled": True, "review_reasons": [], "line_count": 1,
                             "style": {"background": [25,25,25], "foreground": [255,255,255]}}]}
 
-    def test_outside_corners_ignore_lettering_and_detect_complex_background(self):
+    def test_outside_border_median_ignores_lettering_without_classifying_background(self):
         image = Image.new("RGB", (320,180), (25,25,25))
         polygon = [[50,50],[250,50],[250,95],[50,95]]
         ImageDraw.Draw(image).rectangle((50,50,250,95), fill="white")
         style = estimate_background(image, polygon, DEFAULTS)
         self.assertEqual(style["background"], [25,25,25])
-        self.assertEqual(style["method"], "outside-border")
-        self.assertTrue(style["flat"])
+        self.assertEqual(style["method"], "outside-border-median-3x3")
+        self.assertNotIn("flat", style)
         self.assertGreater(style["contrast"], 4.5)
         pixels = np.random.default_rng(4).integers(0,256,(180,320,3),dtype=np.uint8)
-        self.assertFalse(estimate_background(Image.fromarray(pixels), polygon, DEFAULTS)["flat"])
+        self.assertNotIn("flat", estimate_background(Image.fromarray(pixels), polygon, DEFAULTS))
 
     def test_real_renderer_integrated_audio_preserves_timeline_and_original_other_track(self):
         from video_audio_translator.visual_render import preflight_render, render_video
@@ -499,6 +512,60 @@ class MediaTests(unittest.TestCase):
             self.assertGreater(frames[76].to_ndarray(format="rgb24").mean(), 220)
         report = json.loads(destination.with_suffix(".render.json").read_text())
         self.assertTrue(report["tracks"][0]["rendered"])
+
+    def test_parallel_renderer_matches_serial_pixels_timing_and_layout_reports(self):
+        from video_audio_translator.visual_render import preflight_render, render_video
+        self.create_media()
+        self.args.translated_audio = self.audio
+        self.args.audio_stream = 0
+        document = self.document()
+        document["tracks"][0].update(sample_background=True, end=4)
+        other = copy.deepcopy(document["tracks"][0])
+        other.update(id="overlap", bbox=[60, 80, 230, 120],
+                     polygon=[[60,80],[230,80],[230,120],[60,120]],
+                     translated_text="Second label", hidden_spans=[{"start": 1, "end": 2}])
+        document["tracks"].append(other)
+        original = copy.deepcopy(document)
+        results = []
+        settings = {**DEFAULTS, "crf": 0}
+        for threads in (1, 4, 8, None):
+            self.args.render_threads = threads
+            destination = self.root / f"threads-{threads}.mp4"
+            preflight_render(self.args, self.media, settings)
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                render_video(self.args, self.media, destination, document, settings)
+            self.assertNotIn("Preparing visual text", errors.getvalue())
+            with av.open(str(destination)) as container:
+                self.assertEqual(len(container.streams.audio), 2)
+                frames = [(frame.pts * frame.time_base, frame.to_ndarray(format="rgb24"))
+                          for frame in container.decode(video=0)]
+            report = json.loads(destination.with_suffix(".render.json").read_text())
+            from video_audio_translator.render_threads import render_thread_count
+            self.assertEqual(report["render_threads"], render_thread_count(threads))
+            results.append((frames, report))
+        for frames, report in results[1:]:
+            self.assertEqual(len(frames), len(results[0][0]))
+            for (timestamp, pixels), (expected_time, expected_pixels) in zip(frames, results[0][0]):
+                self.assertEqual(timestamp, expected_time)
+                np.testing.assert_array_equal(pixels, expected_pixels)
+            for field in ("overlap_layouts", "tracks", "frames", "text_motion"):
+                self.assertEqual(report[field], results[0][1][field])
+        self.assertEqual(document, original)
+
+    def test_parallel_worker_failure_does_not_publish_outputs(self):
+        from video_audio_translator.visual_render import preflight_render, render_video
+        self.create_media(audio_tracks=0)
+        self.args.render_threads = 1  # This test injects a local monkeypatch; subprocess faults are tested separately.
+        destination = self.root / "worker-failure.mp4"
+        document = self.document()
+        preflight_render(self.args, self.media, DEFAULTS)
+        with patch("video_audio_translator.visual_render.frame_sampled_tracks", side_effect=RuntimeError("Worker failed")):
+            with self.assertRaisesRegex(RuntimeError, "Worker failed"):
+                render_video(self.args, self.media, destination, document, DEFAULTS)
+        self.assertFalse(destination.exists())
+        self.assertFalse(destination.with_suffix(".render.json").exists())
+        self.assertFalse(list(self.root.glob(".*worker-failure*.tmp")))
 
     def test_real_renderer_samples_changing_frame_background(self):
         from video_audio_translator.visual_render import preflight_render, render_video
@@ -525,6 +592,7 @@ class MediaTests(unittest.TestCase):
         from video_audio_translator.visual_review_render import FinalTextPreview
         from video_audio_translator.visual_overlap import compose_patches
         self.create_media(audio_tracks=0)
+        self.args.render_threads = 1  # Capture a local compositor call; process parity has separate coverage.
         document = self.document()
         other = copy.deepcopy(document["tracks"][0])
         other.update(id="lower", bbox=[60,80,230,120],
@@ -606,6 +674,58 @@ class MediaTests(unittest.TestCase):
             run_video_translation(self.args)
             setup.assert_not_called()
         self.assertTrue(self.args.output.is_file())
+
+    def test_visual_json_input_translates_without_original_video_and_inherits_saved_range(self):
+        self.create_media(audio_tracks=0)
+        document = self.document()
+        document["source"].update(time_range={"start": 10, "end": 14, "is_partial": True}, media_duration_seconds=100)
+        folder = self.root / "reviewed"
+        folder.mkdir()
+        source = folder / "custom.visual.en.json"
+        save_json(source, document, True)
+        before = source.read_bytes()
+        self.media.unlink()
+        self.args.input, self.args.stop_after = source, "translate"
+        self.args.target_language = "fr"
+        def translate(args, data, *rest):
+            self.assertIn("ocr", args.skip)
+            self.assertEqual((args.range_from, args.range_to), (10, 14))
+            result = copy.deepcopy(data)
+            result.update(stage="translated", target_language="fr")
+            for track in result["tracks"]:
+                track["translated_text"] = "Température"
+            return result
+        with patch("video_audio_translator.video_translation.translation_plans", return_value={}), \
+                patch("video_audio_translator.video_translation.translate_tracks", side_effect=translate), \
+                patch("video_audio_translator.video_translation.analyze_video") as ocr, \
+                patch("video_audio_translator.video_translation.ensure_packages") as dependencies, \
+                patch("video_audio_translator.media.media_duration", side_effect=AssertionError("No video access")):
+            self.assertEqual(run_video_translation(self.args), 0)
+            ocr.assert_not_called()
+            dependencies.assert_not_called()
+        self.assertTrue((folder / "source.fr.visuals.10-14.json").is_file())
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_visual_json_input_render_only_and_conflicting_source_selector(self):
+        self.create_media(audio_tracks=0)
+        source = self.root / "visual.en.json"
+        save_json(source, self.document(), True)
+        self.args.input, self.args.skip = source, ["translate"]
+        self.args.output = self.root / "json-render.mp4"
+        with patch("video_audio_translator.video_translation.ensure_model") as setup:
+            self.assertEqual(run_video_translation(self.args), 0)
+            setup.assert_not_called()
+        self.assertTrue(self.args.output.is_file())
+        self.args.ocr_output = self.root / "other.json"
+        with self.assertRaisesRegex(ValueError, "same JSON"):
+            run_video_translation(self.args)
+
+    def test_visual_json_input_rejects_nonvisual_json(self):
+        source = self.root / "transcript.json"
+        source.write_text(json.dumps({"schema_version": "1.0", "segments": []}), encoding="utf-8")
+        self.args.input = source
+        with self.assertRaisesRegex(ValueError, "visual-text"):
+            run_video_translation(self.args)
 
     def test_retained_outdated_translation_is_rendered_after_source_acceptance(self):
         from video_audio_translator.visual_render import preflight_render, render_video
@@ -768,6 +888,61 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(raw_again['tracks'][0]['translated_text'], '&lt; &lt; Temperature &gt; &gt;')
             self.assertEqual(len(Translator.calls), 1)
 
+    def test_split_warnings_identify_regions_and_survive_cached_resume(self):
+        from contextlib import redirect_stdout
+        from video_audio_translator.backends.marian import MarianBackend
+        from video_audio_translator.stage_warnings import warning_stage, attach_warnings
+        self.create_media(audio_tracks=0)
+        document = self.document()
+        document["tracks"][0]["text"] = "First second third fourth"
+        document["tracks"].append(dict(copy.deepcopy(document["tracks"][0]), id="text-2"))
+
+        class Translator(MarianBackend):
+            configuration, dependencies, options = {}, {}, {}
+            calls = 0
+            def __init__(self, *args, **kwargs):
+                self.settings = {"max_input_tokens": 100, "max_new_tokens": 4}
+            @classmethod
+            def validate_model(cls, path):
+                pass
+            def token_count(self, text):
+                return len(text.split())
+            def _translate_once(self, texts):
+                Translator.calls += 1
+                return [text.upper() for text in texts], [i for i, text in enumerate(texts) if len(text.split()) > 2]
+
+        output = self.root / "split.json"
+        model_path = self.root / "split-model"
+        model_path.mkdir()
+        @warning_stage("translate-video-text")
+        def execute(args):
+            result = translate_tracks(args, document, output, {"backend": "fake", "files": []}, model_path)
+            save_json(output, attach_warnings(result), True)
+            args.result_translation_json = output
+            return 0
+
+        with patch("video_audio_translator.video_translation.backend_class", return_value=Translator), \
+                patch("video_audio_translator.video_translation.ensure_model"), \
+                patch("video_audio_translator.dependencies.ensure_dependencies"):
+            for iteration in range(2):
+                errors = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                    self.assertEqual(execute(self.args), 0)
+                result = json.loads(output.read_text(encoding="utf-8"))
+                records = result["processing"]["warnings"]["translate-video-text"]
+                self.assertEqual(len(records), 1)
+                record = records[0]
+                self.assertEqual(record["code"], "TRANSLATION_SPLIT_FOR_TOKEN_LIMIT")
+                self.assertEqual(record["source_text"], "First second third fourth")
+                self.assertEqual(record["source_track_ids"], ["text-1", "text-2"])
+                self.assertEqual(record["source_chunks"], ["First second", "third fourth"])
+                self.assertEqual(record["source_start"], 0)
+                self.assertEqual(record["source_end"], 3)
+                self.assertIn("regions text-1, text-2", errors.getvalue())
+                self.assertLess(errors.getvalue().index("100%"), errors.getvalue().index("WARNING SUMMARY"))
+                self.assertNotIn("Warning [TRANSLATION_SPLIT", errors.getvalue())
+                self.assertEqual(Translator.calls, 2)  # Cached second run performs no inference.
+
     def test_reviewed_translated_json_can_be_retranslated_from_source_to_new_target(self):
         from video_audio_translator.visual_review import ReviewSession
         self.create_media(audio_tracks=0)
@@ -829,6 +1004,46 @@ class MediaTests(unittest.TestCase):
         self.assertFalse(result["tracks"][2]["reviewed"])
         self.assertEqual(result["tracks"][2]["review_reasons"], ["low-confidence"])
         self.assertEqual(original.read_bytes(), reviewed_bytes)
+
+    def test_translation_cache_survives_publication_failure_and_is_removed_after_resume(self):
+        self.create_media(audio_tracks=0)
+        source = self.root / "source.json"
+        save_json(source, self.document(), True)
+        self.args.skip, self.args.stop_after = ["ocr"], "translate"
+        self.args.target_language, self.args.ocr_output = "fr", source
+        self.args.translation_output = self.root / "complete.fr.json"
+        cache = self.args.translation_output.with_suffix(".translation-cache.jsonl")
+        model_path = self.root / "cleanup-model"
+        model_path.mkdir()
+
+        class Translator:
+            configuration, dependencies, options = {}, {}, {}
+            calls = 0
+            def __init__(self, *args, **kwargs):
+                self.settings = {"max_input_tokens": 100}
+            @classmethod
+            def validate_model(cls, path):
+                pass
+            def token_count(self, text):
+                return len(text.split())
+            def translate_batch(self, texts):
+                Translator.calls += 1
+                return ["Température" for _ in texts]
+
+        with patch("video_audio_translator.video_translation.translation_plans", return_value={"de": ({"backend": "fake"}, model_path)}), \
+                patch("video_audio_translator.video_translation.backend_class", return_value=Translator), \
+                patch("video_audio_translator.video_translation.ensure_model"), \
+                patch("video_audio_translator.dependencies.ensure_dependencies"):
+            with patch("video_audio_translator.video_translation.save_json", side_effect=OSError("Disk full")):
+                with self.assertRaisesRegex(OSError, "Disk full"):
+                    run_video_translation(self.args)
+            self.assertTrue(cache.exists())
+            self.assertFalse(self.args.translation_output.exists())
+            self.assertEqual(Translator.calls, 1)
+            self.assertEqual(run_video_translation(self.args), 0)
+            self.assertTrue(self.args.translation_output.exists())
+            self.assertFalse(cache.exists())
+            self.assertEqual(Translator.calls, 1)
 
     def test_uncertain_ocr_retries_crop_and_keeps_disagreement_for_review(self):
         self.create_media(audio_tracks=0)
@@ -901,6 +1116,33 @@ class MediaTests(unittest.TestCase):
         array = np.random.default_rng(10).integers(0,256,(100,200),dtype=np.uint8)
         self.assertFalse(scene_changed(Image.fromarray(array), Image.fromarray(np.roll(array,70,axis=1)), 0.22))
 
+    def test_font_coverage_checked_once_after_selecting_final_size(self):
+        from video_audio_translator.visual_render import make_patch, validate_font_characters
+        track = {"id": "coverage", "translated_text": "A long translated sentence which needs a smaller font",
+                 "bbox": [32, 58, 150, 120], "style": {"background": [25, 25, 25], "foreground": [255, 255, 255]}}
+        with patch("video_audio_translator.visual_render.validate_font_characters", wraps=validate_font_characters) as validate:
+            make_patch(track, (320, 180), self.font, DEFAULTS)
+            validate.assert_called_once()
+        track["translated_text"] = "\U0010ffff"
+        with self.assertRaisesRegex(ValueError, "Font lacks character"):
+            make_patch(track, (320, 180), self.font, DEFAULTS)
+
+    def test_color_changes_reuse_prepared_geometry_and_preserve_pixels(self):
+        from video_audio_translator.visual_render import make_patch, _text_resources
+        track = {"id": "recipe", "translated_text": "Recipe regression: a long translated diagram label",
+                 "bbox": [32, 58, 150, 120], "style": {"background": [25, 25, 25], "foreground": [255, 255, 255]}}
+        make_patch(track, (320, 180), self.font, DEFAULTS)
+        key, _ = _text_resources.last_recipe
+        changed = dict(track, style={"background": [230, 231, 232], "foreground": [0, 0, 0]})
+        with patch("video_audio_translator.visual_render.wrap_text", side_effect=AssertionError("Repeated layout search")):
+            cached, position, layout = make_patch(changed, (320, 180), self.font, DEFAULTS)
+        _text_resources.recipes.pop(key, None)
+        getattr(_text_resources, "base_recipes", {}).pop(key, None)
+        fresh, fresh_position, fresh_layout = make_patch(changed, (320, 180), self.font, DEFAULTS)
+        self.assertEqual(cached.tobytes(), fresh.tobytes())
+        self.assertEqual(position, fresh_position)
+        self.assertEqual(layout, fresh_layout)
+
     def test_box_enlargement_uses_minimum_font_and_preserves_original_area(self):
         from video_audio_translator.visual_render import make_patch
         track = {"id": "tiny", "bbox": [150, 80, 170, 90], "line_count": 1,
@@ -911,7 +1153,7 @@ class MediaTests(unittest.TestCase):
         self.assertTrue(layout["enlarged"])
         self.assertEqual(layout["font_size"], DEFAULTS["minimum_font_size"])
         self.assertEqual(track, original)
-        box, source = layout["bbox"], layout["original_bbox"]
+        box, source = layout["fit_bbox"], layout["original_bbox"]
         self.assertLessEqual(box[0], source[0])
         self.assertLessEqual(box[1], source[1])
         self.assertGreaterEqual(box[2], source[2])
@@ -932,7 +1174,7 @@ class MediaTests(unittest.TestCase):
                 _, _, layout = make_patch(track, (320,180), self.font, DEFAULTS)
                 self.assertTrue(layout["enlarged"])
                 self.assertEqual(layout["font_size"],DEFAULTS["minimum_font_size"])
-                box = layout["bbox"]
+                box = layout["fit_bbox"]
                 self.assertTrue(0 <= box[0] < box[2] <= 320 and 0 <= box[1] < box[3] <= 180)
                 for axis in (0,1):
                     if bbox[axis] == 0:

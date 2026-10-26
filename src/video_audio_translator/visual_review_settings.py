@@ -67,6 +67,17 @@ def target_font(document):
     return document.get("processing", {}).get("visual_review", {}).get("target_font") or None
 
 
+def overlap_argument(value):
+    """Parse a CLI/config overlap; bare numbers retain pixel semantics."""
+    import re
+    if isinstance(value, dict):
+        return validate_axis_overlap(value)
+    match = re.fullmatch(r"\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*(px|%)?\s*", str(value))
+    if not match:
+        raise ValueError("Merge overlap requires a finite number with px or %, for example 20px or 20%.")
+    return validate_axis_overlap({"value": float(match[1]), "unit": match[2] or "px"})
+
+
 def validate_axis_overlap(value):
     if (not isinstance(value, dict) or set(value) != {"value", "unit"}
             or type(value["value"]) not in (int, float) or not math.isfinite(value["value"])

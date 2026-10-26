@@ -24,16 +24,41 @@ class NamingTests(unittest.TestCase):
         self.args = build_parser().parse_args(["transcribe", "--from", "00:01:40.123", "--to", "00:02:00"])
         self.source = requested_source(self.args, self.media, 200)
 
-    def test_range_is_inserted_once_before_language_and_stage_suffixes(self):
+    def test_language_then_purpose_then_range_is_used_throughout_pipeline(self):
         transcript = default_transcription_output(self.media, "de", self.source)
-        self.assertEqual(transcript.name, "documentary.100,123-120.de.json")
+        self.assertEqual(transcript.name, "documentary.de.transcript.100,123-120.json")
         translated = default_output(transcript, "de", "en", self.source)
-        self.assertEqual(translated.name, "documentary.100,123-120.en.json")
+        self.assertEqual(translated.name, "documentary.en.translation.100,123-120.json")
         audio, report = synthesis_paths(translated, None, "model", "voice", False, self.source)
-        self.assertEqual(audio.name, "documentary.100,123-120.en.voices.m4a")
-        self.assertEqual(report.name, "documentary.100,123-120.en.voices.json")
+        self.assertEqual(audio.name, "documentary.en.voices.100,123-120.m4a")
+        self.assertEqual(report.name, "documentary.en.voices.100,123-120.json")
         self.assertEqual(video_output_path(self.media, transcript.parent, "en", source=self.source).name,
-                         "documentary.100,123-120.en.mp4")
+                         "documentary.en.video.100,123-120.mp4")
+
+    def test_translation_accepts_legacy_and_new_names_without_stacking_labels(self):
+        for name in ("documentary.de.json", "documentary.de.transcript.json",
+                     "documentary.de.translation.json", "documentary.100,123-120.de.json"):
+            with self.subTest(name=name):
+                self.assertEqual(default_output(Path(name), "de", "ru", self.source).name,
+                                 "documentary.ru.translation.100,123-120.json")
+
+    def test_full_names_and_original_dots_are_preserved(self):
+        media = Path("PlasmaVersum - Der Film.v2.mp4")
+        source = {"path": str(media)}
+        transcript = default_transcription_output(media, "en", source)
+        self.assertEqual(transcript.name, "PlasmaVersum - Der Film.v2.en.transcript.json")
+        translation = default_output(transcript, "en", "ru", source)
+        self.assertEqual(translation.name, "PlasmaVersum - Der Film.v2.ru.translation.json")
+        self.assertEqual(synthesis_paths(translation, None, "m", "v", True, source)[0].name,
+                         "PlasmaVersum - Der Film.v2.ru.voices.preview.m4a")
+
+    def test_legacy_and_new_source_transcripts_are_discovered(self):
+        # Reuse the pipeline integration check with both naming generations.
+        def legacy(media, language, source):
+            return media.parent / f"{media.stem}_generated" / f"{range_stem(media.stem, source)}.{language}.json"
+
+        with patch("test_artifact_naming.default_transcription_output", side_effect=legacy):
+            self.test_pipeline_discovers_a_capped_source_range_when_transcription_is_skipped()
 
     def test_whole_seconds_and_milliseconds_have_unambiguous_comma_labels(self):
         for value, expected in ((0, "0"), (120, "120"), (100.123, "100,123"), (100.01, "100,010"), (2.0, "2")):
@@ -52,8 +77,8 @@ class NamingTests(unittest.TestCase):
         document = {"source": {**self.source, "duration_seconds": 19.877}, "segments": [
             {"id": "one", "start": 0, "end": 19.877, "text": "sentence"}]}
         selected = select_document(document, argparse.Namespace(range_from=2, range_to=8, sequence_length=None))
-        name = default_output(Path("documentary.100,123-120.en.json"), "en", "fr", selected["source"])
-        self.assertEqual(name.name, "documentary.102,123-108,123.fr.json")
+        name = default_output(Path("documentary.en.translation.100,123-120.json"), "en", "fr", selected["source"])
+        self.assertEqual(name.name, "documentary.fr.translation.102,123-108,123.json")
         preview = segment_preview(document, 1)
         self.assertEqual(range_stem("documentary.en", preview["source"]), "documentary.100,123-120.en")
 
@@ -62,8 +87,8 @@ class NamingTests(unittest.TestCase):
                                           "--from", "100.123", "--to", "120"])
         args.range_naming_source = self.source
         paths = visual_output_paths(args, self.media)
-        self.assertEqual([p.name for p in paths], ["documentary.100,123-120.visual.de.json",
-                         "documentary.100,123-120.visual.en.json", "documentary.100,123-120.visual.en.mp4"])
+        self.assertEqual([p.name for p in paths], ["documentary.de.visuals.100,123-120.json",
+                         "documentary.en.visuals.100,123-120.json", "documentary.en.visuals.100,123-120.mp4"])
         args.ocr_output, args.translation_output, args.output = map(Path, ("custom.ocr.json", "custom.text.json", "custom.mp4"))
         self.assertEqual([p.name for p in visual_output_paths(args, self.media)], ["custom.ocr.json", "custom.text.json", "custom.mp4"])
         self.assertEqual(synthesis_paths(Path("documentary.en.json"), Path("custom.m4a"), "m", "v", False, self.source)[0].name,
@@ -103,7 +128,7 @@ class NamingTests(unittest.TestCase):
 
                 def translate(stage, parser):
                     self.assertEqual(stage.input, transcript)
-                    self.assertEqual(stage.output.name, "documentary.100,123-120.en.json")
+                    self.assertEqual(stage.output.name, "documentary.en.translation.100,123-120.json")
                     return 0
 
                 with patch("video_audio_translator.pipeline.ensure_dependencies"), \
@@ -127,7 +152,7 @@ class TranscriptionNamingTests(unittest.TestCase):
                                           "--from", "1.123", "--to", "2"])
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             run_mux(args)
-        self.assertEqual(args.result_video.name, "source.1,123-2.en.mp4")
+        self.assertEqual(args.result_video.name, "source.en.video.1,123-2.mp4")
         self.assertTrue(args.result_video.is_file())
 
     def test_auto_language_recovery_and_final_names_share_the_actual_range(self):
@@ -161,22 +186,22 @@ class TranscriptionNamingTests(unittest.TestCase):
              patch("video_audio_translator.models.ensure_model"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 run(args, parser)
-            journal = sample.root / "source_generated" / "source.1,123-2.auto.partial.jsonl"
+            journal = sample.root / "source_generated" / "source.auto.transcript.1,123-2.partial.jsonl"
             self.assertTrue(journal.is_file())
             run(args, parser)
             partial = args.result_json
             args.range_from, args.range_to = 0, 999
             run(args, parser)
-            self.assertEqual(args.result_json.name, "source.en.json")
+            self.assertEqual(args.result_json.name, "source.en.transcript.json")
             args.overwrite, args.range_to, args.sequence_length = True, None, 999
             run(args, parser)
-            self.assertEqual(args.result_json.name, "source.en.json")
+            self.assertEqual(args.result_json.name, "source.en.transcript.json")
             args.range_from, args.sequence_length = 1.123, None
             run(args, parser)
             tail = json.loads(args.result_json.read_text(encoding="utf-8"))
             end = seconds_label(tail["source"]["media_duration_seconds"])
-            self.assertEqual(args.result_json.name, f"source.1,123-{end}.en.json")
-        self.assertEqual(partial.name, "source.1,123-2.en.json")
+            self.assertEqual(args.result_json.name, f"source.en.transcript.1,123-{end}.json")
+        self.assertEqual(partial.name, "source.en.transcript.1,123-2.json")
         self.assertTrue(partial.with_suffix(".srt").is_file())
         self.assertFalse(journal.exists())
         document = json.loads(partial.read_text(encoding="utf-8"))

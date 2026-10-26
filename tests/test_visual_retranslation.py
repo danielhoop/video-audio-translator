@@ -48,6 +48,7 @@ class RetranslationTests(unittest.TestCase):
             translation_recipe(self.data,"fr")
 
     def test_real_backend_api_is_called_again_with_recorded_settings_without_cache(self):
+        self.data["processing"]["translation"]["language_groups"]["de"]["identity"]["device"] = "cuda"
         class Backend:
             configuration = {"adapter":"registered:Translator"}
             options = {"num_beams":BackendOption("generate",int,4)}
@@ -71,6 +72,7 @@ class RetranslationTests(unittest.TestCase):
             self.assertEqual(provenance['translation_model_text'], text)
             self.assertEqual(sum(isinstance(value,list) for value in Backend.calls),2)
             self.assertEqual(Backend.calls[0][1],{"num_beams":5})
+            self.assertEqual(Backend.calls[0][3], "cpu")
             self.assertEqual(provenance["device"],"cpu")
             self.assertFalse(dependencies.call_args.args[0].auto_install)
 

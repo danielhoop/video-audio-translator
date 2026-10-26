@@ -13,6 +13,8 @@ class ReviewSaveQueue:
         self.assessor = assessor
         from .visual_review_translation import ReviewTranslations
         self.translations = ReviewTranslations(config_path, auto_install)
+        from .visual_manual import ManualOCR
+        self.manual_ocr = ManualOCR(config_path)
         self.events = queue.Queue()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-review-save")
         self.lock = threading.Lock()
@@ -41,6 +43,7 @@ class ReviewSaveQueue:
         try:
             if self.error is not None:
                 return  # Keep later edits in memory until an explicit retry succeeds.
+            document = self.manual_ocr.apply(document, lambda message: self.set_activity("ocr", message))
             document, translation_errors = self.translations.apply(
                 document, lambda message: self.set_activity("translation", message))
             from .visual_review_settings import apply_ocr_threshold, review_thresholds
@@ -100,3 +103,4 @@ class ReviewSaveQueue:
                 except Exception:
                     pass
         self.translations.backends.clear()
+        self.manual_ocr.engines.clear()

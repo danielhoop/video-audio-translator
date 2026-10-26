@@ -4,10 +4,14 @@ import heapq
 import math
 import os
 import sys
-from contextlib import ExitStack
+import time
+from contextlib import ExitStack, closing
 from fractions import Fraction
 from pathlib import Path
 from collections import OrderedDict
+from threading import local
+
+from .render_threads import ordered_render_map, render_thread_count
 
 from .muxing import copy_stream, packets, replacement_track, stream_start, narration_range_start
 from .stage_warnings import warn, inherit_warnings, attach_warnings
@@ -19,6 +23,7 @@ from .visual_overlap import compose_patches
 
 # Legacy diagnostic blocking is off; shared composition rearranges active textboxes.
 BLOCK_OVERLAPPING_TEXT = False
+_text_resources = local()
 
 
 def resolve_font(args, settings, document=None):
@@ -55,6 +60,9 @@ def inspect_audio(args, video, audio):
 def preflight_render(args, media, settings, document=None):
     import av
 
+    workers = render_thread_count(getattr(args, "render_threads", None))
+    if workers > 1 and getattr(args, "_render_chunks", True) and settings["encoder"] != "libx264":
+        raise ValueError("Independent chunk rendering requires libx264. Use --render-threads 1 for another encoder.")
     args.resolved_visual_font = resolve_font(args, settings, document)
     with av.open(str(media)) as video:
         if len(video.streams.video) != 1:
@@ -81,15 +89,46 @@ def preflight_render(args, media, settings, document=None):
                 inspect_audio(args, video, audio)
 
 
+def render_font(font_path, size, identity):
+    from PIL import ImageFont
+    if not hasattr(_text_resources, "fonts"):
+        _text_resources.fonts = OrderedDict()
+    fonts = _text_resources.fonts
+    key = identity, size
+    if key not in fonts:
+        fonts[key] = ImageFont.truetype(font_path, size)
+        fonts[key]._vat_metric_key = key
+    fonts.move_to_end(key)
+    if len(fonts) > 128:
+        fonts.popitem(last=False)
+    return fonts[key]
+
+
+def text_bounds(draw, text, font):
+    identity = getattr(font, "_vat_metric_key", None)
+    if identity is None:
+        return draw.textbbox((0, 0), text, font=font)
+    if not hasattr(_text_resources, "bounds"):
+        _text_resources.bounds = OrderedDict()
+    cache = _text_resources.bounds
+    key = identity, text
+    if key not in cache:
+        cache[key] = draw.textbbox((0, 0), text, font=font)
+    cache.move_to_end(key)
+    if len(cache) > 8192:
+        cache.popitem(last=False)
+    return cache[key]
+
+
 def wrap_text(draw, text, font, width):
     lines = []
     for paragraph in text.splitlines() or [text]:
         current = ""
         for word in paragraph.split():
-            if draw.textbbox((0, 0), word, font=font)[2] > width:
+            if text_bounds(draw, word, font)[2] > width:
                 return None
             candidate = f"{current} {word}".strip()
-            if current and draw.textbbox((0, 0), candidate, font=font)[2] > width:
+            if current and text_bounds(draw, candidate, font)[2] > width:
                 lines.append(current)
                 current = word
             else:
@@ -139,8 +178,54 @@ def enlarged_layout(draw, text, font, original_box, dimensions, pad, spacing):
     return box, wrapped, extent, hi
 
 
+def compact_text_patch(patch, layout, text_height, padding):
+    """Keep glyphs in place but remove excess vertical margins from layout."""
+    top = max(0, math.floor((patch.height - text_height) / 2) - padding)
+    bottom = min(patch.height, math.ceil((patch.height + text_height) / 2) + padding)
+    if top or bottom < patch.height:
+        source_box = layout.get("original_bbox", layout["bbox"])
+        x0, y0, x1, _ = layout["bbox"]
+        patch = patch.crop((0, top, patch.width, bottom))
+        layout = dict(layout, bbox=[x0, y0 + top, x1, y0 + bottom], erase_bbox=list(source_box))
+    return patch, tuple(layout["bbox"][:2]), layout
+
+
+def validate_font_characters(font, text):
+    missing = font.getmask("\U0010ffff")
+    missing_key = (missing.size, bytes(missing))
+    for char in set(text)-set("\n\r\t "):
+        mask = font.getmask(char)
+        if (mask.size, bytes(mask)) == missing_key:
+            raise ValueError(f"Font lacks character {char!r}; choose another --font.")
+
+
+def remember_text_recipe(key, recipe):
+    from PIL import Image, ImageDraw
+    canvas, xy, wrapped, size, spacing, alignment, *_ = recipe
+    mask = Image.new("L", canvas, 0)
+    ImageDraw.Draw(mask).multiline_text(xy, wrapped, font=render_font(key[0][0], size, key[0]),
+                                      fill=255, spacing=spacing, align=alignment)
+    recipe = (*recipe, mask)
+    if not hasattr(_text_resources, "recipes"):
+        _text_resources.recipes = OrderedDict()
+    _text_resources.recipes[key] = recipe
+    _text_resources.recipes.move_to_end(key)
+    if len(_text_resources.recipes) > 64:
+        _text_resources.recipes.popitem(last=False)
+    _text_resources.last_recipe = key, recipe
+
+
+def paint_text_recipe(recipe, font_path, identity, background, foreground, ratio, fallback):
+    from PIL import Image
+    canvas, xy, wrapped, size, spacing, alignment, layout, text_height, pad, mask = recipe
+    patch = Image.new("RGB", canvas, tuple(background))
+    patch.paste(tuple(foreground), (0, 0), mask)
+    return compact_text_patch(patch, dict(layout, background=background, foreground=foreground,
+                                        contrast=ratio, color_fallback=fallback), text_height, pad)
+
+
 def make_patch(track, dimensions, font_path, settings):
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     angle = track.get("rotation", 0)
     if angle:
@@ -151,7 +236,7 @@ def make_patch(track, dimensions, font_path, settings):
         upright = dict(track, rotation=0, bbox=rotate_box(track["bbox"], dimensions, angle))
         patch, _, layout = make_patch(upright, upright_dimensions, font_path, settings)
         patch = patch.rotate(-angle, expand=True)
-        for key in ("bbox", "original_bbox"):
+        for key in ("bbox", "original_bbox", "erase_bbox", "fit_bbox"):
             if key in layout:
                 layout[key] = rotate_box(layout[key], upright_dimensions, 360-angle)
         layout["rotation"] = angle
@@ -170,23 +255,28 @@ def make_patch(track, dimensions, font_path, settings):
             raise ValueError(f"Track {track['id']} requires an RGB {key} color.")
     palette = [style["foreground"], *(list(bytes.fromhex(color[1:])) for color in settings["foreground_palette"])]
     background, foreground, ratio, fallback = readable_colors(style["background"], palette, settings["minimum_contrast"])
-    patch = Image.new("RGB", (width, height), tuple(background))
-    draw = ImageDraw.Draw(patch)
     original_box = list(box)
     minimum_size = settings["minimum_font_size"]
     if minimum_size > 2*max(dimensions):
         raise ValueError("minimum_font_size is too large for the video frame.")
-    max_size = max(settings["minimum_font_size"], round((y1-y0)/max(1, track.get("line_count", 1))))
+    # Corrected/translated text can have different line breaks from the OCR.
+    # Size every element from the text being rendered, retaining raw evidence.
+    line_count = len(text.splitlines())
+    max_size = max(settings["minimum_font_size"], round((y1-y0)/max(1, line_count)))
     # Guard manual JSON edits from allocating arbitrarily large fonts.
     max_size = max(minimum_size, min(max_size, height, 512))
+    font_stat = Path(font_path).stat()
+    font_identity = str(font_path), font_stat.st_mtime_ns, font_stat.st_size
+    recipe_key = (font_identity, text, tuple(original_box), tuple(dimensions), minimum_size, max_size, pad)
+    recipe = getattr(_text_resources, "base_recipes", {}).get(recipe_key)
+    if recipe is None:
+        recipe = getattr(_text_resources, "recipes", {}).get(recipe_key)
+    if recipe is not None:
+        _text_resources.last_recipe = recipe_key, recipe
+        return paint_text_recipe(recipe, font_path, font_identity, background, foreground, ratio, fallback)
+    draw = ImageDraw.Draw(Image.new("L", (1, 1)))
     for size in range(max_size, minimum_size-1, -1):
-        font = ImageFont.truetype(font_path, size)
-        missing = font.getmask("\U0010ffff")
-        missing_key = (missing.size, bytes(missing))
-        for char in set(text)-set("\n\r\t "):
-            mask = font.getmask(char)
-            if (mask.size, bytes(mask)) == missing_key:
-                raise ValueError(f"Font lacks character {char!r}; choose another --font.")
+        font = render_font(font_path, size, font_identity)
         spacing = max(1, round(size*0.15))
         wrapped = wrap_text(draw, text, font, width-2*pad)
         if wrapped is None:
@@ -194,31 +284,31 @@ def make_patch(track, dimensions, font_path, settings):
         extent = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
         tw, th = extent[2]-extent[0], extent[3]-extent[1]
         if tw <= width-2*pad and th <= height-2*pad:
+            validate_font_characters(font, text)
             multiline = "\n" in wrapped
             left = pad if multiline else (width-tw)/2
-            draw.multiline_text((left-extent[0], (height-th)/2-extent[1]), wrapped,
-                                font=font, fill=tuple(foreground), spacing=spacing,
-                                align="left" if multiline else "center")
-            return patch, tuple(box[:2]), {"font_size": size, "lines": wrapped.splitlines(), "bbox": box,
-                                         "background": background, "foreground": foreground,
-                                         "contrast": ratio, "color_fallback": fallback, "enlarged": False}
+            layout = {"font_size": size, "lines": wrapped.splitlines(), "bbox": box,
+                      "background": background, "foreground": foreground,
+                      "contrast": ratio, "color_fallback": fallback, "enlarged": False}
+            remember_text_recipe(recipe_key, ((width, height), (left-extent[0], (height-th)/2-extent[1]),
+                                 wrapped, size, spacing, "left" if multiline else "center", layout, th, pad))
+            return paint_text_recipe(_text_resources.last_recipe[1], font_path, font_identity,
+                                     background, foreground, ratio, fallback)
     # The last attempt always uses the minimum font. Keep it when expanding;
     # retrying a larger font would make the fallback unnecessarily obtrusive.
+    validate_font_characters(font, text)
     box, wrapped, extent, growth = enlarged_layout(draw, text, font, original_box, dimensions, pad, spacing)
     width, height = box[2]-box[0], box[3]-box[1]
-    patch = Image.new("RGB", (width, height), tuple(background))
-    draw = ImageDraw.Draw(patch)
     tw, th = extent[2]-extent[0], extent[3]-extent[1]
     multiline = "\n" in wrapped
     left = pad if multiline else (width-tw)/2
-    draw.multiline_text((left-extent[0], (height-th)/2-extent[1]), wrapped,
-                        font=font, fill=tuple(foreground), spacing=spacing,
-                        align="left" if multiline else "center")
-    return patch, tuple(box[:2]), {"font_size": minimum_size, "lines": wrapped.splitlines(), "bbox": box,
-                                 "original_bbox": original_box, "enlarged": True,
-                                 "growth_pixels": growth,
-                                 "background": background, "foreground": foreground,
-                                 "contrast": ratio, "color_fallback": fallback}
+    layout = {"font_size": minimum_size, "lines": wrapped.splitlines(), "bbox": box,
+              "original_bbox": original_box, "enlarged": True, "fit_bbox": list(box), "growth_pixels": growth,
+              "background": background, "foreground": foreground, "contrast": ratio, "color_fallback": fallback}
+    remember_text_recipe(recipe_key, ((width, height), (left-extent[0], (height-th)/2-extent[1]),
+                         wrapped, minimum_size, spacing, "left" if multiline else "center", layout, th, pad))
+    return paint_text_recipe(_text_resources.last_recipe[1], font_path, font_identity,
+                             background, foreground, ratio, fallback)
 
 
 def frame_sampled_track(track, image, dimensions, settings, *, pixels=None):
@@ -232,7 +322,7 @@ def frame_sampled_track(track, image, dimensions, settings, *, pixels=None):
     return dict(track, style=style)
 
 
-def frame_sampled_tracks(tracks, image, dimensions, settings, *, pixels=None):
+def frame_sampled_tracks(tracks, image, dimensions, settings, *, pixels=None, group_cache=None, style_overrides=None):
     """Share border estimates within connected overlaps on this original frame.
 
     Callers supply only the tracks actually rendered on the current frame.
@@ -242,25 +332,39 @@ def frame_sampled_tracks(tracks, image, dimensions, settings, *, pixels=None):
     from .visual_text import estimate_background
 
     grouped = settings.get("text_background_sampling", "grouped") == "grouped"
-    groups = []
-    for track in tracks:
-        box = track["bbox"]
-        touching = [group for group in groups if any(
-            min(box[2], other["bbox"][2]) > max(box[0], other["bbox"][0]) and
-            min(box[3], other["bbox"][3]) > max(box[1], other["bbox"][1])
-            for other in group)] if grouped else []
-        merged = [track]
-        for group in touching:
-            merged.extend(group)
-            groups.remove(group)
-        groups.append(merged)
-    if pixels is None and any(len(group) > 1 or group[0].get("sample_background") for group in groups):
-        import numpy as np
-        # All estimates use original pixels, before callers draw any overlays.
-        pixels = np.asarray(image.convert("RGB"))
+    key = grouped, tuple(tuple(track["bbox"]) for track in tracks)
+    groups = group_cache.get(key) if group_cache is not None else None
+    if groups is None:
+        groups = []
+        for index, track in enumerate(tracks):
+            box = track["bbox"]
+            touching = [group for group in groups if any(
+                min(box[2], tracks[other]["bbox"][2]) > max(box[0], tracks[other]["bbox"][0]) and
+                min(box[3], tracks[other]["bbox"][3]) > max(box[1], tracks[other]["bbox"][1])
+                for other in group)] if grouped else []
+            merged = [index]
+            for group in touching:
+                merged.extend(group)
+                groups.remove(group)
+            groups.append(merged)
+        if group_cache is not None:
+            group_cache[key] = groups
+            if len(group_cache) > 64:
+                group_cache.pop(next(iter(group_cache)))
+    groups = [[tracks[index] for index in group] for group in groups]
     sampled = {}
     sx, sy = image.width / dimensions[0], image.height / dimensions[1]
     for group in groups:
+        interpolated = [style_overrides[track["id"]] for track in group
+                        if style_overrides and track["id"] in style_overrides]
+        if interpolated:
+            # Keep a common background for an overlapping group. If several
+            # members move, combine their interpolated colors, not frame pixels.
+            from .motion_colors import combined_style
+            style = combined_style(interpolated, settings)
+            for track in group:
+                sampled[track["id"]] = dict(track, style=style)
+            continue
         if len(group) == 1:
             track = group[0]
             sampled[track["id"]] = frame_sampled_track(track, image, dimensions, settings, pixels=pixels)
@@ -299,6 +403,9 @@ def patch_overlap_tracks(track, layout, tracks, timestamp=None):
         return
     from .visual_timeline import display_spans, active_at
     box = layout["bbox"]
+    if "erase_bbox" in layout:
+        erase = layout["erase_bbox"]
+        box = [min(box[0], erase[0]), min(box[1], erase[1]), max(box[2], erase[2]), max(box[3], erase[3])]
     for other in tracks:
         if other["id"] == track["id"] or other.get("copy_backup", False) or other.get("merge_hidden", False):
             continue
@@ -331,20 +438,112 @@ def patch_render_intervals(track, layout, tracks):
     return allowed, blocked
 
 
+class FramePainter:
+    """Independent compositing state; no video decoder/encoder crosses processes."""
+    def __init__(self, tracks, layouts, patches, dimensions, settings, font, motion, workers, recipes=None,
+                 motion_colors=None, in_place=False):
+        self.tracks, self.layouts, self.patches = tracks, layouts, patches
+        self.dimensions, self.settings, self.font = dimensions, settings, font
+        self.motion, self.workers = motion, workers
+        self.motion_colors, self.in_place = motion_colors, in_place
+        _text_resources.base_recipes = recipes or {}
+        self.dynamic_patches, self.layout_cache, self.dynamic_bytes = OrderedDict(), OrderedDict(), 0
+        self.group_cache = OrderedDict()
+        self.geometry_ids, self.geometry_until, self.geometry_at = None, -math.inf, -math.inf
+        self.moved_tracks, self.geometry_reuses = {}, 0
+
+    def paint(self, image, t, active):
+        from .visual_motion import shifted_layout
+        dynamic_patches, layout_cache, dynamic_bytes = self.dynamic_patches, self.layout_cache, self.dynamic_bytes
+        identifiers = tuple(active)
+        if identifiers == self.geometry_ids and self.geometry_at <= t < self.geometry_until:
+            moved_tracks = self.moved_tracks
+            self.geometry_reuses += 1
+        else:
+            moved_tracks = {identifier: self.motion.move(self.tracks[identifier], t) for identifier in active}
+            self.moved_tracks = moved_tracks
+            self.geometry_ids, self.geometry_at = identifiers, t
+            self.geometry_until = min((self.motion.static_until(self.tracks[identifier], t)
+                                       for identifier in active), default=math.inf)
+        sampled_tracks = frame_sampled_tracks(
+            list(moved_tracks.values()), image, self.dimensions, self.settings, group_cache=self.group_cache,
+            style_overrides=(self.motion_colors.styles_at(t, active, self.settings) if self.motion_colors else None))
+        prepared = []
+        for identifier in active:
+            patch, position = self.patches[identifier]
+            layout = self.layouts[identifier]
+            sampled = sampled_tracks[identifier]
+            if sampled is not self.tracks[identifier]:
+                style = sampled["style"]
+                key = (identifier, tuple(style["background"]), tuple(style["foreground"]))
+                if key not in dynamic_patches:
+                    base_sampled = dict(self.tracks[identifier], style=sampled["style"])
+                    new_patch, new_position, new_layout = make_patch(base_sampled, self.dimensions, self.font, self.settings)
+                    dynamic_patches[key] = (new_patch, new_position, new_layout)
+                    dynamic_bytes += new_patch.width * new_patch.height * 3
+                patch, position, layout = dynamic_patches[key]
+                dynamic_patches.move_to_end(key)
+                while len(dynamic_patches) > 64 or dynamic_bytes > max(1, 32 * 1024 * 1024 // self.workers):
+                    old_patch, _, _ = dynamic_patches.popitem(last=False)[1]
+                    dynamic_bytes -= old_patch.width * old_patch.height * 3
+            moved = moved_tracks[identifier]
+            dx = moved["bbox"][0] - self.tracks[identifier]["bbox"][0]
+            dy = moved["bbox"][1] - self.tracks[identifier]["bbox"][1]
+            if dx or dy:
+                layout = shifted_layout(layout, dx, dy)
+            prepared.append({"id": identifier, "patch": patch, "layout": layout})
+        image, diagnostics = compose_patches(image, prepared, self.dimensions,
+                                             self.settings["minimum_font_size"], layout_cache=layout_cache,
+                                             in_place=self.in_place)
+        self.dynamic_bytes = dynamic_bytes
+        return image, diagnostics
+
+
 def render_video(args, media, destination, document, settings):
     inherit_warnings(document)
     import av
     from .video_translation import stage_json
 
     settings = dict(settings)
+    if getattr(args, "_render_b_frames", None) is not None:
+        settings["_render_b_frames"] = args._render_b_frames
+    render_threads = render_thread_count(getattr(args, "render_threads", None))
+    # Benchmark tooling can still select the previous frame-worker implementation.
+    chunk_mode = getattr(args, "_render_chunks", render_threads > 1)
+    print(f"Rendering visual text with {render_threads} worker(s) "
+          f"({'independent chunks' if chunk_mode else 'processes' if render_threads > 1 else 'single process'}).")
     args.resolved_visual_font = resolve_font(args, settings, document)
     mode = getattr(args, "text_background_sampling", None) or settings.get("text_background_sampling", "grouped")
     settings["text_background_sampling"] = mode
+    from .visual_motion import TextMotion, distance_percent, shifted_layout
+    threshold = getattr(args, "text_motion_distance_percent", None)
+    if threshold is None:
+        threshold = settings.get("text_motion_distance_percent", 3.0)
+    settings["text_motion_distance_percent"] = distance_percent(threshold)
+    timeline = document.get("_render_timeline")
+    motion_source = timeline["document"] if timeline else document
+    render_text_motion = getattr(args, "render_text_motion", True)
+    if render_text_motion:
+        print(f"Preparing visual motion for {len(motion_source['tracks'])} regions...", flush=True)
+    else:
+        print("Text motion disabled; using saved positions and visibility.", flush=True)
+    motion_started = time.monotonic()
+    motion = TextMotion(motion_source, threshold, enabled=render_text_motion)
+    tracks = [motion.timeline(track) for track in motion_source["tracks"]]
+    motion_sampling_tracks = tracks
+    if timeline:
+        from .visual_motion import window_tracks
+        tracks = window_tracks(tracks, timeline["offset"], document["source"]["duration"])
+        motion = motion.rebased(timeline["offset"])
+    document = dict(document, tracks=tracks)
+    motion_seconds = time.monotonic()-motion_started
+    if render_text_motion:
+        print(f"Visual motion prepared in {motion_seconds:.1f}s.", flush=True)
     hide_text_for_review = getattr(args, "hide_text_for_review", False)
 
     report_path = destination.with_suffix(".render.json")
     entries, report_tracks = [], []
-    base_layouts, overlap_layouts = {}, []
+    base_layouts, overlap_layouts, text_recipes = {}, [], {}
     dimensions = document["source"]["width"], document["source"]["height"]
     duration = document["source"]["duration"]
     from .time_range import has_range
@@ -352,18 +551,30 @@ def render_video(args, media, destination, document, settings):
     ranged = has_range(args)
     narration_start = (Fraction(str(narration_range_start(args.translated_audio)))
                        if args.translated_audio else Fraction(0))
-    progress = VideoProgress("Rendering visual text", duration)
     last_elapsed = 0.0
-    for track in document["tracks"]:
+    preparation_started = time.monotonic()
+
+    def prepare_track(track):
         reason = track_render_reason(track, hide_text_for_review=hide_text_for_review)
-        if reason is None:
-            try:
-                patch, position, layout = make_patch(track, dimensions, args.resolved_visual_font, settings)
+        if reason is not None:
+            return track, reason, None
+        try:
+            patch, position, layout = make_patch(track, dimensions, args.resolved_visual_font, settings)
+            intervals, blocked = patch_render_intervals(track, layout, document["tracks"])
+            if not intervals:
+                check_patch_overlap(track, layout, document["tracks"])
+            return track, None, (patch, position, layout, intervals, blocked,
+                                 getattr(_text_resources, "last_recipe", None))
+        except ValueError as error:
+            return track, str(error), None
+
+    with closing(ordered_render_map(prepare_track, document["tracks"], render_threads)) as prepared_tracks:
+        for track, reason, prepared in prepared_tracks:
+            if reason is None:
+                patch, position, layout, intervals, blocked, recipe = prepared
+                if recipe is not None:
+                    text_recipes[recipe[0]] = recipe[1]
                 base_layouts[track["id"]] = layout
-                # A padded block must not cover another label, translated or otherwise.
-                intervals, blocked = patch_render_intervals(track, layout, document["tracks"])
-                if not intervals:
-                    check_patch_overlap(track, layout, document["tracks"])
                 for start, end in intervals:
                     entries.append((start, end, patch, position, track["id"]))
                 report = {"id": track["id"], "rendered": True,
@@ -374,23 +585,103 @@ def render_video(args, media, destination, document, settings):
                     report.update(rendered_intervals=[{"start": start, "end": end} for start, end in intervals],
                                   blocked_intervals=blocked)
                 report_tracks.append(report)
-            except ValueError as error:
-                reason = str(error)
-        if reason:
-            print(f"Visual track {track['id']} kept unchanged: {reason}", file=sys.stderr)
-            report_tracks.append({"id": track["id"], "rendered": False, "reason": reason})
+            else:
+                # Ordinary excluded/hidden regions are already recorded in the
+                # report; thousands of per-region console lines delay startup.
+                if getattr(args, "verbose", False) or track_render_reason(track, hide_text_for_review=hide_text_for_review) is None:
+                    print(f"Visual track {track['id']} kept unchanged: {reason}", file=sys.stderr)
+                report_tracks.append({"id": track["id"], "rendered": False, "reason": reason})
+    from .render_statistics import motion_frame_statistics
+    with av.open(str(media)) as statistics_video:
+        statistics_stream = statistics_video.streams.video[0]
+        motion_statistics = motion_frame_statistics(
+            motion, {track["id"]: track for track in document["tracks"]},
+            [(entry[0], entry[1], entry[4]) for entry in entries], duration,
+            statistics_stream.average_rate or Fraction(25),
+            Fraction(str(document["source"]["time_origin"]))-stream_start(statistics_stream))
+    print(f"Text motion estimate ({motion_statistics['frame_rate']:g} fps): "
+          f"{motion_statistics['moving_text_frames']:,}/{motion_statistics['text_frames']:,} "
+          f"frames with rendered text moving ({motion_statistics['moving_text_percent']:.1f}%); "
+          f"{motion_statistics['static_only_text_frames']:,} static-only text frames.", flush=True)
+    from .motion_colors import prepare_motion_colors
+    from .visual_timeline import display_spans
+    selected_ids = {track["id"] for track in document["tracks"]}
+    sampling_tracks = {track["id"]: track for track in motion_sampling_tracks
+                       if track_render_reason(track, hide_text_for_review=hide_text_for_review) is None
+                       and (track["id"] not in selected_ids or track["id"] in base_layouts)}
+    sampling_offset = timeline["offset"] if timeline else 0
+    sampling_intervals = [(start-sampling_offset, end-sampling_offset, identifier)
+                          for identifier, track in sampling_tracks.items() for start, end in display_spans(track)]
+    color_started = time.monotonic()
+    if render_text_motion:
+        print("Preparing background colors at motion anchors...", flush=True)
+        motion_colors, motion_color_metrics = prepare_motion_colors(
+            media, Fraction(str(document["source"]["time_origin"])), motion,
+            {track["id"]: track for track in document["tracks"] if track["id"] in base_layouts},
+            [(entry[0], entry[1], entry[4]) for entry in entries], settings,
+            sampling_tracks=sampling_tracks, sampling_intervals=sampling_intervals)
+        motion_color_seconds = time.monotonic()-color_started
+        print(f"Motion colors prepared from {motion_color_metrics['motion_color_anchor_frames']:,} "
+              f"anchor frames in {motion_color_seconds:.1f}s.", flush=True)
+    else:
+        from .motion_colors import MotionColors
+        motion_colors = MotionColors()
+        motion_color_metrics = {"motion_color_anchor_frames": 0, "motion_color_intervals": 0}
+        motion_color_seconds = 0.0
+    for track_report in report_tracks:
+        if track_report["id"] in motion_colors.records:
+            track_report["background_sampling"] = "motion-anchor-interpolation-with-frame-fallback"
+    preparation_seconds = time.monotonic()-preparation_started
+    progress = VideoProgress("Rendering visual text", duration)
     entries.sort(key=lambda e: e[0])
+    render_tracks = {track["id"]: track for track in document["tracks"]}
+    painter_context = dict(
+        tracks={identifier: {key: value for key, value in track.items() if key in
+            {"id", "bbox", "polygon", "style", "rotation", "sample_background", "translated_text"}}
+            for identifier, track in render_tracks.items() if identifier in base_layouts},
+        layouts=base_layouts,
+        patches={entry[4]: (entry[2], entry[3]) for entry in entries},
+        dimensions=dimensions, settings=settings, font=args.resolved_visual_font,
+        motion=motion, workers=render_threads, recipes=text_recipes,
+        motion_colors=motion_colors, in_place=True)
+    origin = Fraction(str(document["source"]["time_origin"]))
+    chunk_metrics = {}
     temporary = temporary_path(destination)
     report_temporary = None
     count = 0
     try:
         with ExitStack() as stack:
+            chunks = None
+            if chunk_mode:
+                from tempfile import TemporaryDirectory
+                from .render_chunks import render_chunks
+                folder = stack.enter_context(TemporaryDirectory(prefix="visual-chunks-", dir=destination.parent))
+                print("Initializing independent video chunk workers...", flush=True)
+                chunks, chunk_metrics = render_chunks(
+                    media, Path(folder), painter_context, entries, origin, duration, ranged,
+                    render_threads, progress, getattr(args, "_render_chunk_count", None))
+                count = sum(chunk["frames"] for chunk in chunks)
+                last_elapsed = duration
+                previous_plan = None
+                for chunk in chunks:
+                    for timestamp, diagnostics in chunk["layouts"]:
+                        if diagnostics != previous_plan:
+                            overlap_layouts.append({"start": timestamp, **(diagnostics if diagnostics is not None else
+                                {"placements": [], "remaining_overlaps": [], "passes": []})})
+                            previous_plan = diagnostics
+                first_chunk = next((chunk for chunk in chunks if chunk["frames"]), None)
+                if first_chunk is None:
+                    raise ValueError("No video frames were rendered.")
+                chunk_template = stack.enter_context(av.open(str(first_chunk["path"])))
             video = stack.enter_context(av.open(str(media)))
             # Independent demuxers allow bounded, DTS-ordered merging with delayed video encoding.
             original_audio = stack.enter_context(av.open(str(media)))
             translated = (stack.enter_context(av.open(str(args.translated_audio))) if args.translated_audio else None)
             output = stack.enter_context(av.open(str(temporary), "w", format="mp4", options={"movflags": "+faststart"}))
             source = video.streams.video[0]
+            codec_threads = getattr(args, "_render_codec_threads", None)
+            if codec_threads is not None or render_threads > 1:
+                source.codec_context.thread_count = codec_threads if codec_threads is not None else render_threads
             if (source.width, source.height) != dimensions:
                 raise ValueError("Visual JSON dimensions do not match the original video.")
             output.metadata.update(video.metadata)
@@ -400,12 +691,19 @@ def render_video(args, media, destination, document, settings):
             mapping, retained, replacement, encoded = {}, [], None, None
             for stream in video.streams:
                 if stream.type == "video":
-                    encoded = output.add_stream(settings["encoder"], rate=source.average_rate or Fraction(25))
-                    encoded.width, encoded.height, encoded.pix_fmt = source.width, source.height, "yuv420p"
-                    encoded.time_base = source.time_base
-                    encoded.codec_context.time_base = source.time_base
-                    encoded.codec_context.sample_aspect_ratio = source.codec_context.sample_aspect_ratio or Fraction(1)
-                    encoded.options = {"crf": str(settings["crf"]), "preset": settings["preset"]}
+                    if chunk_mode:
+                        encoded = copy_stream(output, chunk_template.streams.video[0])
+                    else:
+                        encoded = output.add_stream(settings["encoder"], rate=source.average_rate or Fraction(25))
+                        if codec_threads is not None or render_threads > 1:
+                            encoded.codec_context.thread_count = codec_threads if codec_threads is not None else render_threads
+                        encoded.width, encoded.height, encoded.pix_fmt = source.width, source.height, "yuv420p"
+                        encoded.time_base = source.time_base
+                        encoded.codec_context.time_base = source.time_base
+                        encoded.codec_context.sample_aspect_ratio = source.codec_context.sample_aspect_ratio or Fraction(1)
+                        encoded.options = {"crf": str(settings["crf"]), "preset": settings["preset"]}
+                        if getattr(args, "_render_b_frames", None) is not None:
+                            encoded.options["bf"] = str(args._render_b_frames)
                     encoded.metadata.update(source.metadata)
                     encoded.disposition = source.disposition
                 elif selected is not None and stream.index == selected.index:
@@ -422,7 +720,6 @@ def render_video(args, media, destination, document, settings):
                 replacement.metadata.update({"language": codes.get(args.target_language, "und"),
                                              "title": f"Translated narration ({args.target_language})"})
             output.start_encoding()
-            origin = Fraction(str(document["source"]["time_origin"]))
             end = origin + Fraction(str(document["source"]["duration"]))
             if narration and narration.duration is not None:
                 audio_origin = (stream_start(selected) if selected else stream_start(source)) + narration_start
@@ -431,14 +728,28 @@ def render_video(args, media, destination, document, settings):
                     warn('NARRATION_PAST_PICTURE', f"Narration extends {float(overrun):.1f}s past picture; audio is preserved.",
                          overrun_seconds=float(overrun))
 
-            def video_packets():
-                nonlocal count, last_elapsed
+            painter = FramePainter(**painter_context)
+
+            def paint_frame(job):
+                frame, t, active = job
+                if active:
+                    image, diagnostics = painter.paint(frame.to_image(), t, [entry[4] for entry in active])
+                    rendered = av.VideoFrame.from_image(image)
+                else:
+                    diagnostics = None
+                    rendered = frame.reformat(format="yuv420p")
+                rendered.pts = (round((frame.pts * frame.time_base - origin) / frame.time_base)
+                                if ranged else frame.pts)
+                rendered.time_base = frame.time_base
+                rendered.pict_type = 0
+                frame_duration = getattr(frame, "duration", 0)
+                step = float(frame_duration*frame.time_base) if frame_duration else 1/float(source.average_rate or 25)
+                return rendered, t, step, diagnostics
+
+            def frame_jobs():
                 next_entry, active = 0, []
-                render_tracks = {track["id"]: track for track in document["tracks"]}
-                dynamic_patches = OrderedDict()
-                layout_cache = OrderedDict()
-                previous_plan = None
-                dynamic_bytes = 0
+                if origin > stream_start(source):
+                    video.seek(int(origin / source.time_base), stream=source, backward=True)
                 for frame in video.decode(source):
                     validate_picture(frame)
                     if frame.pts is None or frame.time_base is None:
@@ -454,53 +765,34 @@ def render_video(args, media, destination, document, settings):
                         if entry[1] > t:
                             active.append(entry)
                         next_entry += 1
-                    if active:
-                        image = frame.to_image()
-                        sampled_tracks = frame_sampled_tracks(
-                            [render_tracks[entry[4]] for entry in active], image, dimensions, settings)
-                        prepared = []
-                        for _, _, patch, position, identifier in active:
-                            layout = base_layouts[identifier]
-                            sampled = sampled_tracks[identifier]
-                            if sampled is not render_tracks[identifier]:
-                                style = sampled["style"]
-                                key = (identifier, tuple(style["background"]), tuple(style["foreground"]))
-                                if key not in dynamic_patches:
-                                    new_patch, new_position, new_layout = make_patch(sampled, dimensions, args.resolved_visual_font, settings)
-                                    dynamic_patches[key] = (new_patch, new_position, new_layout)
-                                    dynamic_bytes += new_patch.width * new_patch.height * 3
-                                patch, position, layout = dynamic_patches[key]
-                                dynamic_patches.move_to_end(key)
-                                while len(dynamic_patches) > 64 or dynamic_bytes > 32 * 1024 * 1024:
-                                    old_patch, _, _ = dynamic_patches.popitem(last=False)[1]
-                                    dynamic_bytes -= old_patch.width * old_patch.height * 3
-                            prepared.append({"id": identifier, "patch": patch, "layout": layout})
-                        image, diagnostics = compose_patches(image, prepared, dimensions,
-                                                             settings["minimum_font_size"], layout_cache=layout_cache)
+                    yield frame, t, tuple(active)
+
+            def video_packets():
+                nonlocal count, last_elapsed
+                previous_plan = None
+                if render_threads == 1:
+                    progress.started = time.monotonic()
+                from .render_processes import process_render_frames
+                rendered_jobs = (process_render_frames(frame_jobs(), painter_context, render_threads,
+                                 lambda: setattr(progress, "started", time.monotonic()), origin, ranged,
+                                 source.average_rate or 25)
+                                 if render_threads > 1 else ordered_render_map(paint_frame, frame_jobs(), 1))
+                with closing(rendered_jobs) as rendered_frames:
+                    for rendered, t, step, diagnostics in rendered_frames:
                         if diagnostics != previous_plan:
-                            overlap_layouts.append({"start": t, **diagnostics})
+                            overlap_layouts.append({"start": t, **(diagnostics if diagnostics is not None else
+                                {"placements": [], "remaining_overlaps": [], "passes": []})})
                             previous_plan = diagnostics
-                        rendered = av.VideoFrame.from_image(image)
-                    else:
-                        if previous_plan is not None:
-                            overlap_layouts.append({"start": t, "placements": [], "remaining_overlaps": [], "passes": []})
-                            previous_plan = None
-                        rendered = frame.reformat(format="yuv420p")
-                    rendered.pts = (round((frame.pts * frame.time_base - origin) / frame.time_base)
-                                    if ranged else frame.pts)
-                    rendered.time_base = frame.time_base
-                    rendered.pict_type = 0
-                    for packet in encoded.encode(rendered):
-                        yield packet.dts*packet.time_base, encoded, packet
-                    count += 1
-                    frame_duration = getattr(frame, "duration", 0)
-                    step = float(frame_duration*frame.time_base) if frame_duration else 1/float(source.average_rate or 25)
-                    last_elapsed = max(last_elapsed, t+step)
-                    progress.update(last_elapsed, f"{count} frames")
+                        for packet in encoded.encode(rendered):
+                            yield packet.dts*packet.time_base, encoded, packet
+                        count += 1
+                        last_elapsed = max(last_elapsed, t+step)
+                        progress.update(last_elapsed, f"{count} frames")
                 for packet in encoded.encode():
                     yield packet.dts*packet.time_base, encoded, packet
 
-            def trim(iterator, lower=origin, upper=end):
+            def trim(iterator, lower=origin, upper=end, target_count=1):
+                past_end = set()
                 for stamp, target, packet in iterator:
                     if not ranged:
                         yield stamp, target, packet
@@ -508,6 +800,9 @@ def render_video(args, media, destination, document, settings):
                     if stamp < lower:
                         continue
                     if ranged and stamp >= upper:
+                        past_end.add(target.index)
+                        if len(past_end) == target_count:
+                            break
                         continue
                     shift = round(origin / packet.time_base)
                     if packet.pts is not None:
@@ -516,12 +811,22 @@ def render_video(args, media, destination, document, settings):
                         packet.dts -= shift
                     yield stamp - origin, target, packet
 
-            sources = [video_packets()]
+            if chunk_mode:
+                from .render_chunks import chunk_packets
+                print("Concatenating encoded video chunks and attaching audio...", flush=True)
+                sources = [chunk_packets(chunks, encoded)]
+            else:
+                sources = [video_packets()]
+            stack.callback(sources[0].close)
             if retained:
-                sources.append(trim(packets(original_audio, retained, mapping)))
+                if ranged:
+                    original_audio.seek(int(origin * av.time_base), backward=True)
+                sources.append(trim(packets(original_audio, retained, mapping), target_count=len(retained)))
             if translated:
                 offset = ((stream_start(selected) if selected else stream_start(source))
                           + narration_start - stream_start(narration))
+                if ranged:
+                    translated.seek(max(0, int((origin-offset) * av.time_base)), backward=True)
                 sources.append(trim(packets(translated, [narration], {narration.index: replacement}, offset)))
             for _, target, packet in heapq.merge(*sources, key=lambda v: v[0]):
                 packet.stream = target
@@ -531,7 +836,23 @@ def render_video(args, media, destination, document, settings):
         report_temporary = stage_json(report_path, attach_warnings({
             "schema_version": "1.0", "kind": "visual-render", "source": document["source"],
             "target_language": args.target_language,
+            "render_threads": render_threads,
+            "render_parallelism": "chunks" if chunk_mode else "processes" if render_threads > 1 else "single",
+            **chunk_metrics,
+            "rendering_seconds": time.monotonic()-progress.started,
+            "preparation_seconds": preparation_seconds,
+            "motion_preparation_seconds": motion_seconds,
+            "text_motion_statistics": motion_statistics,
+            "motion_color_preparation_seconds": motion_color_seconds,
+            **motion_color_metrics,
             "text_background_sampling": mode,
+            "render_text_motion": render_text_motion,
+            "text_motion_distance_percent": motion.threshold,
+            "text_motion": [{"id": identifier, "next_id": record[6], "start": record[0], "end": record[1],
+                             "velocity_x": (record[4]-record[2])/(record[1]-record[0]),
+                             "velocity_y": (record[5]-record[3])/(record[1]-record[0]),
+                             "distance_percent": record[7]} for identifier, records in motion.records.items()
+                            for record in records],
             "hide_text_for_review": hide_text_for_review,
             "video": str(destination), "frames": count, "font": str(args.resolved_visual_font),
             "translated_audio": str(args.translated_audio) if args.translated_audio else None,
@@ -540,6 +861,7 @@ def render_video(args, media, destination, document, settings):
         publish(report_temporary, report_path, args.overwrite)
         progress.update(last_elapsed, f"{count} frames", complete=True)
     finally:
+        _text_resources.base_recipes = {}
         temporary.unlink(missing_ok=True)
         if report_temporary is not None:
             report_temporary.unlink(missing_ok=True)

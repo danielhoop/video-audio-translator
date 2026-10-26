@@ -36,6 +36,10 @@ def select_visual_range(document, args, duration):
         track["start"], track["end"] = left - start, right - start
         tracks.append(track)
     result["tracks"] = tracks
+    # Rendering must build motion from the complete timeline, including anchors
+    # and predecessor tracks just outside the requested window. This reference is
+    # transient; neither the visual input nor the render report serializes it.
+    result["_render_timeline"] = {"document": document, "offset": offset}
     return result
 
 

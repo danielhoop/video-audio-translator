@@ -97,7 +97,9 @@ COMMAND_HELP = {
         "Use this for written text inside a video: signs, captions or title cards. It is separate from translating "
         "spoken narration. It samples frames, recognizes text with OCR, translates it and can render translated overlays.\n\n"
         "Intermediate visual JSON and crop images support review. Stop after extraction or translation, inspect "
-        "the result with review-video-text, then resume rendering. Stage/skip settings determine which operations run."
+        "the result with review-video-text, then resume rendering. Select saved visual JSON as Input to skip OCR "
+        "automatically; rendering uses its recorded video path. Input suggestions include videos and visual JSON files. "
+        "Stage/skip settings determine which operations run."
     ),
     "group-similar-frames": (
         '"translate-video-text" groups consecutive frames to parent-child families/groups based on specific settings. '

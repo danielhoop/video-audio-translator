@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from video_audio_translator.gui_commands import (PIPELINE_STEPS, actions, command_arguments,
     display_command, parsers, path_role, pipeline_page, process_command, validate_arguments, values_from_arguments)
@@ -114,6 +114,33 @@ class CommandTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_review_command_help_uses_visual_json_input(self):
+        from video_audio_translator.visual_review import ReviewWindow
+        path = Path("reviewed.visual.en.json")
+        window = SimpleNamespace(session=SimpleNamespace(path=path, document={
+            "source_language": "de", "target_language": "en", "source": {"path": "film.mp4"}}),
+            hide_tooltip=Mock(), text_dialog=Mock())
+        ReviewWindow.translation_help(window)
+        message = window.text_dialog.call_args.args[1]
+        self.assertIn("--input", message)
+        self.assertIn(str(path), message)
+        self.assertNotIn("--ocr-output", message)
+        self.assertNotIn("--skip ocr", message)
+
+    def test_visual_stage_suggests_videos_and_visual_json_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video, audio = root / "film.mp4", root / "audio.mp3"
+            video.touch()
+            audio.touch()
+            source, translated = root / "film.visual.de.json", root / "film.visual.en.json"
+            for path, stage in ((source, "ocr"), (translated, "translated")):
+                path.write_text(json.dumps({"kind": "visual-text", "stage": stage, "tracks": []}), encoding="utf-8")
+            (root / "transcript.json").write_text(json.dumps({"schema_version": "1.0", "segments": []}), encoding="utf-8")
+            action = next(a for a in actions(parsers()["translate-video-text"]) if a.dest == "input")
+            actual = {item.path for item in suggestions(discover(root), path_role("translate-video-text", action), root)}
+            self.assertEqual(actual, {video, source, translated})
+
     def test_large_visual_json_is_discovered_without_filename_timestamp(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -503,7 +530,7 @@ class TkSmokeTests(unittest.TestCase):
                 output = app.runs[-1]
                 output.window.withdraw()
                 deadline = time.monotonic() + 10
-                while str(output.stop_button["state"]) != "disabled" and time.monotonic() < deadline:
+                while str(output.stop_button["text"]) != "Start command" and time.monotonic() < deadline:
                     root.update()
                     time.sleep(0.01)
                 self.assertIn("Completed successfully", output.status["text"])

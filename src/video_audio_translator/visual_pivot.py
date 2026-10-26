@@ -1,6 +1,7 @@
 """Language-aware visual translation pivots and explicit reverse synchronization."""
 
 import copy
+import math
 import sys
 
 from .models import normalize_language
@@ -93,9 +94,27 @@ def mirror_documents(source, destination, *, mirror_attributes=False, mirror_add
     validate_visual(destination)
     if mirror_added_deleted_regions and not mirror_attributes:
         raise ValueError("--mirror-added-deleted-regions requires --mirror-attributes.")
-    if source["source"] != destination["source"]:
+    # Keep media identity strict, allowing only sub-microsecond serialization
+    # differences in timeline metadata.
+    timing_fields = {"time_origin", "duration", "preview_seconds", "media_duration_seconds"}
+    source_media, destination_media = source["source"], destination["source"]
+    same_media = source_media.keys() == destination_media.keys() and all(
+        (math.isclose(left, destination_media[key], rel_tol=0, abs_tol=1e-6)
+         if key in timing_fields and isinstance(left, (int, float))
+         and isinstance(destination_media[key], (int, float))
+         else left == destination_media[key])
+        for key, left in source_media.items())
+    if not same_media:
         raise ValueError("Mirror-back requires visual JSONs for the same media and time range.")
-    source_fields, destination_fields = language_fields(source), language_fields(destination)
+    # A translated mixed-language OCR document can retain native target-language
+    # regions. Mirroring to its original OCR document selects the source fields.
+    original_source = (destination.get("stage") == "ocr"
+                       and source["source_language"] == destination["source_language"]
+                       and source.get("secondary_source_language") == destination.get("secondary_source_language"))
+    if original_source:
+        source_fields = destination_fields = {normalize_language(source["source_language"]): "text"}
+    else:
+        source_fields, destination_fields = language_fields(source), language_fields(destination)
     shared = source_fields.keys() & destination_fields.keys()
     if len(shared) != 1:
         raise ValueError("Mirror-back requires exactly one overlapping language.")
@@ -117,18 +136,25 @@ def mirror_documents(source, destination, *, mirror_attributes=False, mirror_add
     tracks = []
     for incoming in source["tracks"]:
         old = previous.get(incoming["id"])
+        native_source = (original_source and incoming.get("language", language)
+                         in {language, destination.get("secondary_source_language")})
         if old is None:
-            if (src_field != "text" or dst_field != "translated_text"
+            same_source_language = (src_field == dst_field == "text"
+                                    and source["source_language"] == destination["source_language"]
+                                    and (incoming.get("language", source["source_language"]) == language or native_source)
+                                    and bool(incoming.get("text", "").strip()))
+            if not same_source_language and (src_field != "text" or dst_field != "translated_text"
                     or source.get("ocr_source_language") != destination["source_language"]
                     or not incoming.get("raw_text", "").strip()):
                 raise ValueError(f"New track {incoming['id']} lacks original-language OCR evidence for mirror-back.")
             old = copy.deepcopy(incoming)
-            old["text"] = incoming["raw_text"]
-            old["language"] = destination["source_language"]
+            old["text"] = incoming["text"] if same_source_language else incoming["raw_text"]
+            old["language"] = incoming.get("language", language) if same_source_language else destination["source_language"]
             for key in ("translated_text", "dictionary_review", "translation_dictionary_review"):
                 old.pop(key, None)
         text = incoming.get(src_field)
-        if (not text or (src_field == "text" and incoming.get("language", source["source_language"]) != language)):
+        if (not text or (src_field == "text" and incoming.get("language", source["source_language"]) != language
+                         and not native_source)):
             if incoming["enabled"]:
                 raise ValueError(f"Track {incoming['id']} has no {language} text to mirror.")
             text = old.get(dst_field)
@@ -142,6 +168,8 @@ def mirror_documents(source, destination, *, mirror_attributes=False, mirror_add
         if text:
             changed = track.get(dst_field) != text
             track[dst_field] = text
+            if native_source:
+                track["language"] = incoming.get("language", language)
             track.pop("translation_dictionary_review" if dst_field == "translated_text" else "dictionary_review", None)
             if dst_field == "translated_text":
                 for key in ("translation_outdated", "_translation_request", "review_translation_error"):
@@ -170,6 +198,37 @@ def mirror_documents(source, destination, *, mirror_attributes=False, mirror_add
     return validate_visual(result)
 
 
+def confirm_region_replacement(source, destination):
+    """Warn when full mirroring may discard newer manual/merge work."""
+    from .dependencies import interactive
+    from .output import OperationCancelled
+
+    def count(document):
+        # Include hidden/excluded regions, counting a manual merged region once.
+        return sum(bool(track.get("merged_from") or track.get("manual_created"))
+                   for track in document["tracks"])
+
+    incoming, existing = count(source), count(destination)
+    if existing <= incoming:
+        return
+    message = (f"The input/source file contains {incoming} merged or manually created text regions.\n"
+               f"The output/destination file contains {existing} merged or manually created text regions.\n"
+               "This suggests that the OUTPUT FILE CONTAINS MORE RECENT CHANGES.\n"
+               "Mirroring may remove those changes.")
+    if not interactive():
+        raise ValueError(message + "\nConfirmation requires an interactive terminal. "
+                         "Check the input/output direction and rerun interactively.")
+    print(message, file=sys.stderr, flush=True)
+    print("Are you absolutely sure you want to proceed? [y,N] ",
+          end="", file=sys.stderr, flush=True)
+    try:
+        answer = input().strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in ("y", "yes"):
+        raise OperationCancelled("Cancelled. The destination file was kept unchanged.")
+
+
 def run_mirror_back(args):
     from .video_translation import load_json, save_json
     from .output import check_outputs
@@ -182,10 +241,16 @@ def run_mirror_back(args):
     if not source.is_file() or not output.is_file() or output.suffix.lower() != ".json":
         raise ValueError("Mirror-back requires existing input and output visual JSON files.")
     fingerprint = output.read_bytes()
-    result = mirror_documents(load_json(source), load_json(output),
+    source_document, destination_document = load_json(source), load_json(output)
+    result = mirror_documents(source_document, destination_document,
                               mirror_attributes=getattr(args, "mirror_attributes", False),
                               mirror_added_deleted_regions=getattr(args, "mirror_added_deleted_regions", False))
-    overwrite = check_outputs((output,), source, None, args.overwrite)
+    # Selecting mirror-back explicitly authorizes updating its existing destination.
+    # Retain an explicit --overwrite false as a refusal to replace it.
+    overwrite = check_outputs((output,), source, None,
+                              True if args.overwrite is None else args.overwrite)
+    if getattr(args, "mirror_added_deleted_regions", False):
+        confirm_region_replacement(source_document, destination_document)
     if output.read_bytes() != fingerprint:
         raise ValueError("Mirror-back destination changed while preparing the update; retry after saving/closing review.")
     from .stage_warnings import attach_warnings

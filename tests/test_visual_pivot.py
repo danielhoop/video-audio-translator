@@ -12,7 +12,7 @@ from video_audio_translator.cli import build_parser, run
 from video_audio_translator.gui_commands import actions, command_arguments, parsers, path_role
 from video_audio_translator.video_translation import validate_visual, translation_plans, translate_tracks
 from video_audio_translator.checkpoints import file_identity
-from video_audio_translator.visual_pivot import select_translation_source, mirror_documents
+from video_audio_translator.visual_pivot import select_translation_source, mirror_documents, confirm_region_replacement
 
 
 def english_document():
@@ -26,6 +26,53 @@ def english_document():
 
 
 class PivotTests(unittest.TestCase):
+    def test_region_safety_prompt_counts_union_including_hidden_and_excluded(self):
+        from video_audio_translator.output import OperationCancelled
+        source = {"tracks": [{"manual_created": True, "merged_from": ["a", "b"]}]}
+        destination = {"tracks": [
+            {"manual_created": True, "enabled": False},
+            {"merged_from": ["a", "b"], "merge_hidden": True}]}
+        for answer in ("", "n", "no"):
+            with self.subTest(answer=answer), patch("video_audio_translator.dependencies.interactive", return_value=True), \
+                    patch("builtins.input", return_value=answer), patch("sys.stderr") as stderr:
+                with self.assertRaises(OperationCancelled):
+                    confirm_region_replacement(source, destination)
+                message = "".join(call.args[0] for call in stderr.write.call_args_list)
+                self.assertIn("input/source file contains 1", message)
+                self.assertIn("output/destination file contains 2", message)
+        with patch("video_audio_translator.dependencies.interactive", return_value=True), \
+                patch("builtins.input", side_effect=EOFError), patch("sys.stderr"):
+            with self.assertRaises(OperationCancelled):
+                confirm_region_replacement(source, destination)
+        with patch("video_audio_translator.dependencies.interactive", return_value=True), \
+                patch("builtins.input", return_value="yes") as response, patch("sys.stderr"):
+            confirm_region_replacement(source, destination)
+            response.assert_called_once()
+        with patch("video_audio_translator.dependencies.interactive", return_value=False), \
+                patch("builtins.input", side_effect=AssertionError("No stdin in scripts")):
+            with self.assertRaisesRegex(ValueError, "interactive terminal"):
+                confirm_region_replacement(source, destination)
+            confirm_region_replacement(source, source)
+            confirm_region_replacement(destination, source)
+
+    def test_region_safety_decline_preserves_destination_even_with_overwrite_true(self):
+        from video_audio_translator.output import OperationCancelled
+        with tempfile.TemporaryDirectory() as folder:
+            source, output = Path(folder)/"source.json", Path(folder)/"destination.json"
+            incoming, destination = english_document(), fixture()
+            destination["tracks"][0]["manual_created"] = True
+            source.write_text(json.dumps(incoming), encoding="utf-8")
+            output.write_text(json.dumps(destination), encoding="utf-8")
+            before = output.read_bytes()
+            parser = build_parser()
+            args = parser.parse_args(["translate-visual-text", "--mirror-back", "--mirror-attributes",
+                "--mirror-added-deleted-regions", "--input", str(source), "--output", str(output), "--overwrite"])
+            with patch("video_audio_translator.dependencies.interactive", return_value=True), \
+                    patch("builtins.input", return_value="n"), patch("sys.stderr"):
+                with self.assertRaises(OperationCancelled):
+                    run(args, parser)
+            self.assertEqual(output.read_bytes(), before)
+
     def test_mixed_ocr_target_pivot_uses_native_text_and_current_translations(self):
         data = english_document()
         data["secondary_source_language"] = "en"
@@ -206,6 +253,80 @@ class PivotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 mirror_documents(changed, destination)
 
+    def test_mirror_tolerates_timing_roundoff_but_rejects_real_range_or_media_changes(self):
+        destination = fixture()
+        source = english_document()
+        source["source"]["duration"] = 3.0000000000000004
+        result = mirror_documents(source, destination)
+        self.assertEqual(result["source"], destination["source"])
+        for field, value in (("duration", 3.01), ("time_origin", 0.01),
+                             ("width", 501), ("path", "other.mp4")):
+            changed = copy.deepcopy(source)
+            changed["source"][field] = value
+            with self.assertRaisesRegex(ValueError, "same media and time range"):
+                mirror_documents(changed, destination)
+
+    def test_mirror_new_original_language_regions_without_raw_ocr(self):
+        destination = fixture()
+        source = english_document()
+        new = copy.deepcopy(source["tracks"][0])
+        new.update(id="new-german", text="Korrigierter deutscher Text")
+        new.pop("raw_text")
+        source["tracks"].append(new)
+        with self.assertRaisesRegex(ValueError, "region IDs differ"):
+            mirror_documents(source, destination)
+        result = mirror_documents(source, destination, mirror_attributes=True,
+                                  mirror_added_deleted_regions=True)
+        self.assertEqual(result["tracks"][-1]["text"], new["text"])
+        self.assertNotIn("translated_text", result["tracks"][-1])
+        source["secondary_source_language"] = "fr"
+        source["tracks"][-1]["language"] = "fr"
+        with self.assertRaisesRegex(ValueError, "lacks original-language OCR evidence"):
+            mirror_documents(source, destination, mirror_attributes=True,
+                             mirror_added_deleted_regions=True)
+
+    def test_mirror_mixed_source_back_to_original_ocr(self):
+        destination = fixture()
+        destination["secondary_source_language"] = "en"
+        destination["tracks"][0].update(language="en", text="Native English")
+        source = copy.deepcopy(destination)
+        source.update(stage="translated", target_language="en")
+        source["tracks"][0]["text"] = "Corrected native English"
+        source["tracks"][1]["text"] = "Korrigiertes Deutsch"
+        for track in source["tracks"]:
+            track["translated_text"] = "Translation"
+        new = copy.deepcopy(source["tracks"][0])
+        new["id"] = "new-native"
+        new.pop("raw_text")
+        source["tracks"].append(new)
+        result = mirror_documents(source, destination, mirror_attributes=True,
+                                  mirror_added_deleted_regions=True)
+        self.assertEqual(result["tracks"][0]["text"], "Corrected native English")
+        self.assertEqual(result["tracks"][1]["text"], "Korrigiertes Deutsch")
+        self.assertEqual(result["tracks"][-1]["language"], "en")
+        self.assertTrue(all("translated_text" not in track for track in result["tracks"]))
+
+    def test_full_mirror_preserves_hidden_excluded_manual_and_merged_elements(self):
+        destination = fixture()
+        source = english_document()
+        source["tracks"][0].update(enabled=False, merge_hidden=True, merged_into="m-00001",
+                                   copy_backup=True, hidden_spans=[{"start": 0, "end": 0.5}])
+        for identifier, attributes in (
+                ("manual-new", {"manual_created": True, "manual_scope": "frame"}),
+                ("m-00001", {"merged_from": ["s1", "s2"], "merge_hidden": False})):
+            track = copy.deepcopy(source["tracks"][1])
+            track.update(id=identifier, **attributes)
+            source["tracks"].append(track)
+        result = mirror_documents(source, destination, mirror_attributes=True,
+                                  mirror_added_deleted_regions=True)
+        self.assertEqual([t["id"] for t in result["tracks"]], [t["id"] for t in source["tracks"]])
+        for incoming, mirrored in zip(source["tracks"], result["tracks"]):
+            for key in ("enabled", "merge_hidden", "merged_into", "merged_from", "copy_backup",
+                        "hidden_spans", "manual_created", "manual_scope", "bbox", "polygon",
+                        "start", "end", "text", "reviewed", "review_status", "review_reasons"):
+                self.assertEqual(mirrored.get(key), incoming.get(key), (incoming["id"], key))
+        self.assertEqual(result["processing"]["visual_review"], source["processing"]["visual_review"])
+
     def test_added_and_deleted_regions_follow_the_reviewed_layout(self):
         en = english_document()
         ru = select_translation_source(en, "en")
@@ -254,8 +375,9 @@ class PivotTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 run(args, parser)
             self.assertEqual(output.read_bytes(), before)
-            args.overwrite = True
-            with patch("video_audio_translator.video_translation.ensure_packages") as packages:
+            args.overwrite = None
+            with patch("video_audio_translator.video_translation.ensure_packages") as packages, \
+                    patch("builtins.input", side_effect=AssertionError("Mirror-back must not prompt")):
                 self.assertEqual(run(args, parser), 0)
                 packages.assert_not_called()
             self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["tracks"][0]["translated_text"], "Revised English")

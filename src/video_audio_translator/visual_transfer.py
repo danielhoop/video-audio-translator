@@ -517,9 +517,9 @@ def apply_transfer(document, sources, frame, mode, allow_ambiguous=False, matchi
         if end <= start:
             continue
         number = len(tracks)+1
-        while f"transfer-{number:06d}" in tracks:
+        while f"tr-{number:06d}" in tracks:
             number += 1
-        identifier = f"transfer-{number:06d}"
+        identifier = f"tr-{number:06d}"
         target = copy.deepcopy(source)
         for key in ("match_raw_text", "match_frame_name", "review_crop", "observations", "review_history", "automatic_discard",
                     "merged_from", "merged_into", "merge_hidden"):

@@ -238,12 +238,12 @@ def synthesis_options(backend_class: type, raw_options: list[str]) -> dict:
 
 
 def synthesis_paths(input_path: Path, output: Path | None, model: str, voice: str,
-                    preview: bool, source=None) -> tuple[Path, Path]:
+                    preview: bool, source=None, language=None) -> tuple[Path, Path]:
     if output is None:
-        from .artifact_naming import range_stem
+        from .artifact_naming import derived_stem
 
         suffix = ".preview" if preview else ""
-        output = input_path.parent / f"{range_stem(input_path.stem, source)}.voices{suffix}"
+        output = input_path.parent / f"{derived_stem(input_path.stem, 'voices', source, language)}{suffix}"
     else:
         output = output.expanduser().resolve()
     stem = re.sub(r"\.(m4a|wav|json)$", "", output.name, flags=re.IGNORECASE)
@@ -406,7 +406,7 @@ def run_synthesis(args) -> int:
     args.model_path = args.model_path or Path(config["directory"])
     model_path = args.model_path.expanduser().resolve()
     paths = synthesis_paths(input_path, None if getattr(args, "default_output", False) else args.output,
-                            config["name"], voice, args.max_segments is not None, document.get("source"))
+                            config["name"], voice, args.max_segments is not None, document.get("source"), document["language"])
     args.overwrite = check_outputs(paths, input_path, model_path, args.overwrite)
     segments = document["segments"][:args.max_segments]
     passages = group_passages(segments)

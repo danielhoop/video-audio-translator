@@ -857,6 +857,11 @@ class OutputWindow:
         from tkinter import ttk
         from tkinter.scrolledtext import ScrolledText
         self.launcher = launcher
+        self.argv, self.cwd = list(argv), cwd
+        self.base_log = Path(log) if log else None
+        self.restart_count = 0
+        self._closing = False
+        self._terminal_received = False
         self.window = tk.Toplevel(launcher.root)
         self.window.title("CLI output — " + argv[4])
         self.window.geometry("1050x650")
@@ -866,17 +871,12 @@ class OutputWindow:
         self.status.pack(anchor="w", pady=(0, 8))
         self.text = ScrolledText(body, wrap="word", font=("Consolas", 10), background="#17212b", foreground="#e5edf5")
         self.text.pack(fill="both", expand=True)
-        self.append(f"Working directory: {cwd}\n{display_command(argv)}\n")
-        if log:
-            self.append(f"Log file: {log}\n")
         controls = ttk.Frame(body)
         controls.pack(fill="x", pady=(8, 0))
         self.stop_button = copyable_button(controls, text="Stop command", command=self.stop)
         self.stop_button.pack(side="right")
         copyable_button(controls, text="Copy output", command=self.copy).pack(side="left")
-        from .gui_history import history_directory
-        self.runner = CommandProcess(argv, cwd, log, history_path=history_directory())
-        self.runner.start()
+        self._start_command(self.base_log)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_after = self.window.after(70, self.poll)
 
@@ -884,9 +884,6 @@ class OutputWindow:
         follow = self.text.yview()[1] >= 0.99
         self.text.configure(state="normal")
         self.text.insert("end", text)
-        # Bound the live view; optional disk logging retains all output.
-        if int(self.text.index("end-1c").split(".")[0]) > 15000:
-            self.text.delete("1.0", "3000.0")
         self.text.configure(state="disabled")
         if follow:
             self.text.see("end")
@@ -906,12 +903,41 @@ class OutputWindow:
                         status = "Completed successfully." if value == 0 else f"Failed (exit code {value}). See output above."
                     self.status.configure(text=status)
                     self.append("\n" + status + "\n")
+                    self._terminal_received = True
                     self.stop_button.configure(state="disabled")
                     if not self.launcher.closed and self.launcher.selection.get().strip():
                         self.launcher.scan()
         except queue.Empty:
             pass
+        if self._terminal_received and not self._restart_ready and self.runner.finished.is_set() and not self._closing:
+            self.stop_button.configure(text="Start command", command=self.restart, state="normal")
+            self._restart_ready = True
         self.poll_after = self.window.after(70, self.poll)
+
+    def _start_command(self, log):
+        from .gui_history import history_directory
+        self._terminal_received = False
+        self._restart_ready = False
+        self.append(f"Working directory: {self.cwd}\n{display_command(self.argv)}\n")
+        if log:
+            self.append(f"Log file: {log}\n")
+        self.status.configure(text="Running…")
+        self.stop_button.configure(text="Stop command", command=self.stop, state="normal")
+        self.runner = CommandProcess(self.argv, self.cwd, log, history_path=history_directory())
+        self.runner.start()
+
+    def restart(self):
+        if self._closing or not self._terminal_received or not self.runner.finished.is_set():
+            return
+        self.restart_count += 1
+        log = None
+        if self.base_log:
+            log = self.base_log.with_name(f"{self.base_log.stem}.restart-{self.restart_count}{self.base_log.suffix}")
+            while log.exists():
+                self.restart_count += 1
+                log = self.base_log.with_name(f"{self.base_log.stem}.restart-{self.restart_count}{self.base_log.suffix}")
+        self.append("\nRestarting command…\n")
+        self._start_command(log)
 
     def copy(self):
         self.window.clipboard_clear()
@@ -926,6 +952,7 @@ class OutputWindow:
         from tkinter import messagebox
         if not self.runner.finished.is_set():
             if messagebox.askyesno("Stop command?", "Stop the running command and close this output window?", parent=self.window):
+                self._closing = True
                 self.stop()
                 self.window.after(100, self._wait_close)
             return
@@ -938,6 +965,7 @@ class OutputWindow:
             self.window.after(100, self._wait_close)
 
     def _destroy(self):
+        self._closing = True
         self.window.after_cancel(self.poll_after)
         if self in self.launcher.runs:
             self.launcher.runs.remove(self)

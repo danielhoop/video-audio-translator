@@ -19,6 +19,75 @@ from types import SimpleNamespace
 
 
 class PreviewRenderTests(unittest.TestCase):
+    def test_tall_merged_box_has_only_text_height_and_padding_without_labels(self):
+        from PIL import ImageChops
+        track = dict(self.data['tracks'][0], id='m-00045', bbox=[330, 273, 591, 350],
+                     translated_text='galactic "Birkeland" streams', merged_from=['a', 'b'])
+        font = resolve_font(SimpleNamespace(font=None), DEFAULTS)
+        patch_image, _, layout = make_patch(track, (1280, 720), font, DEFAULTS)
+        background = Image.new('RGB', patch_image.size, tuple(layout['background']))
+        ink = ImageChops.difference(patch_image, background).getbbox()
+        padding = max(2, round(77 * DEFAULTS['padding']))
+        self.assertLessEqual(ink[1], padding + 1)
+        self.assertLessEqual(patch_image.height - ink[3], padding + 1)
+        self.assertLess(patch_image.height, layout['erase_bbox'][3] - layout['erase_bbox'][1])
+        self.assertEqual(patch_image.height, layout['bbox'][3] - layout['bbox'][1])
+        self.assertEqual(layout['lines'], ['galactic "Birkeland"', 'streams'])
+
+    def test_rotated_labels_use_current_text_lines_for_all_element_types(self):
+        track = copy.deepcopy(self.data['tracks'][0])
+        track.update(manual_created=True, rotation=270, bbox=[11, 92, 53, 546], line_count=3,
+                     translated_text='Brightness (compared to the Sun)')
+        before = copy.deepcopy(track)
+        font = resolve_font(SimpleNamespace(font=None), DEFAULTS)
+        _, _, actual = make_patch(track, (1280, 720), font, DEFAULTS)
+        _, _, expected = make_patch(dict(track, line_count=1), (1280, 720), font, DEFAULTS)
+        _, _, automatic = make_patch(dict(track, manual_created=False), (1280, 720), font, DEFAULTS)
+        self.assertEqual(actual['font_size'], expected['font_size'])
+        self.assertEqual(actual['font_size'], automatic['font_size'])
+        self.assertGreater(actual['font_size'], 28)
+        self.assertEqual(actual['lines'], ['Brightness (compared to the Sun)'])
+        self.assertEqual(actual['rotation'], 270)
+        self.assertFalse(actual['enlarged'])
+        self.assertEqual(track, before)
+
+    def test_selection_outline_uses_final_enlarged_arranged_box(self):
+        from video_audio_translator.visual_overlap import compose_patches
+        tracks = [copy.deepcopy(self.data['tracks'][0]) for _ in range(2)]
+        tracks[1].update(id='second-track', bbox=[10, 54, 90, 84])
+        settings = dict(DEFAULTS, preview_labelled=True, preview_selected_id='second-track')
+        with patch('video_audio_translator.visual_overlap.compose_patches', wraps=compose_patches) as compose:
+            image, _ = self.preview._render(self.image, tracks, (500, 200), settings, 'sample.jpg', 0)
+        _, diagnostics = compose_patches(*compose.call_args.args)
+        placement = next(item for item in diagnostics['placements'] if item['id'] == 'second-track')
+        x0, y0, x1, y1 = map(round, placement['bbox'])
+        self.assertEqual(image.getpixel((x0, y0)), (160, 32, 240))
+        self.assertEqual(image.getpixel((x1 - 1, y1 - 1)), (160, 32, 240))
+        cached = len(self.preview.cache)
+        settings['preview_selected_id'] = tracks[0]['id']
+        self.preview._render(self.image, tracks, (500, 200), settings, 'sample.jpg', 0)
+        self.assertEqual(len(self.preview.cache), cached)
+
+    def test_labels_enlarge_boxes_before_overlap_arrangement_without_changing_cache(self):
+        from video_audio_translator.visual_overlap import compose_patches, intersection
+        tracks = [copy.deepcopy(self.data['tracks'][0]) for _ in range(2)]
+        tracks[1].update(id='second-track', bbox=[10, 54, 90, 84])
+        before = copy.deepcopy(tracks)
+        settings = dict(DEFAULTS, preview_labelled=True)
+        with patch('video_audio_translator.visual_overlap.compose_patches', wraps=compose_patches) as compose:
+            image, _ = self.preview._render(self.image, tracks, (500, 200), settings, 'sample.jpg', 0)
+        prepared = compose.call_args.args[1]
+        for entry in prepared:
+            self.assertGreater(entry['layout']['bbox'][3] - entry['layout']['bbox'][1], 30)
+            self.assertEqual(entry['patch'].height, entry['layout']['bbox'][3] - entry['layout']['bbox'][1])
+        _, diagnostics = compose_patches(self.image, prepared, (500, 200), settings['minimum_font_size'])
+        left, right = diagnostics['placements']
+        self.assertFalse(all(value > 0 for value in intersection(left['bbox'], right['bbox'])))
+        self.assertEqual(tracks, before)
+        self.assertTrue(all(entry['patch'].height > cached[0].height
+                            for entry, cached in zip(prepared, self.preview.cache.values())))
+        self.assertNotEqual(image.tobytes(), self.image.tobytes())
+
     def setUp(self):
         self.preview = FinalTextPreview.__new__(FinalTextPreview)
         from collections import OrderedDict
@@ -37,7 +106,11 @@ class PreviewRenderTests(unittest.TestCase):
         track = self.data["tracks"][0]
         expected = self.image.copy()
         font = resolve_font(SimpleNamespace(font=None), DEFAULTS)
-        patch_image, position, _ = make_patch(track, expected.size, font, DEFAULTS)
+        patch_image, position, layout = make_patch(track, expected.size, font, DEFAULTS)
+        if 'erase_bbox' in layout:
+            from PIL import ImageDraw
+            x0, y0, x1, y1 = layout['erase_bbox']
+            ImageDraw.Draw(expected).rectangle((x0, y0, x1-1, y1-1), fill=tuple(layout['background']))
         expected.paste(patch_image, position)
         image, _ = self.render()
         self.assertEqual(image.tobytes(), expected.tobytes())
