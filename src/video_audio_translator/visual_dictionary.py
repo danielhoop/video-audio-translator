@@ -202,7 +202,7 @@ class DictionaryReview:
             if result.get("translation_dictionary_review") and self.flag(result["translation_dictionary_review"]):
                 reasons.add("low-translation-dictionary-coverage")
         result["review_reasons"] = sorted(reasons)
-        return result
+        return track if result == track else result
 
     def assess_document(self, document):
         from .visual_review_settings import review_thresholds

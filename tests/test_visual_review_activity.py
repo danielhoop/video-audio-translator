@@ -232,11 +232,11 @@ class ActivityDesktopTests(unittest.TestCase):
                 self.assertFalse(window._spinning)
             from video_audio_translator.video_translation import stage_json
             saving, finish_save = threading.Event(), threading.Event()
-            def slow_save(path, data):
+            def slow_save(path, data, **kwargs):
                 saving.set()
                 if not finish_save.wait(5):
                     raise RuntimeError('test timeout')
-                return stage_json(path, data)
+                return stage_json(path, data, **kwargs)
             try:
                 with patch('video_audio_translator.video_translation.stage_json', side_effect=slow_save):
                     window.session.decide('text-000001', 'accepted', 'Reviewed Sun', field='translated_text')

@@ -15,6 +15,8 @@ class ReviewSaveQueue:
         self.translations = ReviewTranslations(config_path, auto_install)
         from .visual_manual import ManualOCR
         self.manual_ocr = ManualOCR(config_path)
+        from .visual_review_serialization import ReviewTimestampCache
+        self.timestamp_cache = ReviewTimestampCache()
         self.events = queue.Queue()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-review-save")
         self.lock = threading.Lock()
@@ -35,7 +37,12 @@ class ReviewSaveQueue:
             self.pending += 1
             self.sequence += 1
             sequence = self.sequence
-        self.executor.submit(self._save, sequence, snapshot)
+        try:
+            self.executor.submit(self._save, sequence, snapshot)
+        except BaseException:
+            with self.lock:
+                self.pending -= 1
+            raise
         return sequence
 
     def _save(self, sequence, document):
@@ -65,7 +72,7 @@ class ReviewSaveQueue:
                 import json
                 save_json(self.backup_path, json.loads(raw), False)
             self.set_activity("saving", "Saving the review JSON…")
-            temporary = stage_json(self.path, document)
+            temporary = stage_json(self.path, document, timestamp_cache=self.timestamp_cache)
             fingerprint = hashlib.sha256(temporary.read_bytes()).hexdigest()
             current = self.path.read_bytes() if self.path.exists() else None
             if (hashlib.sha256(current).hexdigest() if current is not None else None) != self.fingerprint:

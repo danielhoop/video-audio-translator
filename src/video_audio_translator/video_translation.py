@@ -34,11 +34,15 @@ def digest(value):
                                      allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def stage_json(path, document):
+def stage_json(path, document, *, timestamp_cache=None):
     temporary = temporary_path(path)
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(millisecond_timestamps(document), handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            normalized = (timestamp_cache.normalize(document) if timestamp_cache is not None
+                          else millisecond_timestamps(document))
+            # dumps uses the accelerated encoder; dump iterates millions of
+            # small Python chunks even though the file itself is compact.
+            handle.write(json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -1026,6 +1030,9 @@ def run_video_translation(args):
         ensure_packages({"av": ("av", "av>=11")}, args.auto_install)
         args.range_naming_source = requested_source(args, media, media_duration(media, video=True))
     config = read_config(args.config_path)
+    if "ocr" in stages and getattr(args, "harmonize_text", True):
+        from .visual_harmonization import settings_for
+        settings_for(args, config)  # Reject invalid thresholds before setup/inference.
     settings = settings_from_config(config, ocr_review_confidence=args.ocr_review_confidence)
     ocr_path, translated_path, output = visual_output_paths(args, media)
     if output.suffix.lower() != ".mp4" or any(p.suffix.lower() != ".json" for p in (ocr_path, translated_path)):
@@ -1122,6 +1129,9 @@ def run_video_translation(args):
         document = analyze_video(args, media, ocr_path, model, model_path, settings, glossary)
         from .visual_merge_cli import auto_merge_document
         document = auto_merge_document(document, args)
+        if getattr(args, "harmonize_text", True):
+            from .visual_harmonization import harmonize_document, settings_for
+            document = harmonize_document(document, **settings_for(args, config))
         from .visual_frame_text import update_frame_text_lengths
         document = update_frame_text_lengths(document)
         from .visual_frame_similarity import group_similar_frames

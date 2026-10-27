@@ -53,21 +53,21 @@ class AsyncFrameTransferTests(unittest.TestCase):
         from video_audio_translator.video_translation import stage_json
         calls, threads = [], []
 
-        def slow_prepare(*args):
+        def slow_prepare(*args, **kwargs):
             calls.append(1)
             threads.append(threading.get_ident())
             if len(calls) == 1:
                 entered.set()
                 if not release.wait(10):
                     raise RuntimeError("Preparation test timed out")
-            return prepare(*args)
+            return prepare(*args, **kwargs)
 
-        def slow_save(*args):
+        def slow_save(*args, **kwargs):
             threads.append(threading.get_ident())
             saving.set()
             if not release_save.wait(10):
                 raise RuntimeError("Save test timed out")
-            return stage_json(*args)
+            return stage_json(*args, **kwargs)
 
         with patch.object(ReviewSession, "prepare_frame_transfer", side_effect=slow_prepare), \
                 patch("video_audio_translator.video_translation.stage_json", side_effect=slow_save):

@@ -38,7 +38,8 @@ def auto_merge_document(document, args):
     checker = LocalMergeDictionary(getattr(args, 'config_path', None), language_config_path(result))
     count = 0
     while group := plan.next_group(result):
-        result, _, _ = merge_regions(result, group, word_checker=checker)
+        result, _, merged_id = merge_regions(result, group, word_checker=checker)
+        next(track for track in result["tracks"] if track["id"] == merged_id)["automatic_merge"] = True
         plan.advance(group)
         count += 1
     print(f'Auto merge complete: {count} merged elements created or reactivated.')

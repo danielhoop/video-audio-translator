@@ -128,6 +128,8 @@ def run_pipeline(args, parser) -> int:
             visual.render_text_motion = args.render_text_motion
         if getattr(args, "text_motion_distance_percent", None) is not None:
             visual.text_motion_distance_percent = args.text_motion_distance_percent
+        if getattr(args, "text_motion_max_position_percent", None) is not None:
+            visual.text_motion_max_position_percent = args.text_motion_max_position_percent
         if args.device is not None or run_override("translation-device"):
             visual.translation_device = args.translation_device
         for key in ("range_from", "range_to", "sequence_length"):
@@ -464,6 +466,8 @@ def run_pipeline(args, parser) -> int:
             mux.render_text_motion = args.render_text_motion
         if getattr(args, "text_motion_distance_percent", None) is not None:
             mux.text_motion_distance_percent = args.text_motion_distance_percent
+        if getattr(args, "text_motion_max_position_percent", None) is not None:
+            mux.text_motion_max_position_percent = args.text_motion_max_position_percent
         for key in ("range_from", "range_to", "sequence_length"):
             setattr(mux, key, getattr(args, key))
         # With no override, mux recovers the track from the synthesis JSON,

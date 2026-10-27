@@ -166,6 +166,22 @@ class QueuedTranslationTests(unittest.TestCase):
             self.finish()
         self.assertNotIn('review_translation_error', self.session.track('text-000001'))
 
+    def test_model_text_survives_completion_and_a_following_metadata_save(self):
+        self.session.document['tracks'][0]['translation_model_text'] = 'Obsolete model output'
+        with patch('video_audio_translator.visual_retranslation.translate_again',
+                   return_value=('Sun', {'translation_model_text': 'Original model Sun'})):
+            self.session.request_translation('text-000001', 'Sonne', 'de')
+            self.finish()
+        self.assertEqual(self.session.track('text-000001')['translation_model_text'], 'Original model Sun')
+        self.session.save_view_settings(show_final_text=False, hide_children=False)
+        self.finish()
+        saved = json.loads(self.path.read_text(encoding='utf-8'))['tracks'][0]
+        self.assertEqual(saved['translation_model_text'], 'Original model Sun')
+        with patch('video_audio_translator.visual_retranslation.translate_again', return_value=('house', {})):
+            self.session.request_translation('text-000001', 'Haus', 'de')
+            self.finish()
+        self.assertNotIn('translation_model_text', self.session.track('text-000001'))
+
     def test_translation_edit_and_already_target_source_do_not_invoke_backend(self):
         with patch('video_audio_translator.visual_retranslation.translate_again') as backend:
             self.session.decide('text-000001', 'accepted', 'Sun', field='translated_text', auto_translate=True)

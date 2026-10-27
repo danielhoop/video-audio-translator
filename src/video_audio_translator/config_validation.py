@@ -252,6 +252,8 @@ def run_config_validation(config_path: Path | None = None) -> int:
     from .speech_review_preview import validate_review_settings as validate_speech_review
     check("speech-review", validate_speech_review, config.get("speech-review", {}))
     check("transcript-review", validate_review, config)
+    from .visual_harmonization import validate_settings as validate_harmonization
+    check("text-harmonization", validate_harmonization, config.get("text-harmonization", {}))
     from .visual_text import settings_from_config
     check("video-translation", settings_from_config, config)
     from .fonts import font_registry

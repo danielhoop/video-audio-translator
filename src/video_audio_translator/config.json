@@ -219,6 +219,17 @@
       "auto-install": null,
       "pause-on-error": "auto"
     },
+    "harmonize-video-text": {
+      "input": null,
+      "output": null,
+      "text-position-percent": null,
+      "text-difference-percent": null,
+      "text-lookahead-frames": null,
+      "text-lookahead-seconds": null,
+      "overwrite": null,
+      "verbose": false,
+      "pause-on-error": "auto"
+    },
     "mirror-config": {
       "input": null,
       "output": null,
@@ -231,6 +242,11 @@
       "output": null,
       "merge-existing": null,
       "ocr-auto-merge": true,
+      "harmonize-text": true,
+      "text-position-percent": null,
+      "text-difference-percent": null,
+      "text-lookahead-frames": null,
+      "text-lookahead-seconds": null,
       "merge-horizontal-overlap": "20px",
       "merge-vertical-overlap": "-5px",
       "merge-remove-hyphen": true,
@@ -287,6 +303,12 @@
     }
   },
   "transliteration_maps": [{"source":["de"],"target":["ru"],"map":{"Eu":"Ой","eu":"ой","äu":"ой","Ju":"Ю","ju":"ю","Ja":"Я","ja":"я","Jo":"Ё","jo":"ё","Tsch":"Ч","tsch":"ч","Scha":"Ша","scha":"ша","Schu":"Шу","schu":"шу","Schi":"Ши","schi":"ши","Scho":"Шо","scho":"шо","Sho":"Шо","sho":"шо","Sche":"Ше","sche":"ше","Sch":"Ш","sch":"ш","ß":"сс","ss":"сс","Ts":"Ц","ts":"ц","Qu":"Кв","qu":"кв","QU":"КВ","qU":"кВ","Q":"К","q":"к","Ch":"Х","ch":"х","C":"К","c":"к","H":"Х","h":"х","J":"Й","j":"й","Y":"Й","y":"й","A":"А","a":"а","K":"К","k":"к","M":"М","m":"м","O":"О","o":"о","T":"Т","t":"т","V":"В","v":"в","W":"В","w":"в","E":"Е","e":"е","N":"Н","n":"н","R":"Р","r":"р","S":"З","s":"з","U":"У","u":"у","B":"Б","b":"б","G":"Г","g":"г","D":"Д","d":"д","Z":"Ц","z":"ц","I":"И","i":"и","L":"Л","l":"л","P":"П","p":"п","F":"Ф","f":"ф","Ä":"Э","ä":"э","X":"Кс","x":"кс"}}],
+  "text-harmonization": {
+    "position_percent": 1.5,
+    "text_percent": 10.0,
+    "lookahead_frames": 3,
+    "lookahead_seconds": 3.0
+  },
   "number-harmonization": {
     "grouping-separators": ["'", "’", " ", "\u00a0", "\u202f"],
     "input-decimal-separators": [",", "."],
@@ -1030,6 +1052,7 @@
     "background_offset": 0.12,
     "text_background_sampling": "grouped",
     "text_motion_distance_percent": 3.0,
+    "text_motion_max_position_percent": 15.0,
     "foreground_palette": [
       "#ffffff",
       "#111111"

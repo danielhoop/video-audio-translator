@@ -5,8 +5,9 @@ from tkinter import ttk, messagebox
 
 
 class AddTextTool:
-    def __init__(self, canvas, owner, frame_name, image_item=None):
+    def __init__(self, canvas, owner, frame_name, image_item=None, *, on_created=None):
         self.canvas, self.owner, self.frame_name = canvas, owner, frame_name
+        self.on_created = on_created
         self.image_item = image_item if image_item is not None else canvas._image_item
         self.active = False
         self.start = None
@@ -115,6 +116,8 @@ class AddTextTool:
                 self.owner.refresh_list(preferred=identifier, force=True)
                 self.owner.status.set("New element created. Reading text and preparing translation…")
                 window.destroy()
+                if self.on_created is not None:
+                    self.on_created()
             except Exception as error:
                 messagebox.showerror("Could not add text", str(error), parent=window)
 

@@ -38,13 +38,13 @@ def frame_selection(image, box, dimensions):
     return result
 
 
-def frame_selected_track(image, document, identifier, timestamp):
+def frame_selected_track(image, document, identifier, timestamp, *, max_position_percent=None):
     from .visual_motion import TextMotion
     from .visual_timeline import display_spans
     track = next((track for track in document["tracks"] if track["id"] == identifier), None)
     if track is None or timestamp is None:
         return image
-    motion = TextMotion(document)
+    motion = TextMotion(document, max_position_percent=max_position_percent)
     track = motion.timeline(track)
     if not any(start <= timestamp < end for start, end in display_spans(track, include_hidden=True)):
         return image
@@ -143,7 +143,8 @@ class FinalTextPreview:
             from .visual_motion import TextMotion
             from .visual_render import track_render_reason
             from .visual_timeline import display_spans
-            motion = TextMotion(document, settings.get("text_motion_distance_percent", 3.0))
+            motion = TextMotion(document, settings.get("text_motion_distance_percent", 3.0),
+                                max_position_percent=settings.get("text_motion_max_position_percent", 15.0))
             tracks = [motion.timeline(track) for track in tracks]
             media = document.get("source", {}).get("path")
             if media and Path(media).is_file():

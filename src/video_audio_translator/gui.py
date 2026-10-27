@@ -16,7 +16,7 @@ from .gui_process import CommandProcess
 # Keep review helpers next to the stages whose artifacts they operate on.
 MAIN_WORKFLOW = ("transcribe", "diarize", "review-transcript",
                  "sync-srt-to-json", "translate", "prevent-sync-problems", "prepare-speech", "synthesize",
-                 "translate-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
+                 "translate-video-text", "harmonize-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
 
 
 def selectable_label(parent, **options):

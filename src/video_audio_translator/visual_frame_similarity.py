@@ -23,6 +23,8 @@ def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
     from .visual_transfer import frames_for_transfer, similar_rectangle_frames
 
     frames = frames_for_transfer(document)
+    from .visual_harmonization import family_frames
+    frames = family_frames(document, frames)
     from types import SimpleNamespace
     from .time_range import requested_range, selected_range
     selection = SimpleNamespace(range_from=range_from, range_to=range_to,

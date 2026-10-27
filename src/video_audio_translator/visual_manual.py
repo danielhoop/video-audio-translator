@@ -48,6 +48,31 @@ def add_region(document, frame_name, box, rotation=0, scope="Single frame"):
     return working, {identifier: None}, identifier
 
 
+def _reading_rows(lines):
+    """Order upright OCR fragments by row, tolerating uneven word-box tops."""
+    from .visual_text import bounds
+
+    rows = []
+    for line in sorted(lines, key=lambda item: (bounds(item["polygon"])[1], bounds(item["polygon"])[0])):
+        box = bounds(line["polygon"])
+
+        def shares_row(other):
+            previous = bounds(other["polygon"])
+            overlap = min(box[3], previous[3]) - max(box[1], previous[1])
+            height = min(box[3] - box[1], previous[3] - previous[1])
+            return height > 0 and overlap >= height * 0.5
+
+        # Compare every member so a tall box cannot chain distinct rows together.
+        row = next((row for row in rows if all(shares_row(other) for other in row)), None)
+        if row is None:
+            rows.append([line])
+        else:
+            row.append(line)
+    for row in rows:
+        row.sort(key=lambda item: bounds(item["polygon"])[0])
+    return rows
+
+
 class ManualOCR:
     def __init__(self, config_path=None):
         self.config_path = config_path
@@ -86,8 +111,9 @@ class ManualOCR:
             crop = crop.rotate(track["rotation"], expand=True)
         lines = self.engines[key].recognize(crop)
         validate_lines(lines, crop.width, crop.height)
-        lines.sort(key=lambda line: (min(p[1] for p in line["polygon"]), min(p[0] for p in line["polygon"])))
-        text = "\n".join(line["text"] for line in lines)
+        rows = _reading_rows(lines)
+        lines = [line for row in rows for line in row]
+        text = "\n".join(" ".join(line["text"] for line in row) for row in rows)
         # Keep stored line geometry in the same native coordinates as ordinary OCR.
         x0, y0, x1, y1 = track["bbox"]
         for line in lines:
@@ -102,7 +128,7 @@ class ManualOCR:
             line["rotation"] = track["rotation"]
         settings = settings_from_config(read_config(self.config_path))
         return dict(text=text, raw_text=text, confidence=min((line["confidence"] for line in lines), default=0.0),
-                    line_count=max(1, len(lines)), lines=lines,
+                    line_count=max(1, len(rows)), lines=lines,
                     style=estimate_background(image, track["polygon"], settings))
 
     def apply(self, document, progress=None):

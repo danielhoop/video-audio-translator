@@ -28,6 +28,10 @@ class MotionTests(unittest.TestCase):
         from video_audio_translator.cli_defaults import default_value
         from video_audio_translator.visual_text import settings_from_config
         self.assertEqual(settings_from_config({})["text_motion_distance_percent"], 3)
+        self.assertEqual(settings_from_config({})["text_motion_max_position_percent"], 15)
+        for invalid in (-1, 101, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                settings_from_config({"video-translation": {"text_motion_max_position_percent": invalid}})
         self.assertEqual(settings_from_config({"video-translation": {"text_motion_distance_percent": 0}})["text_motion_distance_percent"], 0)
         with self.assertRaises(ValueError):
             settings_from_config({"video-translation": {"text_motion_distance_percent": 101}})
@@ -35,26 +39,69 @@ class MotionTests(unittest.TestCase):
         for command, arguments in (("translate-video-text", ["--input", "video.mp4", "--target-language", "en"]),
                                    ("mux", ["--input", "video.mp4", "--audio", "audio.m4a"]),
                                    ("run", ["--input", "video.mp4", "--target-language", "en"])):
-            args = parser.parse_args([command, *arguments, "--text-motion-distance-percent", "0"])
+            args = parser.parse_args([command, *arguments, "--text-motion-distance-percent", "0",
+                                      "--text-motion-max-position-percent", "15"])
             self.assertEqual(args.text_motion_distance_percent, 0)
+            self.assertEqual(args.text_motion_max_position_percent, 15)
         self.assertEqual(default_value(None, 7, "text-motion-distance-percent", "run", {}), 7)
+        self.assertEqual(default_value(None, 0, "text-motion-max-position-percent", "run", {}), 0)
 
     def test_text_distance_precedes_proximity_and_pairs_are_exclusive(self):
         left = [element("abcdefghij", 0), element("abcdefghik", 100)]
         right = [element("abcdefghik", 0), element("abcdefghij", 100)]
-        self.assertEqual(match_elements(left, right, 15), [(0, 1, 0), (1, 0, 0)])
+        self.assertEqual(match_elements(left, right, 15, dimensions=(1000, 1000)), [(0, 1, 0), (1, 0, 0)])
         duplicates = match_elements([element("EXIT", 0), element("EXIT", 5)],
-                                    [element("EXIT", 4), element("EXIT", 100)], 0)
+                                    [element("EXIT", 4), element("EXIT", 100)], 0, dimensions=(1000, 1000))
         self.assertEqual(duplicates, [(1, 0, 0), (0, 1, 0)])
 
     def test_break_normalization_exact_fast_path_and_relative_denominator(self):
         self.assertEqual(normalize_breaks("one\r\ntwo\nthree"), "one two three")
         with patch("video_audio_translator.visual_transfer.bounded_levenshtein", side_effect=AssertionError):
-            self.assertEqual(match_elements([element("one\nword", 0)], [element("one word", 4)], 0), [(0, 0, 0)])
-            self.assertEqual(match_elements([element("one", 0)], [element("One", 0)], 0), [])
+            self.assertEqual(match_elements([element("one\nword", 0)], [element("one word", 4)], 0, dimensions=(1000, 1000)), [(0, 0, 0)])
+            self.assertEqual(match_elements([element("one", 0)], [element("One", 0)], 0, dimensions=(1000, 1000)), [])
         a, b = [element("abcde", 0)], [element("abcdef", 0)]
-        self.assertEqual(match_elements(a, b, 18), [])
-        self.assertAlmostEqual(match_elements(a, b, 19)[0][2], 100/5.5)
+        self.assertEqual(match_elements(a, b, 18, dimensions=(1000, 1000)), [])
+        self.assertAlmostEqual(match_elements(a, b, 19, dimensions=(1000, 1000))[0][2], 100/5.5)
+
+    def test_axis_cap_is_inclusive_and_uses_video_width_and_height_in_both_directions(self):
+        source = [element("EXIT", 500, 250)]
+        for dx, dy, allowed in ((150, 75, True), (-150, -75, True),
+                                (150.01, 0, False), (0, 75.01, False),
+                                (-150.01, 0, False), (0, -75.01, False)):
+            with self.subTest(dx=dx, dy=dy):
+                pairs = match_elements(source, [element("EXIT", 500+dx, 250+dy)], 0,
+                                       dimensions=(1000, 500))
+                self.assertEqual(bool(pairs), allowed)
+        self.assertEqual(match_elements(source, [element("EXIT", 500.01, 250)], 0,
+                         dimensions=(1000, 500), max_position_percent=0), [])
+
+    def test_far_exact_match_is_excluded_before_scoring_or_claiming_nearby_candidates(self):
+        with patch("video_audio_translator.visual_transfer.bounded_levenshtein", side_effect=AssertionError):
+            self.assertEqual(match_elements([element("EXIT", 0)], [element("EXIT", 151)],
+                             dimensions=(1000, 500)), [])
+        pairs = match_elements([element("abcdefghij", 0)],
+                               [element("abcdefghij", 151), element("abcdefghik", 50)], 15,
+                               dimensions=(1000, 500))
+        self.assertEqual([(i, j) for i, j, _ in pairs], [(0, 1)])
+
+    def test_motion_plan_rejects_large_jumps_without_extending_or_suppressing_tracks(self):
+        data = fixture()
+        left, right = data["tracks"][0], data["tracks"][2]
+        data["tracks"] = [left, right]
+        left.update(text="EXIT", raw_text="EXIT", end=.8)
+        right.update(text="EXIT", raw_text="EXIT", start=.8)
+        right["observations"][0]["bbox"] = [110, 20, 190, 50]
+        right["bbox"] = [110, 20, 190, 50]
+        motion = TextMotion(data)
+        self.assertFalse(motion.records)
+        self.assertFalse(motion.incoming)
+        self.assertFalse(motion.departures)
+        self.assertIs(motion.timeline(left), left)
+        self.assertIs(motion.timeline(right), right)
+        self.assertEqual(motion.move(left, .5)["bbox"], left["bbox"])
+        self.assertTrue(TextMotion(data, max_position_percent=25).records)
+        data["processing"]["settings"] = {"text_motion_max_position_percent": 25}
+        self.assertTrue(TextMotion(data).records)
 
     def motion_document(self):
         data = fixture()
@@ -71,7 +118,7 @@ class MotionTests(unittest.TestCase):
     def test_motion_uses_actual_time_and_holds_final_sample_without_changing_shape(self):
         data = self.motion_document()
         original = copy.deepcopy(data)
-        motion = TextMotion(data)
+        motion = TextMotion(data, max_position_percent=100)
         track = data["tracks"][0]
         self.assertEqual(motion.move(track, .75)["bbox"], [55, 20, 135, 50])
         self.assertEqual(motion.move(track, 1.5)["bbox"], [100, 20, 180, 50])
@@ -132,12 +179,14 @@ class MotionTests(unittest.TestCase):
             data["tracks"][0].update(translated_text="Sun", style={"background": [255,255,255],
                                                                     "foreground": [0,0,0]})
             before = copy.deepcopy(data)
-            args = SimpleNamespace(font=None, translated_audio=None, target_language="en", overwrite=True)
+            args = SimpleNamespace(font=None, translated_audio=None, target_language="en", overwrite=True,
+                                   text_motion_max_position_percent=100)
             with patch("video_audio_translator.visual_render.VideoProgress"), patch("builtins.print"):
                 render_video(args, media, output, data, DEFAULTS)
             self.assertEqual(data, before)
             report = json.loads(output.with_suffix(".render.json").read_text(encoding="utf-8"))
             self.assertEqual(report["text_motion_distance_percent"], 3)
+            self.assertEqual(report["text_motion_max_position_percent"], 100)
             self.assertAlmostEqual(report["text_motion"][0]["velocity_x"], 60)
             with av.open(str(output)) as container:
                 frames = list(container.decode(video=0))
@@ -256,6 +305,38 @@ class ManualTests(unittest.TestCase):
             self.assertTrue(track["enabled"])
             self.assertFalse(track.get("_translation_request"))
             self.assertTrue(track["review_reasons"])
+
+    def test_manual_ocr_reads_word_boxes_in_rows_for_each_rotation(self):
+        from PIL import Image
+
+        class OCR:
+            dependencies = {}
+            def __init__(self, path, options): pass
+            @staticmethod
+            def validate_model(path): pass
+            def recognize(self, image):
+                # Deliberately shuffled, with the right word's top above the left.
+                return [dict(text=text, confidence=.95,
+                             polygon=[[x, y], [x+25, y], [x+25, y+12], [x, y+12]])
+                        for text, x, y in (("row", 45, 40), ("world", 45, 8),
+                                           ("Second", 5, 42), ("Hello", 5, 10))]
+
+        for angle in (0, 90, 270):
+            with self.subTest(angle=angle):
+                working, _, identifier = add_region(self.session.document, "blank.jpg", [100, 20, 200, 120], angle)
+                working["processing"]["ocr_identity"] = {
+                    "model": {"name": "recorded", "model": {}},
+                    "files": [{"path": str(self.path.parent/"model.bin")}], "options": {}}
+                track = next(t for t in working["tracks"] if t["id"] == identifier)
+                with patch("video_audio_translator.backend_registry.backend_class", return_value=OCR), \
+                     patch("video_audio_translator.visual_transfer_ui.frame_image", return_value=Image.new("RGB", (500, 200))):
+                    result = ManualOCR().recognize(working, track)
+                self.assertEqual(result["text"], "Hello world\nSecond row")
+                self.assertEqual(result["raw_text"], result["text"])
+                self.assertEqual(result["line_count"], 2)
+                self.assertEqual([line["text"] for line in result["lines"]], ["Hello", "world", "Second", "row"])
+                self.assertEqual(len(result["lines"]), 4)  # Retain individual detection geometry.
+                self.assertTrue(all(line["rotation"] == angle for line in result["lines"]))
 
     def test_recorded_ocr_reads_rotated_native_crop_and_stores_video_geometry(self):
         from PIL import Image

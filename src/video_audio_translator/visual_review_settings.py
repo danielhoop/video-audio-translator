@@ -167,10 +167,11 @@ def apply_ocr_threshold(document, thresholds):
     tracks = []
     for track in document["tracks"]:
         if not track.get("reviewed") and track.get("enabled", True):
-            track = dict(track)
             reasons = set(track.get("review_reasons", [])) - {"low-confidence"}
             if track["confidence"] * 100 < thresholds["ocr_confidence_percent"]:
                 reasons.add("low-confidence")
-            track["review_reasons"] = sorted(reasons)
+            reasons = sorted(reasons)
+            if reasons != track.get("review_reasons"):
+                track = dict(track, review_reasons=reasons)
         tracks.append(track)
     return dict(document, tracks=tracks)

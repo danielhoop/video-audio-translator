@@ -116,10 +116,11 @@ def timeline_membership(frames, tracks, *, include_hidden=False):
 
 def prepare_hard_copy(original, sources, frames, *, complete_review=False):
     """Share the authoritative source set, suppressing all other destination text."""
-    from .visual_transfer import frames_for_transfer, TEXT_FIELDS, LAYOUT_FIELDS
+    from .visual_transfer import TEXT_FIELDS, LAYOUT_FIELDS
+    from .visual_review import frame_index
     from .video_translation import validate_visual
 
-    all_frames = frames_for_transfer(original)
+    all_frames = frame_index(original)
     timestamps = sorted({frame["timestamp"] for frame in all_frames})
     next_times = dict(zip(timestamps, timestamps[1:]))
     duration = original["source"]["duration"]
@@ -133,14 +134,16 @@ def prepare_hard_copy(original, sources, frames, *, complete_review=False):
     if not windows:
         return original, {}
     sources_by_id = {source["id"]: source for source in sources}
-    working = dict(original, tracks=copy.deepcopy(original["tracks"]))
+    # Queued snapshots are immutable. Detach only tracks actually changed by
+    # these windows; cloning every track also invalidates the save cache.
+    working = dict(original, tracks=list(original["tracks"]))
     working.pop("frame_text_lengths", None)
     previous = {}
     now = datetime.now(timezone.utc).isoformat()
-    for track in working["tracks"]:
-        before = copy.deepcopy(track)
-        source = sources_by_id.get(track["id"])
+    for index, before in enumerate(original["tracks"]):
+        source = sources_by_id.get(before["id"])
         if source is not None:
+            track = copy.deepcopy(before)
             for key in TEXT_FIELDS + LAYOUT_FIELDS:
                 if key in source:
                     track[key] = copy.deepcopy(source[key])
@@ -151,17 +154,22 @@ def prepare_hard_copy(original, sources, frames, *, complete_review=False):
             track["display_spans"] = stored_spans(merge_spans([*display_spans(before, include_hidden=True), *added_windows]))
             if complete_review:
                 track["done"] = True
-        elif not track.get("copy_backup", False):
-            remaining = subtract_spans(display_spans(track, include_hidden=True), windows)
-            if remaining == display_spans(track, include_hidden=True):
+        elif not before.get("copy_backup", False):
+            spans = display_spans(before, include_hidden=True)
+            remaining = subtract_spans(spans, windows)
+            if remaining == spans:
                 continue
+            track = copy.deepcopy(before)
             track.setdefault("copy_backup_state", {
                 "enabled": before["enabled"], "display_spans": stored_spans(display_spans(before, include_hidden=True))})
             track["display_spans"] = stored_spans(remaining)
             if not remaining:
                 track.update(enabled=False, copy_backup=True, done=True)
+        else:
+            continue
         if track != before:
-            previous[track["id"]] = before
+            previous[track["id"]] = copy.deepcopy(before)
+            working["tracks"][index] = track
             track.setdefault("review_history", []).append({
                 "action": "hard-frame-copy-source" if source is not None else "hard-frame-copy-suppressed",
                 "time": now, "destination_frames": [frame["name"] for frame in frames],

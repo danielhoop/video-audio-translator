@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_visual_transfer import fixture
 from video_audio_translator.visual_review import ReviewWindow
@@ -80,3 +80,18 @@ class ManualMergeListTests(unittest.TestCase):
         owner.undo()
         self.assertEqual(owner.tree.get_children(), ('t2', 't1', 's2', 's1'))
         self.assertNotIn(merged, owner._manual_merge_ids)
+
+    def test_automatic_translation_queues_before_one_table_refresh(self):
+        owner = self.owner
+        owner.session.document.update(stage='translated', target_language='en')
+        owner.filter_var.set('All')
+        owner.refresh_list(force=True)
+        owner.tree.selection_set(['s1', 's2'])
+        with patch('video_audio_translator.visual_review_settings.auto_translate_after_merge', return_value=True), \
+                patch.object(owner.session, 'request_translation') as translate, \
+                patch.object(owner, 'refresh_list', wraps=owner.refresh_list) as refresh:
+            owner.merge_selected()
+        translate.assert_called_once()
+        refresh.assert_called_once()
+        self.assertEqual(translate.call_args.args[0], owner.identifier)
+        self.assertEqual(owner.tree.selection(), (owner.identifier,))

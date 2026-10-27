@@ -26,6 +26,7 @@ RUN_DEFAULT_SOURCES = {
     "hide-text-for-review": ("translate-video-text", "hide-text-for-review"),
     "render-text-motion": ("translate-video-text", "render-text-motion"),
     "text-motion-distance-percent": ("translate-video-text", "text-motion-distance-percent"),
+    "text-motion-max-position-percent": ("translate-video-text", "text-motion-max-position-percent"),
     "transcription-model-path": ("transcribe", "model-path"),
     "translation-model-path": ("translate", "model-path"), "synthesis-model-path": ("synthesize", "model-path"),
     "transcription-backend": ("transcribe", "backend"), "translation-backend": ("translate", "backend"),
@@ -52,7 +53,7 @@ def default_value(action, raw, key: str, command: str, config: dict):
     if key == "render-threads" and raw is None:
         from .render_threads import default_render_threads
         return default_render_threads()
-    if key == "text-motion-distance-percent":
+    if key in ("text-motion-distance-percent", "text-motion-max-position-percent"):
         from .visual_motion import distance_percent
         if type(raw) not in (int, float, str):
             raise ValueError("Expected a percentage in [0, 100].")
@@ -132,8 +133,10 @@ def default_value(action, raw, key: str, command: str, config: dict):
     if key in ("max-segments", "batch-size", "video-translation-interval", "ocr-threads", "render-threads",
                "lookahead-seconds", "minimum-frames", "parent-position", "similar-frame-parent-position") and value <= 0:
         raise ValueError("Expected a positive integer.")
-    if key in ("position-threshold", "count-threshold") and not 0 <= value <= 100:
+    if key in ("position-threshold", "count-threshold", "text-position-percent", "text-difference-percent") and not 0 <= value <= 100:
         raise ValueError("Expected a percentage in [0, 100].")
+    if key in ("text-lookahead-frames", "text-lookahead-seconds") and value <= 0:
+        raise ValueError("Lookahead must be positive.")
     backend_tasks = {"backend": command, "ocr-backend": "ocr", "transcription-backend": "transcribe", "translation-backend": "translate"}
     if key in backend_tasks and value not in config.get("backends", {}).get(backend_tasks[key], {}):
         raise ValueError("Unregistered backend.")

@@ -157,6 +157,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                         help="Animate text positions and interpolate motion colors; false uses saved static positions and visibility (default: true).")
     visual.add_argument("--text-motion-distance-percent", type=distance_percent,
                         help="Motion matching text distance, 0–100%%; 0 uses exact strings after line-break normalization. Default: video-translation.text_motion_distance_percent (3%%).")
+    visual.add_argument("--text-motion-max-position-percent", type=distance_percent,
+                        help="Maximum top-left displacement per OCR interval on each axis, as a percentage of video width/height (default: 15%%).")
     visual.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
                         type=boolean_argument, metavar="true|false",
                         help="Skip unresolved OCR review blocks during translation and hide overlays with blocking review flags (default: false).")
@@ -167,6 +169,17 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     visual.add_argument("--verbose", action="store_true")
     add_dependency_arguments(visual)
+    from .visual_harmonization import add_arguments as add_harmonization_arguments
+    visual.add_argument("--harmonize-text", nargs="?", const=True, default=True, type=boolean_argument,
+                        help="Stabilize repeated OCR text before frame family grouping (default true).")
+    add_harmonization_arguments(visual)
+    harmonize = commands.add_parser("harmonize-video-text", help="Stabilize repeated OCR regions and mark suppressed elements in a new JSON.")
+    harmonize.add_argument("--input", type=Path, required=True)
+    harmonize.add_argument("--output", type=Path, help="Separate output JSON; default <input-stem>.harmonized.json.")
+    add_harmonization_arguments(harmonize)
+    harmonize.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument)
+    harmonize.add_argument("--verbose", action="store_true")
+    harmonize.add_argument("--pause-on-error", choices=["auto", "never"], default="auto")
     group_frames = commands.add_parser("group-similar-frames", help="Group repeated OCR frames by rectangle geometry for parent/child review.")
     group_frames.add_argument("--input", type=Path, required=True, help="OCR or translated visual JSON to update.")
     group_frames.add_argument("--output", type=Path, help="Output JSON; defaults to updating --input after overwrite approval.")
@@ -238,6 +251,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                      help="With --with-text, animate text positions; false uses saved static positions and visibility (default: true).")
     mux.add_argument("--text-motion-distance-percent", type=distance_percent,
                      help="Motion matching text distance for --with-text, 0–100%%; default from video-translation config (3%%).")
+    mux.add_argument("--text-motion-max-position-percent", type=distance_percent,
+                     help="Maximum motion displacement on each axis for --with-text, as a percentage of video width/height (default: 15%%).")
     mux.add_argument("--hide-text-for-review", nargs="?", const=True, default=False,
                      type=boolean_argument, metavar="true|false",
                      help="With --with-text, hide overlays with unresolved blocking review flags (default: false).")
@@ -399,6 +414,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                           help="Animate rendered visual text; false uses saved static positions and visibility (default: true, inherited from translate-video-text).")
     pipeline.add_argument("--text-motion-distance-percent", type=distance_percent,
                           help="Visual motion matching text distance, 0–100%%; default from video-translation config (3%%).")
+    pipeline.add_argument("--text-motion-max-position-percent", type=distance_percent,
+                          help="Maximum visual motion displacement per axis, as a percentage of video width/height (default: 15%%).")
     pipeline.add_argument("--skip", action="append", default=[],
                           choices=["validate-config", "transcribe", "translate", "prevent-sync-problems", "prepare-speech", "synthesize", "translate-video-text", "mux"], metavar="STAGE",
                           help="Skip a pipeline stage; repeat for multiple stages. "
@@ -498,6 +515,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         from .video_translation import run_group_similar_frames
 
         return run_group_similar_frames(args)
+    if args.command == "harmonize-video-text":
+        from .visual_harmonization import run_harmonize
+        return run_harmonize(args)
     if args.command == "prepare-speech":
         from .pronunciation import run_prepare_speech
 
@@ -838,7 +858,7 @@ def _main_impl(invocation: list[str], global_config: Path | None) -> int:
             raise ValueError("prepare-speech requires --input PATH.")
         if args.command == "synthesize" and "--pronunciation-map" not in supplied:
             args.pronunciation_map = None
-        if args.command not in ("mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "translate", "run", "prepare-speech", "prevent-sync-problems", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
+        if args.command not in ("mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "harmonize-video-text", "translate", "run", "prepare-speech", "prevent-sync-problems", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         return run(args, parser)
     except OperationCancelled as error:

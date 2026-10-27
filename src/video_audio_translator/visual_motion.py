@@ -17,16 +17,23 @@ def normalize_breaks(text):
     return re.sub(r"[ \t]*(?:\r\n|[\n\r\v\f\x85\u2028\u2029])+[ \t]*", " ", text)
 
 
-def match_elements(left, right, threshold=3.0):
+def match_elements(left, right, threshold=3.0, *, dimensions, max_position_percent=15.0):
     from .visual_transfer import bounded_levenshtein
 
     threshold = distance_percent(threshold)
+    max_position_percent = distance_percent(max_position_percent)
+    if len(dimensions) != 2 or any(not math.isfinite(value) or value <= 0 for value in dimensions):
+        raise ValueError("Motion matching requires positive video dimensions.")
+    limits = [value * max_position_percent / 100 for value in dimensions]
     candidates = []
     for i, source in enumerate(left):
         a = normalize_breaks(source["text"])
         if not a.strip():
             continue
         for j, target in enumerate(right):
+            delta = [abs(source["bbox"][axis] - target["bbox"][axis]) for axis in (0, 1)]
+            if any(value > limit for value, limit in zip(delta, limits)):
+                continue
             b = normalize_breaks(target["text"])
             if not b.strip():
                 continue
@@ -41,7 +48,7 @@ def match_elements(left, right, threshold=3.0):
                 if edits > limit:
                     continue
                 relative = edits / average * 100
-            spatial = sum((source["bbox"][axis] - target["bbox"][axis]) ** 2 for axis in (0, 1))
+            spatial = sum(value ** 2 for value in delta)
             candidates.append((relative, spatial, i, j))
     used_left, used_right, pairs = set(), set(), []
     for relative, spatial, i, j in sorted(candidates):
@@ -53,10 +60,14 @@ def match_elements(left, right, threshold=3.0):
 
 
 class TextMotion:
-    def __init__(self, document, threshold=3.0, *, enabled=True):
+    def __init__(self, document, threshold=3.0, *, max_position_percent=None, enabled=True):
         from .visual_review import frame_index
 
         self.threshold = distance_percent(threshold)
+        if max_position_percent is None:
+            max_position_percent = document.get("processing", {}).get("settings", {}).get(
+                "text_motion_max_position_percent", 15.0)
+        self.max_position_percent = distance_percent(max_position_percent)
         self.records = {}
         self.anchors = {}
         self.incoming = {}
@@ -76,6 +87,8 @@ class TextMotion:
             result = []
             for identifier in frame["track_ids"]:
                 track = tracks[identifier]
+                if track.get("harmonization") or track.get("geometry_stabilization"):
+                    continue  # These elements deliberately retain one static box.
                 if not track.get("enabled", True) or track.get("merge_hidden") or track.get("copy_backup"):
                     continue
                 if hidden_at(track, frame["timestamp"]):
@@ -102,7 +115,8 @@ class TextMotion:
             following = regions(after)
             start, end = before["timestamp"], after["timestamp"]
             if end > start:
-                for i, j, relative in match_elements(previous, following, self.threshold):
+                for i, j, relative in match_elements(previous, following, self.threshold,
+                        dimensions=self.dimensions, max_position_percent=self.max_position_percent):
                     source, target = previous[i], following[j]
                     self.records.setdefault(source["id"], []).append((
                         start, end, *source["bbox"][:2], *target["bbox"][:2], target["id"], relative))

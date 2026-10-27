@@ -5,6 +5,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from test_visual_family_selection import family_document, name
 from video_audio_translator.visual_review import ReviewWindow
@@ -99,6 +101,57 @@ class FrameActionTests(unittest.TestCase):
                 labels.append(self.browser.frame_menu.entrycget(index, "label"))
         self.assertEqual(labels[labels.index("View frame family") + 1], "View all text elements in frame")
         self.assertEqual(labels[0], "Accept all text in this frame")
+
+    def test_double_click_replaces_previous_frame_and_family_filters(self):
+        self.owner.set_selected_frames_filter([name(2)])
+        self.owner.family_filter = name(1)
+        self.select_frames(4)
+        with patch.object(self.browser.tree, "identify_row", return_value=name(4)):
+            self.browser.return_to_texts(SimpleNamespace(y=1))
+        self.assertEqual(set(self.owner.tree.get_children()), {"text-4"})
+        self.assertEqual(self.owner.selected_frames_filter, frozenset([name(4)]))
+        self.assertIsNone(self.owner.family_filter)
+        self.assertEqual(self.owner.selected_frame_name(), name(4))
+
+    def test_actual_double_click_replaces_previous_frame_scope(self):
+        self.owner.set_selected_frames_filter([name(2)])
+        self.select_frames(4)
+        self.root.update()
+        x, y, width, height = self.browser.tree.bbox(name(4))
+        for stamp in (1000, 1100):
+            self.browser.tree.event_generate("<ButtonPress-1>", x=x+20,
+                                             y=y+height//2, time=stamp)
+            if self.browser.tree.winfo_exists():
+                self.browser.tree.event_generate("<ButtonRelease-1>", x=x+20,
+                                                 y=y+height//2, time=stamp+10)
+        self.root.update()
+        self.assertFalse(self.browser.window.winfo_exists())
+        self.assertEqual(self.owner.selected_frames_filter, frozenset([name(4)]))
+        self.assertEqual(set(self.owner.tree.get_children()), {"text-4"})
+
+    def test_frame_navigation_excludes_stale_image_references(self):
+        # A copied/shared track retains its original sample reference, but its
+        # effective display interval now belongs to another frame.
+        track = self.owner.session.track("text-1")
+        track["display_spans"] = [{"start": 5, "end": 6}]
+        self.owner.set_frame_filter(name(1))
+        self.assertEqual(self.owner.tree.get_children(), ())
+
+    def test_frame_navigation_does_not_match_unrelated_text_containing_filename(self):
+        self.owner.hide_similar.set(False)
+        self.owner.session.track("text-6")["text"] = "Reference " + name(4)
+        self.owner.set_frame_filter(name(4))
+        self.assertEqual(set(self.owner.tree.get_children()), {"text-4"})
+        self.assertEqual(self.owner.search.get(), "")
+
+    def test_frame_scope_excludes_unrelated_held_manual_merge_rows(self):
+        self.owner._manual_merge_ids = {"text-6"}
+        self.owner._manual_merge_order = ["text-6"]
+        self.owner.set_selected_frames_filter([name(4)])
+        self.assertEqual(set(self.owner.tree.get_children()), {"text-4"})
+        # A background refresh must not put the unrelated row back.
+        self.owner.refresh_list(force=True)
+        self.assertEqual(set(self.owner.tree.get_children()), {"text-4"})
 
     def test_family_clear_button_is_right_of_label_and_both_align_at_bottom(self):
         self.select_frames(1)

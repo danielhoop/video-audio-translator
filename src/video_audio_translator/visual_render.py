@@ -520,6 +520,10 @@ def render_video(args, media, destination, document, settings):
     if threshold is None:
         threshold = settings.get("text_motion_distance_percent", 3.0)
     settings["text_motion_distance_percent"] = distance_percent(threshold)
+    max_position = getattr(args, "text_motion_max_position_percent", None)
+    if max_position is None:
+        max_position = settings.get("text_motion_max_position_percent", 15.0)
+    settings["text_motion_max_position_percent"] = distance_percent(max_position)
     timeline = document.get("_render_timeline")
     motion_source = timeline["document"] if timeline else document
     render_text_motion = getattr(args, "render_text_motion", True)
@@ -528,7 +532,7 @@ def render_video(args, media, destination, document, settings):
     else:
         print("Text motion disabled; using saved positions and visibility.", flush=True)
     motion_started = time.monotonic()
-    motion = TextMotion(motion_source, threshold, enabled=render_text_motion)
+    motion = TextMotion(motion_source, threshold, max_position_percent=max_position, enabled=render_text_motion)
     tracks = [motion.timeline(track) for track in motion_source["tracks"]]
     motion_sampling_tracks = tracks
     if timeline:
@@ -848,6 +852,7 @@ def render_video(args, media, destination, document, settings):
             "text_background_sampling": mode,
             "render_text_motion": render_text_motion,
             "text_motion_distance_percent": motion.threshold,
+            "text_motion_max_position_percent": motion.max_position_percent,
             "text_motion": [{"id": identifier, "next_id": record[6], "start": record[0], "end": record[1],
                              "velocity_x": (record[4]-record[2])/(record[1]-record[0]),
                              "velocity_y": (record[5]-record[3])/(record[1]-record[0]),

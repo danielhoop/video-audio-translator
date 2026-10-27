@@ -55,7 +55,8 @@ def frame_with_active_tracks(document, frame):
     return dict(frame, track_ids=identifiers)
 
 
-def frame_regions(document, frame, *, tracks_by_id=None):
+def frame_regions(document, frame, *, tracks_by_id=None, detached=True):
+    """Detached editable regions, or shallow read-only views for matching only."""
     tracks = tracks_by_id if tracks_by_id is not None else {track["id"]: track for track in document["tracks"]}
     result = []
     for identifier in frame["track_ids"]:
@@ -66,7 +67,7 @@ def frame_regions(document, frame, *, tracks_by_id=None):
             continue
         observation = next((item for item in track.get("observations", [])
                             if item.get("timestamp") == frame["timestamp"]), None)
-        region = copy.deepcopy(track)
+        region = copy.deepcopy(track) if detached else dict(track)
         region["match_frame_name"] = frame["name"]
         region["match_raw_text"] = (observation.get("raw_text", track.get("raw_text", track["text"]))
                                     if observation else track.get("raw_text", track["text"]))
@@ -74,9 +75,20 @@ def frame_regions(document, frame, *, tracks_by_id=None):
     return result
 
 
-def frames_for_transfer(document):
+def frames_for_transfer(document, *, names=None, inventory=None):
+    """Prepare matching data, optionally reusing a current frame-membership index.
+
+    An inventory must describe the same snapshot's membership; entries are copied
+    before adding matching metadata so the cached index remains untouched.
+    """
     from .visual_review import frame_index
-    frames = {frame["name"]: frame for frame in frame_index(document)}
+    names = set(names) if names is not None else None
+    if names is not None and not names:
+        return []
+    indexed = frame_index(document) if inventory is None else inventory
+    frames = {frame["name"]: dict(frame) for frame in indexed
+              if names is None or frame["name"] in names}
+    selected_times = {frame["timestamp"] for frame in frames.values()} if names is not None else None
     by_time = defaultdict(list)
     raw_by_time = defaultdict(dict)
     tracks = {track["id"]:track for track in document["tracks"]}
@@ -85,11 +97,15 @@ def frames_for_transfer(document):
             continue  # Synthetic merges must not duplicate the raw OCR evidence.
         for observation in track.get("observations", []):
             timestamp = observation.get("timestamp")
+            if selected_times is not None and timestamp not in selected_times:
+                continue
             if track["id"] not in by_time[timestamp]:
                 by_time[timestamp].append(track["id"])
             raw_by_time[timestamp][track["id"]] = observation.get("raw_text",track.get("raw_text",track["text"]))
     for stored in document.get("frame_ocr", {}).get("frames", []):
         name = basename(stored["image"]) if stored.get("image") else stored["id"]+".jpg"
+        if names is not None and name not in names:
+            continue
         entry = frames.setdefault(name, {"name":name, "track_ids":[]})
         entry.update(stored)
         entry["name"] = name
@@ -398,15 +414,16 @@ def transfer_plan(sources, destinations, mode, matching=None, image_size=None):
         if (image_size is None or len(image_size) != 2
                 or any(not math.isfinite(value) or value <= 0 for value in image_size)):
             raise ValueError("Position matching requires positive image width and height.")
+        source_boxes, destination_boxes = [
+            {id(region): [value / image_size[index % 2] * 100 for index, value in enumerate(region["bbox"])]
+             for region in regions} for regions in (sources, destinations)]
 
     def eligible(source, destination):
         criteria = []
         if matching["exact_text"]:
             criteria.append(source["match_raw_text"] == destination["match_raw_text"])
         if matching["position"]:
-            boxes = [[value/image_size[index % 2]*100 for index,value in enumerate(region["bbox"])]
-                     for region in (source,destination)]
-            difference = rectangle_position_difference(*boxes)
+            difference = rectangle_position_difference(source_boxes[id(source)], destination_boxes[id(destination)])
             criteria.append(difference <= matching["position_percent"] + 1e-9)
         return all(criteria) if matching["operator"] == "And" else any(criteria)
 

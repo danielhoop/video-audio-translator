@@ -29,10 +29,10 @@ def frame_text_signature(document):
 
 
 def update_frame_text_lengths(document):
-    from .visual_transfer import frames_for_transfer
+    from .visual_review import frame_index
     tracks = {track["id"]: track for track in document["tracks"]}
     frames = {frame["name"]: current_frame_lengths((tracks[identifier] for identifier in frame["track_ids"]
                                                  if identifier in tracks), timestamp=frame["timestamp"])
-              for frame in frames_for_transfer(document)}
+              for frame in frame_index(document)}
     return dict(document, frame_text_lengths={"version": 1, "separator": "\n", "enabled_only": True,
                                              "exclude_outdated_translations": False, "frames": frames})

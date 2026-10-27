@@ -49,14 +49,14 @@ class BackgroundSaveTests(unittest.TestCase):
         from video_audio_translator.video_translation import stage_json
         entered, release = threading.Event(), threading.Event()
         snapshots = []
-        def slow_stage(path, data):
+        def slow_stage(path, data, **kwargs):
             if path != self.path:
-                return stage_json(path, data)
+                return stage_json(path, data, **kwargs)
             snapshots.append(copy.deepcopy(data))
             entered.set()
             if not release.wait(5):
                 raise RuntimeError('test timeout')
-            return stage_json(path, data)
+            return stage_json(path, data, **kwargs)
         with patch('video_audio_translator.video_translation.stage_json', side_effect=slow_stage):
             self.session.decide('text-000001', 'accepted', 'Sonne', language='de')
             self.assertTrue(entered.wait(5))
@@ -103,6 +103,22 @@ class BackgroundSaveTests(unittest.TestCase):
         self.assertEqual(self.session.track('text-000001')['text'], 'Haus')
         self.assertNotIn('dictionary_review', self.session.track('text-000001'))
 
+    def test_external_change_during_staging_is_preserved_and_temporary_is_removed(self):
+        from video_audio_translator.video_translation import stage_json
+        external = dict(self.data, external='changed while saving')
+        def change_during_stage(path, data, **kwargs):
+            temporary = stage_json(path, data, **kwargs)
+            if path == self.path:
+                self.path.write_text(json.dumps(external), encoding='utf-8')
+            return temporary
+        with patch('video_audio_translator.video_translation.stage_json', side_effect=change_during_stage):
+            self.session.decide('text-000001', 'accepted', 'Sonne', language='de')
+            saver = self.finish()
+        self.assertIn('outside', str(saver.error))
+        self.assertEqual(json.loads(self.path.read_text(encoding='utf-8')), external)
+        self.assertEqual(self.session.track('text-000001')['text'], 'Sonne')
+        self.assertEqual(list(self.path.parent.glob('*.tmp')), [])
+
     def test_reassessment_preserves_decisions_and_distinguishes_source_target(self):
         data = copy.deepcopy(self.data)
         data['tracks'][0].update(text='Sonne', reviewed=True, review_status='accepted', review_reasons=[])
@@ -129,6 +145,21 @@ class BackgroundSaveTests(unittest.TestCase):
             self.finish()
         self.assertTrue(threads)
         self.assertNotIn(threading.get_ident(), threads)
+
+    def test_rejected_submission_does_not_leave_a_phantom_pending_save(self):
+        saver = self.session.save_queue
+        with patch.object(saver.executor, 'submit', side_effect=RuntimeError('worker stopped')):
+            with self.assertRaisesRegex(RuntimeError, 'worker stopped'):
+                saver.submit(self.session.document)
+        self.assertEqual(saver.pending, 0)
+
+    def test_unchanged_evidence_merge_preserves_track_identity(self):
+        self.session._commit()
+        self.finish()
+        tracks = list(self.session.document['tracks'])
+        self.assertEqual(self.session.merge_dictionary_results(copy.deepcopy(self.session.document)), set())
+        for previous, current in zip(tracks, self.session.document['tracks']):
+            self.assertIs(previous, current)
 
 
 class CoverageDesktopTests(unittest.TestCase):
@@ -172,11 +203,11 @@ class CoverageDesktopTests(unittest.TestCase):
     def test_gui_remains_responsive_and_close_waits_for_pending_save(self):
         from video_audio_translator.video_translation import stage_json
         entered, release = threading.Event(), threading.Event()
-        def slow(path, data):
+        def slow(path, data, **kwargs):
             entered.set()
             if not release.wait(5):
                 raise RuntimeError('test timeout')
-            return stage_json(path, data)
+            return stage_json(path, data, **kwargs)
         window = ReviewWindow(self.root, self.path, async_saves=True)
         self.addCleanup(lambda: window.session.save_queue.shutdown())
         with patch('video_audio_translator.video_translation.stage_json', side_effect=slow):

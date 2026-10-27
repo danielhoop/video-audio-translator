@@ -26,6 +26,7 @@ DEFAULTS = {
     "family_builder": "dynamic",
     "text_background_sampling": "grouped",
     "text_motion_distance_percent": 3.0,
+    "text_motion_max_position_percent": 15.0,
 }
 
 
@@ -66,6 +67,7 @@ def settings_from_config(config, *, ocr_review_confidence=None):
         raise ValueError("color_bin_size must be <=256 and crf <=51.")
     from .visual_motion import distance_percent
     distance_percent(settings["text_motion_distance_percent"])
+    distance_percent(settings["text_motion_max_position_percent"])
     if (settings["similar_frame_position_percent"] > 100 or settings["similar_frame_count_percent"] > 100
             or settings["similar_frame_minimum_frames"] != int(settings["similar_frame_minimum_frames"])
             or settings["similar_frame_parent_position"] != int(settings["similar_frame_parent_position"])):

@@ -109,6 +109,13 @@ COMMAND_HELP = {
         "Output defaults to updating the input JSON after overwrite approval. Open review-video-text afterwards "
         "to work with the regrouped frames."
     ),
+    "harmonize-video-text": (
+        "Stabilize repeated text across sampled video frames without running OCR again. "
+        "Position and text thresholds match regions across bounded gaps; changed numbers and reviewed elements are protected. "
+        "Writes a separate visual JSON with stable boxes, spanning elements and explicit suppression lists, then rebuilds frame families. "
+        "The review GUI's Recalculate harmonization button rebuilds automatic groups with adjustable thresholds in the background, "
+        "preserves manual/reviewed groups, and offers a JSON proposal before an undoable Apply."
+    ),
     "review-video-text": (
         "Use this after extracting/translating written video text to visually check OCR and translated wording. "
         "It opens the existing video-text review GUI with frame/context images and editing controls.\n\n"

@@ -1,12 +1,12 @@
 """Find review samples with intersecting visible element rectangles."""
 
 
-def overlapping_frames(document, frames):
+def overlapping_frames(document, frames, *, max_position_percent=None):
     """Inspect geometry before automatic layout; touching edges do not overlap."""
     from .visual_motion import TextMotion
     from .visual_timeline import timeline_membership
 
-    motion = TextMotion(document)
+    motion = TextMotion(document, max_position_percent=max_position_percent)
     tracks = [motion.timeline(track) for track in document["tracks"]
               if track.get("enabled", True) and not track.get("copy_backup") and not track.get("merge_hidden")]
     by_id = {track["id"]: track for track in tracks}

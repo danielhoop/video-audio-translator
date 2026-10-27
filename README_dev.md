@@ -129,6 +129,62 @@ restores BooleanOptionalAction values, repeats and wizard skips; log paths are
 not reused, and loading suppresses automatic input replacement. Current CLI/config
 defaults remain authoritative for flags omitted in the original call.
 
+## Review save performance and editor races
+
+The ordered review worker still publishes JSON after each completed save, with
+the existing backup and external-file fingerprint checks. It uses the accelerated
+`json.dumps` encoder rather than `json.dump`'s Python chunk iterator. A complete
+encoded string temporarily increases memory use; this avoids millions of tiny
+Python writes for large visual documents.
+
+`visual_review_serialization.ReviewTimestampCache` reuses millisecond timestamp
+formatting for unchanged tracks and top-level sections. It retains only the
+preceding snapshot, including original object references to prevent object-ID
+reuse. This cache is restricted to immutable review snapshots: edits must replace
+touched tracks/metadata, never mutate a snapshot already submitted to the worker.
+Standalone writers continue to normalize every value. Unchanged dictionary
+assessments, OCR thresholds and evidence merges preserve track identity; changed
+tracks are reassessed and normalized as before. Strict JSON validation and the
+canonical saved timing format remain in force.
+
+Frame text summaries and review search membership use the frame index directly;
+they do not construct transfer geometry or similarity strings. Main-table refreshes
+retain existing rows, updating values/tags and ordering as needed. Merge with
+automatic translation refreshes once after queuing the request.
+
+Family 1:1 transactions retain untouched track objects and deep-copy only changed
+source/destination tracks and their undo snapshots. Copying every track would
+also invalidate timestamp caches for unrelated edits. Parent propagation uses
+`frame_regions(..., detached=False)` only for read-only rectangle matching;
+the default remains detached for queued editable sources. Never mutate nested
+fields in these read-only views. Transfer geometry can be restricted to named
+family frames and can reuse a current membership inventory; it copies inventory
+entries before adding matching data. Family-copy UI preparation reuses the review
+membership cache instead of rebuilding the full index repeatedly. Position
+matching normalizes each rectangle once per plan, preserving existing thresholds,
+pair ordering and ambiguity handling. See the
+[family performance follow-up](docs/family_copy_performance_2026-10-27.md).
+
+Translate again leaves its result editable. Completion checks the originating
+session, selected track, source/language and target editor contents. A result that
+arrives after any of those changed cannot overwrite the current editor. Direct
+editor translation and queued save translation both contribute to busy state.
+Completed save translations also merge `translation_model_text`, including its
+removal when the new result has no such metadata.
+
+Measure a local document without changing it or loading models:
+
+```sh
+python tools/benchmark_review_save.py --input path/to/film.visual.en.json
+```
+
+This creates disposable files beside the JSON, separating byte writes with
+`fsync`, hashing, serialization, timestamp formatting, staged saving and frame
+summaries. Warm staging simulates replacing one track per edit. The small-file
+write rate includes OS/device caching and is not a sustained-drive benchmark.
+See [the October 2026 reliability report](docs/review_reliability_2026-10-26.md)
+for measured results and validation limitations.
+
 ## Visual translation pivots and reverse synchronization
 
 `visual_merge` implements reversible text-region merges. New merges concatenate
@@ -1748,6 +1804,12 @@ publish once and roll back the entire in-memory batch on validation/save failure
 The session undo stack stores whole batches so one undo restores all their tracks.
 Bulk actions use stored text; the single-entry save applies editor changes.
 
+Frame-row double-click and **Show all in this frame** use the same explicit
+selected-frame membership scope as **View all text elements in frame**, replacing
+previous frame/family scope and clearing search. They do not search filenames in
+text fields. Retained manual-merge rows can bypass review/search filters until a
+review decision, but must still belong to an explicit frame scope.
+
 The main Proposed text column, sorting and character counts always use track.text.
 Saved translated_text is a separate Translated reference, using reference_preview
 and the same full-text dialog. The retranslate button is available for differing
@@ -2018,7 +2080,12 @@ Original OCR lines and `line_count` metadata remain intact.
 `ManualOCR` in `ReviewSaveQueue` before translation and dictionary assessment.
 It decodes original video pixels (never annotated/resized review JPEGs), applies
 the selected quarter-turn to the crop, and reuses the recorded local OCR adapter,
-model and options. Complete request results are reused across queued snapshots.
+model and options. Zero degrees leaves ordinary horizontal text upright. Manual
+OCR groups detections with at least half-height vertical overlap into reading
+rows, joins each row left to right with spaces, and separates rows with newlines.
+Every row member must overlap every other member to avoid chaining distinct rows.
+It retains individual detection polygons; manual `line_count` counts reading rows.
+Complete request results are reused across queued snapshots.
 Successful text queues the normal translation request; empty/error results keep
 the editable region. Result merging checks the request ID and preserves later
 edits, inclusion decisions and deletions. Undo supports both adding and removing
@@ -2039,6 +2106,14 @@ element indices. A zero threshold uses direct equality without calling distance.
 `video-translation.text_motion_distance_percent` and the corresponding
 `--text-motion-distance-percent` flag default to 3%, independently of review frame
 similarity. The flag is available for visual translation, visual mux, and run.
+Before text scoring, reject pairs whose absolute top-left displacement exceeds
+`video-translation.text_motion_max_position_percent` (default 15) on either axis:
+`abs(dx) <= width * N / 100` and `abs(dy) <= height * N / 100`. The independent
+`--text-motion-max-position-percent` override is exposed on the same commands and
+inherited by run. Validate finite percentages in [0, 100]; zero permits stationary
+matches only. Preview, selection highlighting, frame filters and export use this
+same limit. Unmatched pairs add no motion records or visibility extensions. Render
+reports record the effective limit as `text_motion_max_position_percent`.
 Both preview and export use the same derived timeline and linear position helper;
 equal timestamps never create velocity records. Matched source overlays span
 the interval up to the following observation; incoming backdated tracks are
@@ -2224,6 +2299,91 @@ literal frame query. Search options remain session-local and never edit JSON.
 
 Similar-frame parent groups
 ---------------------------
+`visual_harmonization.harmonize_document` now runs after automatic spatial OCR
+merging and before family grouping. It is independent of inference and media.
+Thresholds live in top-level `text-harmonization`, with CLI overrides on
+`translate-video-text` and `harmonize-video-text`. The latter preserves its input,
+writes a complete `.harmonized.json` visual artifact and rebuilds families.
+
+Temporal matching requires the same language/rotation and each observation's
+average normalized corner-coordinate difference within the position threshold.
+The mean of eight corner-axis deltas equals the mean of the four bbox-edge deltas;
+horizontal coordinates use frame width and vertical coordinates use frame height.
+Individual corners can exceed the threshold when their average passes. Text is
+NFC-normalized, line breaks/whitespace become spaces, punctuation/symbols are
+removed, repeated spaces collapse and leading/trailing spaces are stripped before
+Levenshtein distance is calculated. Only letters, numbers and word spaces remain;
+case is retained. This changes comparison strings only, never saved OCR/source or
+translation text. Original digit sequences must match exactly before punctuation
+removal, so `20.5` cannot accidentally become equivalent to `205`.
+Matches are anchored to the first element to prevent cumulative spatial
+or spelling drift, and assigned exclusively in timestamp/distance/ID order.
+Consecutive detections must satisfy both sample and seconds bounds; only bracketed
+gaps are filled. Known cuts and protected/numerically different intervening regions
+stop bridging. Concurrent labels remain separate. Explicit review/history, manual
+regions, hidden intervals and incompatible translations are protected. Automatic
+spatial merges carry `automatic_merge`, distinguishing their merge-only history
+from manual merges; only contiguous automatic merge spans are eligible.
+
+Each root retains its ID, text and raw observations, uses coordinate medians as its
+fixed bbox/polygon, and extends to the last member's end. Its `harmonization`
+records member IDs, `disabled_element_ids`, inferred gap intervals and conflicting
+regions' suppressed intervals. Full audit groups/settings are also stored under
+`processing.visual_review.text_harmonization`. Absorbed members keep their original
+data with `enabled=false`/`harmonized_into`; conflicting regions retain any unaffected
+`display_spans`. The low-level matcher retains existing groups by default;
+`prepare_harmonization` (GUI and standalone command) requests recalculation.
+It restores automatic groups from their saved states before rematching with new
+thresholds, retaining manual groups and any group with later review/history or
+geometry/timing changes. The report's `recalculated_roots` identifies released
+groups so candidate-list roles can replace the old applied roles even when a
+candidate reuses the same root ID. Raw
+`frame_ocr` remains unchanged. `family_frames` replaces only harmonized geometry
+and suppressed membership for grouping; `TextMotion` excludes stable roots from
+interpolation so rendering cannot reintroduce jitter.
+
+Actual groups require at least two distinct member elements; observation count
+alone is insufficient. A lone track with varying sampled bboxes instead gets a
+`geometry_stabilization` marker and a reversible record in the report's
+`stabilizations` array, without a group ID or candidate/master role. If all sampled
+boxes equal its saved bbox, no geometry change is made, including polygon shape.
+Recalculation restores/matches these records too and migrates legacy singleton
+groups out of `groups`. Role lookup also ignores legacy singleton groups. Manual
+grouping releases any intersecting geometry-stabilization records first, avoiding
+two competing restoration baselines. Motion/family geometry honor both markers.
+
+`visual_harmonization_ui` calls the shared Python preparation function in a worker
+thread, including family rebuilding, validation and JSON proposal serialization.
+Tk polling alone updates controls. Applying checks session/document identity,
+uses ordered persistence and records changed tracks plus processing metadata in
+one undo batch. Analysis cannot overwrite edits/translations that finish while it
+runs; cancelled dialogs discard results. Pending analysis participates in the
+existing close/switch wait mechanism. No CLI subprocess or model setup is used.
+
+`visual_harmonization_groups` implements reversible manual master selection,
+subordinate removal and group dissolution. Groups have stable `group_id` values;
+reassigning a complete group retains its ID. Original/applied state maps live
+once in the processing report, while track markers omit these maps. Restoration
+changes a field only if it still matches the applied state, preserving later
+review edits. Source/target text is never copied into or deleted from subordinate
+records. Legacy groups without maps use OCR observations for recovery. Manual
+operations add review-history entries so automatic matching does not reverse
+the user's decisions. Selecting a subset detaches exactly those elements,
+rebuilding any remaining group separately, and a lone remainder is released.
+
+The review list appends a `harmonization` column and offers candidate/master/
+subordinate filters independent of frame-child hiding. Candidate-only proposals
+are frozen in working memory by the analysis dialog's Show candidates action;
+document identity invalidates stale proposals. Right-click preserves a selection
+when its clicked row is already selected, and stores that row as the master.
+Single selection expands only its preidentified group; multi-selection is exact.
+Manual operations, validation and family rebuilding run in a worker; Tk commits
+through the normal queue with processing metadata in the undo snapshot. Pending
+editor changes or a newer document reject the result. Selecting a group applies
+a shared tint to its visible members, preserving status tags; dictionary cell
+refreshes retain this highlight. Detection settings carry through from candidate
+analysis to manual application.
+
 After OCR, `visual_frame_similarity.group_similar_frames` compares each eligible
 sample to later frames in a lookahead window using `similar_rectangle_frames` only.
 It checks at least the configured number of following samples, extending beyond

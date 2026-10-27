@@ -1227,6 +1227,7 @@ updates only when the completed integer percentage increases.
 | `--font NAME_OR_PATH` | Configured font name or file for visual text when using `--with-text`. | Visual rendering configuration, then system font |
 | `--text-background-sampling single\|grouped` | Sample overlapping rendered text backgrounds together on each frame, or independently with `single`. Used with `--with-text`. | `grouped` |
 | `--text-motion-distance-percent N` | With `--with-text`, maximum relative text distance for motion matching between consecutive OCR samples. At `0`, compare normalized strings directly. | `video-translation.text_motion_distance_percent` (`3`) |
+| `--text-motion-max-position-percent N` | With `--with-text`, reject motion pairs exceeding this top-left displacement on either axis, relative to video width/height. The limit is inclusive; `0` allows stationary matches only. | `video-translation.text_motion_max_position_percent` (`15`) |
 | `--render-text-motion [true\|false]` | With `--with-text`, animate text positions and interpolate colors between motion anchors. `false` uses saved static positions and visibility, skipping motion matching and anchor-color preparation. | `true` |
 | `--hide-text-for-review [true\|false]` | With `--with-text`, hide overlays with unresolved blocking review flags. Rejected/excluded regions always stay hidden. | `false` |
 | `--output PATH` | Final MP4 path. | `<audio-folder>/<original-video-stem>.<language>.video.mp4` |
@@ -1427,6 +1428,7 @@ distribution alongside one already used for synthesis.
 | `--font NAME_OR_PATH` | Configured font name or file with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
 | `--text-background-sampling single\|grouped` | Share one median background across the corners and border midpoints of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
 | `--text-motion-distance-percent N` | Maximum relative Levenshtein distance (0–100%) for matching moving text between consecutive OCR samples. At `0`, use exact strings after normalizing line breaks. Also available on `run`. | `video-translation.text_motion_distance_percent` (`3`) |
+| `--text-motion-max-position-percent N` | Maximum top-left displacement per axis between consecutive OCR samples, relative to video width/height. Reject pairs exceeding either limit. Also available on `run`; `0` allows stationary matches only. | `video-translation.text_motion_max_position_percent` (`15`) |
 | `--render-text-motion [true\|false]` | Animate text positions and interpolate motion colors. `false` uses saved static positions and visibility. Also available on `run`, which inherits this command's default. | `true` |
 | `--hide-text-for-review [true\|false]` | Restore review filtering: skip low-confidence/ambiguous unaccepted OCR during translation and hide overlays with unresolved blocking review flags. Bare flag means `true`. | `false` |
 | `--glossary PATH` | UTF-8 JSON object mapping exact recognized blocks to accepted source-language corrections. | None |
@@ -1460,6 +1462,82 @@ extracts from the original video if the file is missing. Null image references
 go straight to video without a disk search. `parent` and `none` use video by default.
 Review can load missing context pictures from the original video;
 when neither is available it shows a message and keeps text review usable.
+
+Repeated text is harmonized **before frame-family grouping** during a normal OCR run.
+Small spelling and box differences become one text element with one fixed box over
+the matching detections and short gaps between them. A matching detection may be
+up to three sampled frames and three seconds ahead (both limits apply). Intervening
+conflicting detections at the same position are disabled only within the bridged
+interval. Changed digits, known scene cuts, different languages/rotations and
+manual review decisions prevent automatic merging. Original OCR observations and
+suppressed elements remain in the JSON.
+
+To process an existing visual JSON, without OCR or model setup:
+
+```powershell
+python -m video_audio_translator harmonize-video-text --input "media/documentary_generated/documentary.en.visuals.json"
+```
+
+This writes `<input-stem>.harmonized.json`, containing the spanning elements and
+their `disabled_element_ids` lists, and rebuilds frame families using stable geometry.
+The original JSON is preserved. Existing output files follow normal overwrite rules.
+In the review GUI, click **Recalculate harmonization…**, adjust thresholds, then **Recalculate**.
+Analysis runs in the background and displays a JSON proposal. **Apply proposal**
+saves the spans and rebuilt families as one undoable batch. Cancel leaves the file
+unchanged. If edits or translations arrive during analysis, analyze again before
+applying. Save/finish your text edits before starting this action.
+
+Use **Show candidates in list** to inspect the proposal without applying it. The
+**Harmonization candidates**, **Harmonization masters** and **Harmonization subordinates** filters show those
+roles; masters/subordinates refer to applied groups. These filters bypass **Hide
+children**, and disabled subordinates remain accessible. The **Harmonization**
+column shows a role and group ID, such as `Master · H1`. Selecting an element
+gives its visible group members a shared blue background while retaining their
+review-status tags. Candidate proposals are session-only and expire when the
+underlying review document changes.
+
+A harmonization group requires at least two distinct text elements. Multiple
+observations of one existing element (for example, one ID detected in 17 frames)
+do not make it a group or candidate. Box jitter within that one element is recorded
+separately as geometry stabilization, without an `H` group ID. Unchanging sampled
+boxes do not cause its original polygon to be replaced. Recalculate to clean up
+singleton groups produced by older versions.
+
+Right-click an element and open **Harmonization → Define as master element**.
+The clicked element supplies the text, translation and fixed box. When multiple
+rows are selected, only those rows join the group. With only the clicked row
+selected, all its detected group members join. The menu shows the affected count.
+Changed digits, language or rotation cannot be joined. Use Ctrl/Shift selection
+to choose a subset or combine elements manually. **Remove from harmonization
+group** releases selected subordinates and adjusts the remaining span; **Dissolve
+group** releases the entire clicked group. These actions rebuild frame families
+in the background, use normal review persistence and form one Undo step each.
+New groups store original timing, geometry and inclusion for exact release;
+later source/translation edits remain intact. Older harmonized files recover
+their original geometry/timing from saved OCR observations where necessary.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Existing OCR or translated visual JSON | Required |
+| `--output PATH` | Separate output JSON | `<input-stem>.harmonized.json` |
+| `--text-position-percent N` | Maximum average corner-coordinate difference, normalized by frame width/height | `1.5` |
+| `--text-difference-percent N` | Levenshtein edits divided by longer normalized text length, percent; comparison strips punctuation/symbols, replaces line breaks with spaces, collapses spaces and trims both ends; digits must match | `10` |
+| `--text-lookahead-frames N` | Maximum sample distance to the next matching detection; 3 can bridge two missed samples | `3` |
+| `--text-lookahead-seconds N` | Maximum seconds to the next matching detection | `3` |
+| `--overwrite [true\|false]` | Replace an existing output; omitted asks only in interactive terminals | Ask |
+| `--verbose` | Enable detailed logging | `false` |
+| `--pause-on-error auto\|never` | Pause after errors in an interactive terminal | `auto` |
+
+The four threshold arguments also work on `translate-video-text`. Use
+`--harmonize-text false` there to disable the automatic step (default `true`).
+Application defaults live under `text-harmonization`; per-command argument defaults
+remain under `defaults.<command>`. Saved harmonization settings are reused by the
+standalone command and review dialog. Recalculation restores unreviewed automatic
+groups to their saved original OCR elements, then matches them again with the new
+thresholds and rebuilds frame families. It can split old groups or join additional
+elements without rerunning OCR. Manually defined groups and groups with later review
+edits remain protected. Inspect the proposal and use **Apply proposal** to save it;
+Cancel leaves the JSON unchanged, and Undo restores the preceding result.
 
 The default `--family-builder dynamic` compares the first sample with the next, then
 each matching child with the following sample. The first mismatch completes the
@@ -1991,8 +2069,9 @@ In every review table/list, **Home** selects and reveals the first row and **End
 selects and reveals the last row.
 Opening **Review frames…** focuses the main selection's context sample (also when
 reusing an already open frame window). Double-click a frame **row** to close this
-window and return to the text table: its sample filename is entered in **Search
-Track…**, the review filter becomes **All**, and confidence filtering is reset so
+window and return to the text table with an **Elements from selected frames**
+filter for that frame. Previous frame/family filters and search are replaced,
+the review filter becomes **All**, and confidence filtering is reset so
 all associated texts are shown. The context preview follows that sample.
 
 Enable **Show similar frames** with exactly one frame selected. It uses the same
@@ -2017,8 +2096,9 @@ clicked item's displayed context frame, including associated items hidden by
 filters. The transfer action opens that source frame in the frame browser and
 starts the transfer dialog.
 The main table also offers **Show all in this frame**, directly above the rejection
-action. It fills Search with that sample's name, sets Status to All and resets
-confidence filtering to show every associated text.
+action. It applies **Elements from selected frames** for that frame, replaces
+previous frame/family filters and search, sets Status to All and resets confidence
+filtering to show every associated text.
 Rejection immediately disables all associated tracks together, including confident
 and already accepted detections. A shared track is changed once. Rejection applies
 to its entire saved duration, including adjacent frames. **Undo last save** restores
@@ -2191,6 +2271,15 @@ mean character count, multiplied by 100. The independent setting
 linearly in video pixels between actual sample timestamps. Box sizes stay fixed
 within each interval; unmatched elements retain their sampled positions. Scene
 cuts are not considered by motion matching.
+
+To prevent matches between distant labels, motion pairs must also stay within
+`video-translation.text_motion_max_position_percent` (default `15`) on both axes.
+Horizontal displacement is measured against the video's width, and vertical
+displacement against its height, using the original top-left coordinates. Exactly
+15% is allowed; exceeding either axis rejects the pair before text scoring.
+Override with `--text-motion-max-position-percent N` on `translate-video-text`,
+`mux --with-text`, or `run`. The setting accepts 0–100; `0` permits only identical
+positions. Rejected pairs do not create interpolated motion or extend visibility.
 
 **Render text** overlays the current saved translations on the displayed
 context frame using the video renderer's font, layout and inclusion rules.

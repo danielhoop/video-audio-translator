@@ -52,6 +52,25 @@ class ReviewRefreshTests(unittest.TestCase):
         self.assertIs(browser._thumbnails[name(1)], thumbnail)
         self.assertEqual(browser.tree.selection(), selected)
 
+    def test_main_table_refresh_reuses_rows_and_updates_changed_values(self):
+        owner = self.owner
+        owner.filter_var.set('All')
+        owner.refresh_list(force=True)
+        selection = owner.tree.selection()
+        with patch.object(owner.tree, 'delete') as delete, patch.object(owner.tree, 'insert') as insert:
+            owner.refresh_list(force=True)
+        delete.assert_not_called()
+        insert.assert_not_called()
+        self.assertEqual(owner.tree.selection(), selection)
+        identifier = selection[0]
+        owner.session._begin_edit([identifier])
+        owner.session.track(identifier)['text'] = 'Corrected table text'
+        with patch.object(owner.tree, 'delete') as delete, patch.object(owner.tree, 'insert') as insert:
+            owner.refresh_list(force=True)
+        delete.assert_not_called()
+        insert.assert_not_called()
+        self.assertEqual(owner.tree.set(identifier, 'text'), 'Corrected table text')
+
     def test_decision_updates_counts_and_tags_without_reinserting_row(self):
         browser = self.browser
         frame = browser.frames[name(1)]
