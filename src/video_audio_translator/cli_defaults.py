@@ -16,14 +16,17 @@ RUN_DEFAULT_SOURCES = {
         "multilingual-source", "language-confidence-threshold", "resume", "overwrite", "verbose",
         "auto-install", "pause-on-error", "give-transcription-details")},
     **{key: ("synthesize", key) for key in (
-        "synth-model", "voice", "speaker-voice", "speed", "auto-speedup", "retry-speedup", "audio-bitrate",
+        "synth-model", "voice", "speaker-voice", "speed", "auto-speedup", "retry-speedup", "speedup-max", "audio-bitrate",
         "max-segments", "max-drift", "overlap-threshold", "pronunciation-map", "stop-on-prep-error")},
     "target-language": ("translate", "target-language"), "output": ("translate", "output"),
     "batch-size": ("translate", "batch-size"),
+    "translation-threads": ("translate", "translation-threads"),
     "transcription-output": ("transcribe", "output"), "speech-output": ("synthesize", "output"),
     "video-output": ("mux", "output"),
+    "white-noise": ("mux", "white-noise"),
     "render-threads": ("translate-video-text", "render-threads"),
     "hide-text-for-review": ("translate-video-text", "hide-text-for-review"),
+    "translate-rejected": ("translate-video-text", "translate-rejected"),
     "render-text-motion": ("translate-video-text", "render-text-motion"),
     "text-motion-distance-percent": ("translate-video-text", "text-motion-distance-percent"),
     "text-motion-max-position-percent": ("translate-video-text", "text-motion-max-position-percent"),
@@ -47,6 +50,11 @@ def command_parsers(parser):
 
 
 def default_value(action, raw, key: str, command: str, config: dict):
+    if key == "white-noise":
+        from .white_noise import noise_volume
+        return noise_volume(raw)
+    if key == 'pronunciation-map' and command in ('synthesize', 'run') and raw is False:
+        return Path('false')
     if key in ("merge-horizontal-overlap", "merge-vertical-overlap"):
         from .visual_review_settings import overlap_argument
         return overlap_argument(raw)
@@ -96,6 +104,8 @@ def default_value(action, raw, key: str, command: str, config: dict):
         if raw is None and action.default is not None:
             raise ValueError("Expected a boolean.")
         return raw
+    if key == "ocr-include" and (raw is False or raw is None):
+        return None
     if raw is None:
         if action.default is not None:
             raise ValueError("A configured null cannot replace a non-null default.")
@@ -126,16 +136,18 @@ def default_value(action, raw, key: str, command: str, config: dict):
             raise ValueError("Invalid language code.")
     if key in ("overlap-threshold", "language-confidence-threshold", "ocr-review-confidence") and not 0 <= value <= 1:
         raise ValueError("Expected a fraction in [0, 1].")
-    if key == "speed" and not 0.5 <= value <= 2:
+    if key in ("speed", "speedup-max") and not 0.5 <= value <= 2:
         raise ValueError("Speed must be in [0.5, 2].")
-    if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length") and value < 0:
+    if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length", "context-units") and value < 0:
         raise ValueError("Expected a nonnegative number.")
-    if key in ("max-segments", "batch-size", "video-translation-interval", "ocr-threads", "render-threads",
-               "lookahead-seconds", "minimum-frames", "parent-position", "similar-frame-parent-position") and value <= 0:
+    if key in ("max-segments", "batch-size", "translation-threads", "video-translation-interval", "ocr-threads", "render-threads",
+               "lookahead-seconds", "minimum-frames", "parent-position", "similar-frame-parent-position",
+               "max-batch-characters", "timeout") and value <= 0:
         raise ValueError("Expected a positive integer.")
-    if key in ("position-threshold", "count-threshold", "text-position-percent", "text-difference-percent") and not 0 <= value <= 100:
+    if key in ("position-threshold", "count-threshold", "family-text-threshold", "text-position-percent", "text-difference-percent") and not 0 <= value <= 100:
         raise ValueError("Expected a percentage in [0, 100].")
-    if key in ("text-lookahead-frames", "text-lookahead-seconds") and value <= 0:
+    if key in ("text-harmonization-lookahead-frames", "text-harmonization-lookahead-seconds",
+               "text-gap-fill-lookahead-frames", "text-gap-fill-lookahead-seconds") and value <= 0:
         raise ValueError("Lookahead must be positive.")
     backend_tasks = {"backend": command, "ocr-backend": "ocr", "transcription-backend": "transcribe", "translation-backend": "translate"}
     if key in backend_tasks and value not in config.get("backends", {}).get(backend_tasks[key], {}):
@@ -283,6 +295,8 @@ def apply_config_defaults(parser, config_path: Path | None, invocation: list[str
             if action.required and value is not None:
                 action.required = False
         actions = {action.dest: action for action in child._actions}
+        if "white_noise" in actions:
+            actions["white_noise"].const = actions["white_noise"].default
         if "auto_speedup" in actions:
             timing = actions.get("timing") or actions.get("synthesis_timing")
             if actions["auto_speedup"].default and timing.default != "aligned":

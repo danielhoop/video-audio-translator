@@ -4,7 +4,7 @@ import copy
 import re
 from datetime import datetime, timezone
 
-STATE_FIELDS = ("enabled", "start", "end", "bbox", "polygon", "display_spans", "sample_background",
+STATE_FIELDS = ("enabled", "start", "end", "bbox", "polygon", "display_spans", "sample_background", "inserted_observations",
                 "reviewed", "review_status", "done")
 FILTERS = ("Harmonization candidates", "Harmonization masters", "Harmonization subordinates")
 

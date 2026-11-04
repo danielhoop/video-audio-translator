@@ -226,6 +226,9 @@ class CoverageDesktopTests(unittest.TestCase):
                     self.root.after_cancel(window._save_poll)
                     window._save_poll = None
                 window.poll_saves()
+                # Closing also queues workspace persistence after the first save.
+                window.session.save_queue.executor.submit(lambda: None).result(timeout=10)
+                window.poll_saves()
                 close.assert_called_once()
 
     def test_opening_reassesses_existing_json_and_edit_reassesses_translation(self):

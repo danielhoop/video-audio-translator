@@ -50,7 +50,7 @@ Use the editable input dropdown, **Suggestions…**, or **Browse…** to choose 
 Output fields do not offer existing-file suggestions. Leave them blank to use
 the command's standard output location and naming (or configured overrides),
 including time intervals for partial selections. Use **Browse…** or type an
-explicit path to override naming or reuse an existing output for a skipped step.
+explicit path to override naming or reuse an existing output for a skipped step. For any command with `--output`, an existing directory can also be supplied; the command places its conventionally named output there. Create the directory first. Commands that update an existing destination still require the conventionally named destination file in that directory.
 
 Descriptions, headings, argument names, help, defaults and status messages are
 selectable: drag to mark text and use **Ctrl+C** (macOS: **Command+C**), or
@@ -112,10 +112,11 @@ retains output across restarts. After a command stops, completes or fails,
 **Stop command** becomes **Start command**, which reruns the same command in the
 same window with a restart marker and all earlier output preserved. With file
 logging enabled, restarts create numbered `.restart-N.log` files beside the
-original log; existing files are never overwritten. The GUI runs the CLI noninteractively: explicitly
-set `--auto-install=true` to authorize missing dependencies/model downloads and
-`--overwrite=true` to replace outputs. Without those settings, the CLI may stop
-with instructions instead of asking terminal questions. Stopping a command keeps
+original log; existing files are never overwritten. The GUI shows CLI questions in input dialogs, with recent output for context.
+Enter the requested answer (for example, `y` to approve); cancelling declines the
+request. This covers output replacement, dependency installation, model downloads
+and other CLI choices, including setup restarts. Explicit `--auto-install` and
+`--overwrite` settings still take precedence. Stopping a command keeps
 already completed files and resumable caches; incomplete final outputs follow
 the CLI's existing staged-publication rules.
 
@@ -207,6 +208,10 @@ Tables show the shipped defaults. Every command accepts `--global-config PATH` t
 the global application configuration; otherwise it uses
 [`src/video_audio_translator/config.json`](src/video_audio_translator/config.json).
 Every command also accepts `--project-config PATH` for a partial project configuration.
+When omitted, the CLI uses the global configuration's `config.project_default`
+(shipped as `"media/config.json"`) if that file exists. Paths resolve against the
+working directory. A missing default file is ignored; set this field to `null` to
+disable discovery. An explicit `--project-config` always selects that file instead.
 Missing entries in the project config fall back to the global config, and missing entries
 in a selected global config fall back to the packaged config. Precedence defaults to
 `arguments-metadata-project-global`; `--config-precedence` accepts those four source names
@@ -644,7 +649,32 @@ assignments and overlapping speech are flagged; review interview output.
 This integration has not yet been verified with real inference on the development
 machine. Interrupted speaker detection reruns; it has no independent checkpoint.
 
-### translate
+#
+### Codex translation
+
+Select `--backend codex` for `translate`, or `--translation-backend codex` for `run` and visual translation. Codex requires documentary context via `--backend-option "context=..."` (use `context=none` to disable it). This uses the installed, signed-in Codex CLI and sends source text/context to Codex; it needs no local translation weights or translation GPU. Existing local defaults remain unchanged.
+
+```powershell
+.\.venv\Scripts\python.exe -m video_audio_translator translate --input transcripts/documentary.de.json --target-language en --backend codex --backend-option 'context=A nature documentary about Alpine wildlife'
+```
+
+The translator receives numbered source units and returns `1: translated text` lines. Every ID must occur exactly once with nonempty text; malformed batches fail and completed transcript batches remain resumable. Sentence timing still follows the existing approximate translation units.
+
+Codex backend options (use `--translation-backend-option` in `run`):
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `model` | Codex model identifier | `gpt-6-luna` |
+| `effort` | Reasoning effort | `low` |
+| `executable` | Installed Codex CLI executable | `codex` |
+| `context` | Required documentary background, terminology and style; use `none` (or `""`) to opt out | required |
+| `text_kind` | `speech` narration or concise `visual` words/labels | `speech` |
+| `max_input_tokens` | Conservative UTF-8 byte budget per unit | `4096` |
+| `timeout` | Maximum seconds per batch | `600` |
+
+For visual text, select `text_kind=visual`; normal visual batches also identify themselves through their block metadata. Single words remain independent items. Narration batches repeat the previous source sentence as numbered context and discard its new translation. New sentences are all retained. Speech review places neighboring sentences in the same numbered sequence. Saved terminology from the movie language configuration is loaded once per engine; only terms found in the numbered input are included as `source >>> target` context. This uses saved translations and approved suggestions, excluding unreviewed automatic suggestions. Supported language pairs are explicitly configured under `backends.translate.codex.model.language_support`; extend that list only after checking quality for the languages concerned. No automatic translation-quality guarantee is implied.
+
+## translate
 
 Read a completed transcript **JSON**, not an SRT or video. Translation model
 selection uses the source and target languages. Unavailable pairs produce an
@@ -667,6 +697,7 @@ Select the output language with `--target-language`, or configure a default for
 | `--target-language CODE` | Requested output language. Required unless configured in defaults or listing backend options/backends. No automatic target detection. | None |
 | `--device DEVICE` | `cpu` or `cuda`. Required GPU dependencies are checked during setup. | `cuda` |
 | `--batch-size N` | Number of grouped text units per batch; lower it if memory is limited. | `4` |
+| `--translation-threads N` | Concurrent contiguous translation blocks (Codex only when greater than 1). | `1` |
 | `--resume` / `--no-resume` | Reuse completed batches from a matching checkpoint, or start again. | Enabled |
 | `--backend-option KEY=VALUE` | Repeatable translation setting, such as `num_beams=5`. | Backend defaults |
 | `--list-backend-options` | List settings, types, and defaults without loading weights. No input required. | Disabled |
@@ -722,13 +753,13 @@ are left alone. Configure the same object in a `--project-config` file to overri
 the global rules; set both arrays to `[]` to disable cleanup. Invalid patterns or
 replacement references are rejected by `validate-config`.
 
-Each generated segment saves **`translation_model_text`**, the original model
-response before cleanup, alongside the cleaned **`text`**. Its `source_text` and
+Generated segments save **`translation_model_text`** only when the original model
+response differs from the final **`text`**. Identical copies are omitted. Its `source_text` and
 timing remain unchanged. SRT and speech preparation use the cleaned text. The
 effective mapping is recorded under `processing.translation_cleanup`. Resumed
 translations apply current cleanup to raw checkpoint output without rerunning
 inference. Newly generated visual translations and review-GUI retranslations use
-the same rules and retain their model output too; visual tracks use
+the same rules and retain model output only when it differs; visual tracks use
 `translated_text` for the cleaned value. Copied target-language passages and
 remembered user translations are preserved without being labeled model output.
 
@@ -754,9 +785,336 @@ required pair. Unsupported pairs fail with guidance rather than using another
 language. If the overall source language equals the target, multilingual output
 uses `<stem>.<target>.translation.json` to protect the input.
 
-### prevent-sync-problems
+### assess-translation
 
-Use this on a Russian or Ukrainian translated JSON to find individual Latin words,
+Assess translated speech or visual text for mistranslated technical terms, idioms,
+names and changes of meaning. This is a separate, optional LLM review step after
+translation. It appends advisory results to the target JSON; it does not apply
+corrections or alter subtitles, speech preparation, audio or video.
+
+The preliminary default is Codex CLI with `gpt-6-luna` and reasoning effort `low`.
+`low` is the lowest effort supported by the installed Codex catalog for this model;
+`minimal` is not a supported setting. Install Codex CLI and sign in separately.
+Assessment sends the selected text and documentary context through that CLI and
+uses its account/usage allowance. No translation or speech model is loaded.
+
+```powershell
+.\.venv\Scripts\python.exe -m video_audio_translator assess-translation --source-input media/documentary_generated/documentary.de.json --input media/documentary_generated/documentary.ru.json --source-language de --target-language ru --context-file documentary-context.txt --overwrite true
+```
+
+For visual text, supply the corresponding visual JSON files instead. Source and
+target can come from different files, allowing direct DE-versus-RU assessment
+after a DE → EN → RU translation chain. Omit `--source-input` when the selected
+source text is already present in the target JSON or its embedded speech history.
+Language arguments select and validate text; they never relabel a language.
+
+`--context-file` is a UTF-8 plain-text file. Describe the documentary topic and
+include preferred terminology, for example: “This documentary concerns galaxies.
+German Milchstraße means the astronomical Milky Way; use Млечный Путь in Russian.”
+These hints guide assessment; they do not change Marian translation settings.
+
+You can also supply context directly or select a file through `--context`:
+
+```powershell
+--context text="This documentary discusses plasma physics, galaxies and magnetic fields."
+--context file="C:/My documents/documentary-context.txt"
+```
+
+Use one form per call. `--context file=...` is equivalent to `--context-file ...`;
+both read UTF-8 (including an optional BOM). Relative file paths resolve against
+the working directory. Explicit CLI context overrides the other form's configured
+default. Context text is included in every batch and in the saved assessment report.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Target speech/visual JSON. | Required, except option listing |
+| `--source-input PATH` | Source-language speech/visual JSON for the same media/track. | `--input` and its saved history |
+| `--source-language CODE` | Explicit comparison language. | Required, except option listing |
+| `--target-language CODE` | Explicit language being assessed. | Required, except option listing |
+| `--output PATH` | JSON receiving annotations. | Update `--input` in place |
+| `--adapter-directory PATH` | Folder containing trusted adapter scripts. | Bundled adapter folder |
+| `--adapter FILENAME` | Exact selected Python filename, without a directory. | `codex.py` |
+| `--context-file PATH` | UTF-8 documentary context and terminology hints. | None |
+| `--context text=DESCRIPTION\|file=PATH` | Inline context or a UTF-8 context file. Quote values containing spaces. Cannot be combined explicitly with `--context-file`. | None |
+| `--batch-size N` | Maximum assessment units in one call. | `20` |
+| `--context-units N` | Preceding assessment units provided as context. | `3` |
+| `--max-batch-characters N` | Character budget for batch text, context and instructions; oversized units are reported without a call. | `24000` |
+| `--timeout SECONDS` | Maximum duration of an adapter call. | `300` |
+| `--backend-option KEY=VALUE` | Repeatable typed adapter option. Codex supports `model`, `effort`, `executable`. | Configured adapter defaults |
+| `--list-backend-options` | List selected adapter options without running it or requiring input/languages. | Disabled |
+| `--resume`, `--no-resume` | Reuse matching saved batch outcomes, or assess again. | Resume enabled |
+| `--retry-failed` | Explicitly retry matching failed batches once; successful batches remain reusable. | Disabled |
+| `--omit-good [true\|false]` | Omit good assessment entries from this run's saved JSON. Original transcript sentences and full batch caches remain intact. | `false` |
+| `--language-config PATH` | Movie terminology config receiving deduplicated automatic term suggestions. | Recorded path or `<movie-folder>/<movie-stem>_generated/<movie-stem>.language-config.json` |
+| `--existing-assessments add-missing\|recreate\|cancel` | Explicit choice when assessments already exist; also available in the GUI form. | Ask interactively; scripts must supply a choice |
+| `--overwrite [true\|false]` | Existing JSON replacement: omitted asks interactively; true authorizes; false refuses. | Ask; noninteractive runs require authorization |
+| `--global-config PATH` | Application configuration, including adapter option declarations and command defaults. | Packaged `config.json` |
+| `--project-config PATH` | Partial project configuration. | None |
+| `--config-precedence ORDER` | Standard configuration precedence order. | `arguments-metadata-project-global` |
+| `--verbose` | Detailed error logging. | Disabled |
+| `--pause-on-error auto\|never` | Standard interactive error pause. | `auto` |
+
+Speech uses recorded source segment ancestry. Joined or split passages sharing
+source segments are assessed together. Visual text uses region IDs and recorded
+merge constituents. Array positions and approximate timestamps never create a
+match. Disabled, hidden or pending visual regions are reported separately.
+
+An unmatched region is printed immediately, before LLM calls begin. For visual
+JSON, the console explains that you might first need to mirror back to the source
+and prints a copyable command using the actual file paths. When a saved compatible
+English pivot JSON is found beside the inputs, it prints the sequence through
+that file. The commands sync text/layout and added/deleted regions back toward
+the source. They are suggestions and are never run automatically. If no compatible
+shared-language route exists, the console explains which intermediate evidence is
+missing rather than suggesting a command that cannot work. Original-language OCR
+evidence may still need manual repair for newly created regions.
+
+Results are under `translation_assessment.runs`, with `latest_run` identifying
+the latest run. Each assessed unit records `poor`, `medium` or `good`, source/target
+IDs and text, timing, and any term suggestions. Medium/poor results also contain
+`corrected_text`, a rewritten version of the whole phrase in the target language,
+including every sentence in a grouped assessment unit. Good results omit the
+reason and correction. `--omit-good` filters annotations only; it never deletes
+transcript segments or sentences. Older historical runs and full batch artifacts
+remain available. Changing only this flag reuses the same complete batch results.
+Unmatched/ambiguous regions have a status and no quality rating. Treat assessments
+as advisory: even a good rating can miss terminology errors.
+
+If the input JSON already contains assessments, interactive runs first ask:
+
+```text
+The file already contains translation assessments. Please choose:
+1: Add missing
+2: Delete existing & recreate
+3: Cancel
+```
+
+Enter/EOF cancels. **Add missing** keeps matching completed assessments for the
+selected language pair, including older-schema results and available omitted-good
+results. It assesses uncovered, changed or previously failed phrases, preserving
+full preceding context. If everything is covered, it makes no model calls.
+**Delete existing & recreate** replaces the JSON's assessment history and makes
+fresh calls even when batch caches exist. It preserves transcript text and the
+movie config's manual terminology decisions. Existing history is replaced only
+when new assessment results are published; Cancel never changes the file.
+For the default in-place output, the menu choice also authorizes that update
+unless `--overwrite false` was supplied. A different existing output still uses
+the normal overwrite check. Noninteractive runs never read stdin; select an
+explicit `--existing-assessments` value in scripts or the GUI command form.
+
+Requests, raw responses, errors and validated batch outcomes live beside the
+output in `<output-stem>.assessment/<run-fingerprint>/`. A malformed or incomplete
+response records `unreadable` and “LLM answer unreadable”; execution failures record
+`adapter_error`. Remaining batches still run. The command exits with status 1 if
+any phrase still has an error at completion, after saving the available results.
+Unreadable JSON/structured responses are queued for one automatic retry pass
+after the entire original queue finishes. New batches contain only affected
+phrases, with half the original batch-size limit (minimum one) and their preceding
+context. A phrase that fails again is left for manual inspection; there is no
+third automatic attempt. Both attempts' artifacts are retained, and recovered
+results replace the unreadable annotations without duplication. `retry_summary`
+records queued, recovered and still-failed counts. Process errors, timeouts and
+oversized inputs are not retried by this JSON-recovery pass. Failures are reused on a
+normal batch-cache resume; add `--retry-failed` to retry them. Choosing **Add
+missing** also explicitly authorizes a new run for failed/missing phrases, with
+the same one-retry limit for unreadable output.
+`--no-resume` disables reuse of outstanding batch outcomes; existing JSON
+assessments selected by Add missing are still kept. Use **Recreate** to assess
+everything again. Raw evidence from earlier attempts remains available.
+
+Changes to assessed text, context, grouping, adapter code or options prevent reuse
+of old batch results. Stored text fingerprints allow consumers to identify stale
+annotations after edits. Use `review-translation` to inspect speech assessments.
+JSON publication checks for external edits, so close/save review
+windows before assessment. Adapter scripts are trusted executable Python code;
+the JSON protocol is documented in [README_dev.md](README_dev.md#translation-assessment-adapters).
+
+At the end of assessment, `terminology` contains a complete deduplicated list of
+the run's suggested terms. The same list is merged into the movie language config's
+`translation_suggestions`. Entries are marked `status: "automatic"` and are usable
+in later visual translation without waiting for manual approval. Existing manual
+`translation_extension` entries take precedence, then approved suggestions, then
+automatic suggestions. Rejected suggestions are inactive. Conflicting automatic
+translations of the same source term remain stored for review but are not selected
+automatically. Reassessment never overwrites approval/rejection decisions.
+
+Exact whole visual labels can use these terms directly. Within a longer label,
+an automatic correction is applied only if the source term and its recorded wrong
+target wording both occur at word/phrase boundaries. There is no stemming,
+inflection guessing, recursive replacement, or automatic composition across
+language pairs. Both normal visual translation and retranslation in visual review
+use the current movie config; raw model outputs remain available.
+
+The rewritten-sentence requirement changes the model response schema. Results
+from an older assessment schema are retained in history; obtaining full rewrites
+requires new model calls. This does not affect the same-schema `--omit-good` reuse.
+
+### review-translation
+
+Open the dedicated speech translation review window from the main GUI, or run:
+
+```powershell
+.\.venv\Scripts\python.exe -m video_audio_translator review-translation --input "media/PlasmaVersum - Der Film_generated/PlasmaVersum - Der Film.en.json"
+```
+
+The main launcher lists **assess-translation** and **review-translation** next to
+**translate**, with CLI-backed forms and file suggestions. Review itself needs no
+LLM call, model setup or optional inference dependencies.
+
+| Argument | Description | Default |
+| --- | --- | --- |
+| `--input PATH` | Translated speech JSON to review. | Choose a file in the window |
+| `--language-config PATH` | Override the shared movie terminology config. | Assessment's saved path, then recorded/media default |
+| `--run-key KEY` | Assessment run to inspect. | Latest run |
+| `--filter VALUE` | Initial filter: `Needs review`, `All`, `Poor`, `Medium`, `Good`, `Unmatched / errors`, `Reviewed`, `Unassessed`. | `Needs review` |
+| `--update-srt [true\|false]` | Regenerate the adjacent SRT on Save; false preserves separately edited subtitles. | `true` |
+| `--global-config PATH` | Global application configuration. | Packaged configuration |
+| `--project-config PATH` | Partial project configuration. | None |
+| `--config-precedence ORDER` | Standard argument/metadata/project/global precedence. | `arguments-metadata-project-global` |
+| `--verbose` | Detailed CLI error logging. | Disabled |
+| `--pause-on-error auto\|never` | Standard interactive error pause. | `auto` |
+
+Start with **Needs review**, search text or reasons, and use **Next needing review**.
+Click any column header to sort ascending; click it again for descending order.
+This works in the Phrases table, Terms table and the phrase's term-suggestion list.
+Times and phrase counts sort numerically; text sorts without case sensitivity.
+The arrow shows the active direction. Each table keeps its own sort while you
+filter, switch phrases or save, preserving selection and unsaved editor text.
+When a done phrase or term disappears from the current filter, selection advances
+to the next row below it in the displayed sort order. At the end of the list it
+selects the closest previous row; it does not jump back to the first entry.
+The **Home** and **End** keyboard keys select and reveal the first or last visible
+row in the current sort order when the table has focus. Inside text editors they retain normal caret
+navigation. Moving to another row preserves/stages drafts as ordinary selection does.
+Read the source, model explanation and full correction. The editor initially
+shows the existing translation. Five actions appear together on one line:
+
+- **Save current & mark done** saves the editor text and marks the phrase reviewed.
+- **Accept model suggestion / save / done** copies the saved model correction
+  into the editor, accepts and marks done all model term suggestions belonging
+  to that phrase, and saves the phrase plus term decisions together. This chooses
+  the model term translations even when you had previously edited/rejected them;
+  use Save current to retain your curated version. No new model call is made. This is a
+  shortcut and remains available when the editor already matches; it is disabled
+  when no full correction is available or it spans multiple timed segments.
+- **Reject model suggestion / save / done** restores the original pre-review
+  wording, saves it, and marks the finding rejected/done.
+- **Transfer model text** overwrites the editable field with the model text. It
+  does not change the clipboard, save the transcript or mark done.
+- **Recover original** restores the original wording in the editor only. Use
+  Save current & mark done afterward if you want to publish the restoration.
+
+The first three actions save immediately, including pending term decisions.
+Save all or Ctrl+S remains available for other pending edits. Switching rows
+stages draft phrase edits; closing/switching files offers to save or discard them.
+When closing, Yes saves pending edits and closes automatically after a successful
+save; a failed save keeps the window open with edits retained for retry.
+Original wording is retained across save/reopen, with older review backups used
+when available. Existing source text, segment IDs and timings are preserved.
+
+Review data records original text, untouched model text, user-entered text,
+chosen action, done state, timestamps and decision history per phrase and term.
+Phrase metadata is under each assessment item's `review` and under
+`processing.translation_review.decisions`; term metadata is also saved in the
+movie config's `translation_suggestions[].review` and in the transcript's
+`processing.translation_review.terms`. Raw editor input is retained separately
+from normalized saved text, including drafts discarded by Accept/Reject shortcuts.
+
+For assessments spanning several timed segments, select and edit each segment
+independently. Copy the full correction as a reference. The window preserves every
+segment ID and timestamp and never guesses how to distribute a rewrite across
+segments. **Open original media** opens the associated media player for checking.
+
+The **Terms** tab searches individual terms without navigating sentences. It lists
+deduplicated terms for the current language pair from the assessment and movie
+config, including entries with no associated phrase. Search source wording, wrong
+translations or corrected translations, and filter by Automatic, Approved or
+Rejected status. Edit and approve/reject terms directly; **Show associated phrase**
+is optional. Edited terms are staged when switching rows/tabs or saving. **Save
+all** publishes decisions to the same shared movie config. Term edits do not
+silently replace words throughout the transcript.
+
+The Terms tab shows full source, recorded translation, model correction and
+user-corrected sentence context for the selected term, including all associated
+phrases. The term editor has the same five actions as the phrase editor. Its first
+three save the term decision immediately; Transfer model text and Recover original
+only affect the editor. Transfer model text overwrites the input with model
+wording, including after Recover original, without changing the clipboard; it does not save
+or mark done. Needs review/Done filters complement term-status
+filters. Approving a manually edited term retains the original model spelling and
+your chosen spelling separately; accepting the model later restores its original
+proposal rather than losing that distinction.
+
+Recommended workflow: review the terms first, then review the sentences. Saving a
+term creates a separate `user_corrected_text` for each associated phrase, starting
+from the model's full correction (or recorded translation when no full correction
+exists). Later term edits operate on that user-corrected sentence, preserving
+earlier corrections. Revising the same term replaces its previous user wording.
+The current transcript sentence is not silently published by term review.
+
+Replacement is literal, case-sensitive and uses Unicode word boundaries. For
+example, `Birkeland currents` can become `"Birkeland" currents`, while a short
+term such as `art` never matches inside `Earth`. Regex metacharacters in terms are
+treated literally. Only a single unambiguous occurrence is changed; absent,
+repeated or conflicting matches are flagged for manual sentence editing. The
+original/model sentences remain available, with before/after substitution evidence
+saved in `user_corrected_history` and `term_integration`.
+
+Sentence review loads the user-corrected version for phrases needing term review.
+**Save current & mark done** is highlighted blue whenever a user-corrected sentence
+exists. Use that action to publish the accumulated corrections. **Accept model
+suggestion / save / done** deliberately chooses the untouched model sentence and
+can overwrite those term edits; its decision is recorded. For grouped assessments,
+edit each timed segment explicitly rather than guessing how to distribute a full
+user-corrected paragraph.
+
+Term decisions remain independent of sentence completion. Save writes approved
+terms into the movie config's active `translation_extension`, marks the suggestion
+approved, and preserves rejection history. There is no separate
+`translation-config.json`; speech and visual review share `.language-config.json`.
+Editing a model term retains its former wording as rejected history, so All/Rejected
+may show two translations for one source term. Replaced candidates are explicitly
+marked rejected and done, with a reference to the replacement. A rejected candidate with
+an approved replacement is read-only: it cannot overwrite the approved translation.
+To deliberately change the preferred wording, select the approved entry instead.
+
+The window remembers decisions, detects target text that has changed since review,
+and shows such findings again. Translations without assessments are also editable.
+If good annotations were omitted, available batch artifacts restore them for the
+All/Good filters without new inference. Missing artifacts leave those entries
+unassessed. JSON and optional SRT saves are individually atomic, with first-save
+`.review.bak` backups and external-file checks. Movie-config updates are also atomic;
+the three files are not one transaction, and errors retain staged edits for retry.
+Parsing/saves run in the background; wait for pending work before closing.
+
+### dictionary
+
+Manage translation dictionaries and prevent speech synthesis problems with names, Latin words and numbers. Speech preparation joins spaced thousands such as `10 000`, including nonbreaking spaces, in synthesis text while preserving the transcript and subtitles.
+
+The GUI is titled **Manage terminology**, with **Transl: words / cleanup**,
+**Synth: names / Latin words**, and **Synth: numbers** tabs. In the translation
+tab, choose **Dictionary words**, **Literal replacements**, or **Regex replacements**.
+Dictionary words are saved by language in the movie language configuration.
+Cleanup rules edit the selected project settings or global defaults; the exact
+file path is shown. Add or update an entry, reorder replacements with Move up/down,
+and choose Save terminology. The preview runs literal rules before regex rules and
+shows spaces as `·`. For dash spacing, use regex ` *— *` → ` — `.
+Literal and regex replacements have an optional Language column. Leave the language
+selector blank for all languages, or choose one language declared by the configured
+translation models. Rules run only for their selected output language. Existing
+rules without a language remain universal. New entry clears the selection; Add
+creates the entry, while existing rows show Update selected and ordering controls.
+Changes affect future translation and speech preparation; existing translations are not rewritten.
+Synthesis and speech previews run these same language-filtered literal/regex rules
+before pronunciation and engine normalization. Speech cleanup leaves source JSON
+and SRT text unchanged. Rules can run again on previously cleaned text, so prefer
+idempotent replacements when possible.
+Translation words and cleanup are available for every transcript language. The synthesis
+review tabs currently support Russian and Ukrainian and are disabled for other languages.
+The old `prevent-sync-problems` command remains a compatibility alias.
+
+
+Use this on a Russian or Ukrainian translated JSON to find individual Latin words and letter–digit identifiers such as `М61` and `1978A`,
 ordered by first timestamp. With `--use-gui false` and no mode flags, it identifies candidates and fills
 missing pronunciations using the exact configured source-target transliteration map,
 falling back to the configured `de-ru` map. Generated
@@ -768,7 +1126,7 @@ In `run`, this stage runs automatically for the target languages listed in
 `prepare-speech`.
 
 ```powershell
-python -m video_audio_translator prevent-sync-problems --input path\to\film.ru.json
+python -m video_audio_translator dictionary --input path\to\film.ru.json
 ```
 
 The standalone command opens the review GUI by default. Use `--use-gui false` for
@@ -782,8 +1140,11 @@ Edited entries are
 automatically saved after a short typing pause (750 ms) and when you navigate to
 another entry or tab. A separate save indicator reports pending/saved changes.
 Invalid edits stay in the editor and are marked unsaved until corrected.
-**Save** selects the next entry in the current visible order before saving and
-re-sorting; **Save and close** saves immediately and exits. Closing
+**Save** marks the current synthesis entry accepted and selects the next entry in
+the current visible order before saving and re-sorting; **Save and close** accepts
+the current synthesis entry, saves immediately and exits. Autosave preserves edits
+without accepting unchecked entries. Accepted decisions survive reopening unless
+the reviewed context changes. Closing
 with unsaved changes asks **Save changes?**, with **Yes** selected by default;
 **No** discards those pending changes and **Cancel** keeps the window open.
 `run` disables the GUI and processes candidates in the
@@ -951,7 +1312,7 @@ reusable FLAC clips in a separate `.clips/` directory.
 | `--list-backends` | List registered synthesis adapters without input, installation, or model loading. | Disabled |
 | `--voice VOICES` | One voice ID/alias or comma-separated pool, e.g. `liam,michael`. Speaker N uses pool index N modulo pool length. | Language-specific ranked `default_voice_ids` array; English: `am_liam,am_michael` |
 | `--speaker-voice NUMBER=VOICE` | Override one speaker's voice. Repeat for multiple speakers. | No overrides |
-| `--pronunciation-map PATH` | Explicitly apply a documentary map during this synthesis call, rebuilding from original text. Relative paths resolve against cwd. | None; configured map default is used by `run` for preparation |
+| `--pronunciation-map PATH\|false` | Apply the selected pronunciation dictionary, rebuilding from original text. `false` disables automatic dictionary loading. Relative paths resolve against cwd. | Discover the movie’s `.language-config.json` if present; otherwise no map |
 | `--model-path DIR` | Local files for the selected synthesis model. | Selected model's directory in config; `models/kokoro-82m` for the default model |
 | `--global-config PATH` | Application configuration JSON. | Packaged `config.json` |
 | `--device DEVICE` | `cuda` or `cpu`. Required GPU dependencies are checked during setup. | `cuda` |
@@ -959,6 +1320,7 @@ reusable FLAC clips in a separate `.clips/` directory.
 | `--stop-on-prep-error [true\|false]` | Prepare/check all input text in memory before synthesis; stop on preparation diagnostics such as unspoken digits. Bare flag means `true`; `false` allows residual-digit warnings. | `true` |
 | `--auto-speedup [true\|false]` | Regenerate overrunning passages at a higher speed before assembling aligned audio. Bare flag means `true`. Requires aligned timing. | `false` |
 | `--retry-speedup [true\|false]` | Allow up to three speed adjustments per passage instead of one. Requires `--auto-speedup`; bare flag means `true`. | `false` |
+| `--speedup-max FLOAT` | Maximum total speed for automatic adjustments, including retries. Range 0.5–2.0; must be at least `--speed` when auto-speedup is enabled. | `2.0` |
 | `--audio-bitrate RATE` | AAC bitrate. `125`, `125k`, `125K`, and `125000` mean 125 kb/s. Bare integers <=1000 mean kb/s; larger ones mean bits/s. | Source audio bitrate from JSON; otherwise 125 kb/s |
 | `--timing MODE` | `aligned` inserts source pauses and shifts overlapping passages later; `sequential` ignores source positions. Speech is never cut to fit. | `aligned` |
 | `--max-segments N` | Render only the first N input segments; preparation still checks the whole selected input. | All segments |
@@ -1107,11 +1469,14 @@ adding `synthesis_text` directly to the translated JSON without an overwrite pro
 then passes that same JSON to synthesis without passing the map.
 With `--skip prepare-speech`, synthesis requires saved `synthesis_text` in that JSON;
 the map file is unnecessary for that skipped stage. Without a map, preparation
-is omitted. Standalone `synthesize` applies a map only when its command explicitly
-includes `--pronunciation-map`; otherwise saved segment `synthesis_text` takes
-precedence over `text`. The resolved synthesis language must have
-an exact dictionary in the map; missing files, invalid maps and missing languages
-fail before inference. `validate-config` checks configured map paths too.
+is omitted. Standalone `synthesize` uses an explicit or configured map, otherwise
+looks for the movie's standard `.language-config.json`. A missing discovered file
+means no map; `--pronunciation-map false` disables lookup. `run` also accepts false
+to disable automatic map preparation. When no map is loaded, saved segment
+`synthesis_text` takes precedence over `text`. Pronunciation helpers are optional:
+an empty map or a missing language dictionary applies no replacements. Explicitly
+selected missing files and invalid maps still fail before inference. The TTS engine's
+unsupported-character checks still apply. `validate-config` checks configured map paths too.
 All synthesis backends can use the map. Whole words and phrases match
 case-sensitively, preferring the longest match at each position. Replacements run
 once before engine normalization and Latin spelling; replacement values are not
@@ -1152,8 +1517,11 @@ After aligned synthesis, an overlap summary warns if more than 5% of generated
 speech would run past following passages' intended starts. Change this threshold
 with `--overlap-threshold 0.1`, for example, to warn above 10%. The warning reports
 the total overlap seconds and affected passage boundaries, and suggests
-`--speed A`, calculated as **current speed × (1 + overlap fraction)**. For example,
-speed `1.0` with 10% overlap suggests `--speed 1.1`.
+`--speed A`, first calculated as **current speed × (1 + overlap fraction)**,
+then corrected once using the selected model’s dynamic speed settings, just like
+automatic adjustment. For example, Kokoro at speed `1.0` with 10% overlap has
+a candidate of `1.1`; its lookup correction of `1.06` suggests `--speed 1.166`.
+Silero applies its configured fixed factor of `1.01` instead.
 
 This is an estimate, not a guarantee that every passage will fit. The saved track
 already shifts passages later to prevent simultaneous speech. The calculation
@@ -1174,15 +1542,40 @@ python -m video_audio_translator synthesize --input media/documentary_generated/
 
 Each passage first uses your requested `--speed`. If it would overrun the next
 passage when placed at its own intended source start, it is regenerated **once** at
-**requested speed × (1 + own overlap seconds / original clip duration seconds)**,
-capped at `2.0`. Delay inherited from previous passages is excluded: a passage
+**current speed × synthesized duration / available source window**,
+then corrected using the TTS model’s configuration and capped at `--speedup-max`
+(default `2.0`).
+The source window runs from this passage’s source start to the next passage’s
+source start. Kokoro uses an interpolated speed correction table; Silero uses
+a fixed factor of `1.01`. Models without a correction use the proportional
+calculation directly. Delay inherited from previous passages is excluded: a passage
 that fits its own window is not accelerated merely because it starts late.
 If the adjustment does not shorten the audio, the shorter version is retained.
 Small remaining overlaps do not trigger another adjustment by default.
 
 For repeated attempts, add `--retry-speedup` (or `--retry-speedup true`) alongside
 `--auto-speedup`. This allows up to three adjustments per passage, using its
-current selected speed and remaining own overlap for subsequent attempts.
+current selected speed and measured duration for subsequent attempts. Each
+correction is looked up using the **total candidate speed**, rather than the
+incremental multiplier. For Kokoro, candidates above `1.46` or lookup values
+at or below `1` receive no additional correction.
+
+Limit all automatic adjustments with `--speedup-max 1.25`, for example:
+
+```sh
+python -m video_audio_translator synthesize --input media/documentary_generated/documentary.en.translation.json --auto-speedup --retry-speedup --speedup-max 1.25
+```
+
+Set the persistent default under `defaults.synthesize` in `config.json`:
+
+```json
+"speedup-max": 1.25
+```
+
+`run` inherits this default; an explicit `--speedup-max` overrides it. This caps
+the total speed after model correction, including the first adjustment and every
+retry. Residual overruns shift later speech to preserve the text. The limit does
+not restrict manually requested speeds when automatic adjustment is disabled.
 
 Only affected passages speed up. The last passage has no following start to fit.
 The option requires aligned timing and is independent of `--overlap-threshold`:
@@ -1202,8 +1595,10 @@ media container. This command copies original
 video streams and replaces only the selected original audio track with the supplied
 AAC narration. Other original audio tracks are copied unchanged, in their original
 order, with their metadata and default-track flags preserved.
-Full-length muxing copies packets. Selecting a time range encodes the selected
+Full-length muxing copies packets unless `--white-noise` is enabled. Selecting a time range encodes the selected
 picture and audio to make cuts between keyframes accurate. It does not embed subtitles.
+
+White noise defaults to `0.00001` through `defaults.mux.white-noise`; use `--white-noise 0` to disable it or supply another level to try keeping Bluetooth speakers awake between narration blocks. This level is not guaranteed to be inaudible or to keep every speaker awake; test your device. Noise is limited to five minutes of each continuous digital-silence pause; the rest stays silent. The five-minute sample stays in memory, and the temporary encoded track is deleted afterwards. The supplied narration file is preserved.
 
 Add `--with-text PATH` to render an existing translated visual JSON while attaching
 the narration. This encodes the picture once and copies the replacement AAC and
@@ -1221,6 +1616,7 @@ updates only when the completed integer percentage increases.
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
 | `--input PATH` | Original video. | Required |
+| `--white-noise [VOLUME]` | Add white noise to digital silence, at most five minutes per continuous pause. Linear peak amplitude from 0 to 1; bare flag uses the configured default. Re-encodes narration. Also available on `run`, inheriting `defaults.mux.white-noise`. | `defaults.mux.white-noise` (`0.00001`); `0` disables |
 | `--audio PATH` | Replacement AAC audio in M4A, normally produced by `synthesize`. | Required |
 | `--with-text PATH` | Prepared translated visual JSON to render while replacing audio. Must match the input video and `--language`. Writes an adjacent `.render.json` report. | None |
 | `--render-threads N` | Independent video-chunk processes with `--with-text`; try `4` or `8`. Each process decodes, paints and encodes with one native codec thread. `1` uses sequential rendering with automatic codec threading. | 75% of available logical CPUs, rounded down; minimum 1 |
@@ -1285,11 +1681,16 @@ and narration together requires mixing them into one track; mux does not mix.
 `translate-visual-text` is an alias of this command, using the same configuration defaults.
 
 Auto merge runs immediately after OCR by default, before frame grouping and translation.
+Automatic merges respect changes in which fragments are present. A number or word
+that continues into the next frame can join that frame's label without keeping the
+entire previous label visible. Remaining fragments stay visible outside merged
+intervals. Existing saved merges are regenerated by **Rerun OCR** on affected frames.
 It scans enabled regions chronologically, merging connected candidates within the same
 frame when both overlap thresholds match. Merges create sequential `m-00001` elements;
 originals remain in the JSON with `merge_hidden: true` for later splitting.
-Translation includes merged elements and their hidden originals, as well as excluded
-regions; inclusion and merge visibility continue to control rendering. An explicit
+Translation includes merged elements and their hidden originals. Rejected or disabled
+regions are skipped unless `--translate-rejected true` is supplied; their inclusion
+and merge visibility decisions remain unchanged. An explicit
 `--hide-text-for-review` still skips unresolved low-confidence/ambiguous OCR.
 
 Merge an existing OCR or translated JSON without running OCR, translation or rendering:
@@ -1302,6 +1703,10 @@ python -m video_audio_translator translate-visual-text --merge-existing movie.en
 The first form updates the input in place; `--output` selects another JSON. Standard
 overwrite approval applies. CLI merge settings, including configured defaults, are
 saved with the resulting JSON. Use `--ocr-auto-merge false` to disable merging after OCR.
+For each sampled frame, an OCR element more than 95% contained in a larger active
+element is excluded for that interval before merging. It remains available for
+review and can be accepted again. The context menus offer Accept, Reject, Hide and
+Unhide actions as applicable to the selected elements.
 
 For German → English → Russian, first create and review the English visual JSON.
 Reuse it with English selected as the source language:
@@ -1405,12 +1810,13 @@ distribution alongside one already used for synthesis.
 | `--secondary-source-language CODE` | Optional second source language. Select the more plausible language per block using dictionary evidence. Must differ from primary. | None |
 | `--target-language CODE` | Translation/rendering language; source and target must differ. | Required except with `--stop-after ocr`, `--regroup` or `--mirror-back` |
 | `--video-translation-interval SECONDS` | Positive time between OCR samples, with milliseconds using `.` or `,` (for example `0.125` or `0,125`). Actual samples use available video frames. | `1` |
-| `--similar-frame-parent-position N`, `--parent-position N` | Choose the 1-based member of each similar-frame group as its parent. Groups use rectangle geometry only. | `2`, configurable under `video-translation.similar_frame_parent_position` |
+| `--similar-frame-parent-position N`, `--parent-position N` | Choose the 1-based member of each similar-frame group as its parent. Groups use paired rectangle position and text checks. | `2`, configurable under `video-translation.similar_frame_parent_position` |
 | `--family-builder static\|dynamic` | Choose a fixed first-frame reference or chain consecutive matching frames when building families. | `dynamic`, from `video-translation.family_builder` |
 | `--lookahead-seconds N` | Family comparison window; dynamic mode never extends past this limit. | `60`, from `video-translation.similar_frame_lookahead_seconds` |
 | `--minimum-frames N` | Minimum following samples compared in static mode; may extend its time window. Ignored in dynamic mode. | `60`, from `video-translation.similar_frame_minimum_frames` |
 | `--position-threshold PERCENT` | Average rectangle corner difference as a percentage of frame width/height, from 0 to 100, for either grouping method. | `3`, from `video-translation.similar_frame_position_percent` |
-| `--count-threshold PERCENT` | Rectangle count difference tolerance, from 0 to 100, for either grouping method. | `20`, from `video-translation.similar_frame_count_percent` |
+| `--count-threshold PERCENT` | Rectangle count difference tolerance; also requires coverage strictly above `100 - tolerance` (zero requires all boxes). | `20`, from `video-translation.similar_frame_count_percent` |
+| `--family-text-threshold PERCENT` | Maximum text difference for each coordinate-matched box; `100` disables this check. Separate from text harmonization. | `10`, from `video-translation.similar_frame_text_percent` |
 | `--ocr-backend NAME` | Registered OCR adapter. | `rapidocr` |
 | `--ocr-model-path PATH` | Local OCR model directory. | `models/pp-ocrv5-latin` |
 | `--ocr-threads N` | Positive CPU inference thread count, capped at runtime to available logical CPUs. Frames and cache writes remain sequential. | `4`, configured under `defaults.translate-video-text.ocr-threads` |
@@ -1420,11 +1826,15 @@ distribution alongside one already used for synthesis.
 | `--ocr-review-confidence FRACTION` | Confidence below which OCR needs review or a confirming higher-confidence crop retry. Accepts `0`–`1`; e.g. `0.9` means 90%. | `video-translation.ocr_review_confidence` (`0.85`) |
 | `--ocr-save-review-frames all\|parent\|none` | Save full-frame review JPEGs: `all` saves each actual OCR event; `parent` saves family parents and ungrouped samples; `none` saves no full frames. Text crops are retained. | `all`, configurable under `defaults.translate-video-text.ocr-save-review-frames` |
 | `--ocr-min-length N` | Automatically discard blocks with fewer than N letters/digits, retaining JSON entries and review images; `0` disables. Whitespace/punctuation do not count. | `3` |
+| `--ocr-include REGEX` | Require a regex match to include OCR text. The default requires an ASCII letter, excluding number-only detections. `false` or `""` disables this rule; minimum length remains independent. | `[a-zA-Z]` |
+| `--ocr-include-stage single\|merged` | `single` tests each detected block before merging. `merged` tests final merged blocks and final unmerged blocks, allowing numbers to join a label containing letters. | `single` |
 | `--translation-backend NAME` | Existing registered text translation adapter. | Configured translation backend |
 | `--translation-model-path PATH` | Local translation model directory. | Resolved language-pair directory |
 | `--translation-backend-option KEY=VALUE` | Repeatable translation settings, as in `translate`. | None |
 | `--translation-device cpu\|cuda` | Text translation hardware. | `cuda` |
 | `--batch-size N` | Maximum translation batch size. | `4` |
+| `--translation-threads N` | Concurrent contiguous translation blocks (Codex only when greater than 1). | `1` |
+| `--translate-rejected [true\|false]` | Include rejected/disabled visual elements in translation; available in `run` too. | `false` |
 | `--font NAME_OR_PATH` | Configured font name or file with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
 | `--text-background-sampling single\|grouped` | Share one median background across the corners and border midpoints of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
 | `--text-motion-distance-percent N` | Maximum relative Levenshtein distance (0–100%) for matching moving text between consecutive OCR samples. At `0`, use exact strings after normalizing line breaks. Also available on `run`. | `video-translation.text_motion_distance_percent` (`3`) |
@@ -1447,12 +1857,10 @@ For review, stop after OCR:
 python -m video_audio_translator translate-video-text --input media/documentary.mp4 --source-language de --stop-after ocr
 ```
 
-After OCR, sampled frames are grouped automatically when their normalized text
-rectangles match. The default comparison looks ahead 60 seconds and compares at
-least 60 following samples, using configurable rectangle-position (3%) and
-rectangle-count (20%) thresholds. The second matching frame is the parent by
-default; `--similar-frame-parent-position` selects another member. Parent/child
-groups are saved in the visual JSON and carried into the translated JSON.
+After OCR, sampled frames are grouped using paired rectangle-position and text
+matches. The default dynamic builder compares consecutive frames for up to 60
+seconds. Groups are saved in the visual JSON and carried into translated JSON.
+See the comparison of family creation, text harmonization and review search below.
 
 Use `--ocr-save-review-frames none` to avoid exporting full-frame review pictures,
 or `parent` to save only family parents and ungrouped samples. Text crops remain
@@ -1465,8 +1873,10 @@ when neither is available it shows a message and keeps text review usable.
 
 Repeated text is harmonized **before frame-family grouping** during a normal OCR run.
 Small spelling and box differences become one text element with one fixed box over
-the matching detections and short gaps between them. A matching detection may be
-up to three sampled frames and three seconds ahead (both limits apply). Intervening
+the matching detections and short gaps between them. Harmonization uses its own
+frame and elapsed-time limits. Gap-fill has separate limits and copies the stable
+text box into every sampled frame strictly between matching detections when both
+gap-fill limits allow it. Intervening
 conflicting detections at the same position are disabled only within the bridged
 interval. Changed digits, known scene cuts, different languages/rotations and
 manual review decisions prevent automatic merging. Original OCR observations and
@@ -1520,37 +1930,101 @@ their original geometry/timing from saved OCR observations where necessary.
 | --- | --- | --- |
 | `--input PATH` | Existing OCR or translated visual JSON | Required |
 | `--output PATH` | Separate output JSON | `<input-stem>.harmonized.json` |
-| `--text-position-percent N` | Maximum average corner-coordinate difference, normalized by frame width/height | `1.5` |
+| `--text-position-percent N` | Maximum average corner-coordinate difference, normalized by frame width/height | `3` |
 | `--text-difference-percent N` | Levenshtein edits divided by longer normalized text length, percent; comparison strips punctuation/symbols, replaces line breaks with spaces, collapses spaces and trims both ends; digits must match | `10` |
-| `--text-lookahead-frames N` | Maximum sample distance to the next matching detection; 3 can bridge two missed samples | `3` |
-| `--text-lookahead-seconds N` | Maximum seconds to the next matching detection | `3` |
+| `--text-harmonization-lookahead-frames N` | Maximum sampled-frame distance between matching detections when joining one stable text element | `999999` |
+| `--text-harmonization-lookahead-seconds N` | Maximum elapsed time between matching detections when joining one stable text element; an extra 0.01 seconds is allowed for timestamp rounding | `10` |
+| `--text-gap-fill-lookahead-frames N` | Maximum sampled-frame distance across a gap to add inferred detections to every intervening sampled frame | `999999` |
+| `--text-gap-fill-lookahead-seconds N` | Maximum elapsed time across a gap to add inferred detections; an extra 0.01 seconds is allowed for timestamp rounding | `3` |
 | `--overwrite [true\|false]` | Replace an existing output; omitted asks only in interactive terminals | Ask |
 | `--verbose` | Enable detailed logging | `false` |
 | `--pause-on-error auto\|never` | Pause after errors in an interactive terminal | `auto` |
 
-The four threshold arguments also work on `translate-video-text`. Use
+All six threshold arguments also work on `translate-video-text`. Use
 `--harmonize-text false` there to disable the automatic step (default `true`).
 Application defaults live under `text-harmonization`; per-command argument defaults
 remain under `defaults.<command>`. Saved harmonization settings are reused by the
 standalone command and review dialog. Recalculation restores unreviewed automatic
 groups to their saved original OCR elements, then matches them again with the new
 thresholds and rebuilds frame families. It can split old groups or join additional
-elements without rerunning OCR. Manually defined groups and groups with later review
+elements without rerunning OCR. Gap-fill separately records inferred per-frame detections
+for each sampled frame strictly between matching observations when both configured
+gap-fill limits pass. These entries are marked as inferred and do not alter the saved
+raw OCR summary. Manually defined groups and groups with later review
 edits remain protected. Inspect the proposal and use **Apply proposal** to save it;
 Cancel leaves the JSON unchanged, and Undo restores the preceding result.
+
+Frame family comparisons use included text elements that are visible in each frame.
+Excluded and frame-hidden elements do not contribute rectangles or text; a frame
+with no included visible elements counts as empty for family building.
+
+Frame families and similar-text grouping serve different purposes:
+
+| Rule | Frame-family creation | Automatic text harmonization | Text → similar texts review |
+| --- | --- | --- | --- |
+| Unit | Entire sampled frame | Repeated detections of one stationary label | Independent individual text elements |
+| Default position tolerance | Below 3% | At most 3%, configured separately | Below 3% when position checking is enabled |
+| Text check | Required for each paired rectangle; at most 10% difference | Required; at most 10% difference | Enabled by default; at most 3% difference plus 20% length tolerance |
+| Search reference | Previous matching frame in dynamic mode; first frame in static mode | First text element, preventing accumulated position/spelling drift | Each selected reference compared independently with candidates |
+| Time limits | Dynamic: 60 seconds from the starting frame; static: 60 seconds, extended if needed to compare 60 following samples | Each next detection must be within 10.01 seconds by default (10 seconds plus rounding tolerance) and the optional sampled-frame cap, which defaults to 999999 | No time limit or early stop at an intervening mismatch |
+| Result | Disjoint parent/child frame families | One root text element with stable geometry and redundant detections suppressed | User-selected copying of reference text/review decisions |
+
+For family creation, normalize horizontal coordinates by frame width and vertical
+coordinates by frame height, then average the absolute corner-coordinate differences.
+A rectangle pair counts only if **both** this position test and its text-distance
+test pass. Pairings are one-to-one: a destination box cannot satisfy two source
+boxes. Rectangle counts may differ by at most 20% of the reference count, and
+**more than 80% of reference boxes** must have valid position-and-text matches.
+Exactly 4/5 is insufficient; 5/6 qualifies. The count tolerance controls both count
+difference and the required coverage (`coverage > 100 - tolerance`); zero tolerance
+requires a perfect 100% match. The independent family text threshold defaults to
+10%; **100% disables the text check**, retaining position/count/coverage checks.
+
+Family text distance is Levenshtein character edits divided by the average of the
+two text lengths, expressed as a percentage. Comparison uses trimmed, original
+sampled OCR where available, falling back to stored source text. Harmonized roots
+use their consolidated source wording. Case and internal punctuation/whitespace
+remain significant; family building does not change the text. Both static and
+dynamic family builders use the same paired-box rule. Dynamic stops at the first
+failing frame and never extends its time window; static can skip failing frames.
+A family needs at least two members. The second member becomes the parent by
+default (configurable); all other members, including the first, become children.
+
+Automatic text harmonization uses a separate text comparison: NFC normalization,
+letters/numbers and collapsed word spaces, with punctuation removed and case
+retained; Levenshtein edits are divided by the longer normalized text length.
+Original digit sequences must match exactly, as must language and rotation.
+Existing translations must agree when both are present. It does not join
+simultaneous labels or cross known scene cuts/protected conflicting regions.
+Reviewed/manual/protected edits are preserved. It retains the first element's
+wording, uses median observed box coordinates, and fills only short gaps bounded
+by actual detections. The interval between matching detections defaults to 10 seconds,
+with 0.01 seconds added for timestamp rounding. The optional frame limit defaults to
+999999, so it is effectively inactive unless set lower.
+Its 3% position default is independent of family/review position settings and remains
+adjustable through `--text-position-percent`.
+
+The review-window **Text → similar texts** search is separate from automatic
+harmonization. It can compare rectangle position, text, or both using And/Or;
+**Source text** compares original OCR, **Final text** compares corrected source
+with OCR fallback, and **Translation** compares target text. Include already
+accepted and Hide children control candidate visibility. Every candidate is
+checked independently; dynamic frame-family settings do not restrict this search.
 
 The default `--family-builder dynamic` compares the first sample with the next, then
 each matching child with the following sample. The first mismatch completes the
 family. Dynamic families stop at the lookahead limit (60 seconds by default),
 without extending it for the minimum sample count. `static` preserves the original
 fixed-reference algorithm. Both algorithms retain the configured parent position.
+Consecutive sampled frames with no text elements form one family, regardless of
+the lookahead window. A frame containing text ends that empty-frame family.
 
 You can rebuild the groups on an existing OCR or translated JSON with custom
 thresholds. The command updates the input by default and follows the usual
 overwrite confirmation; `--output` can write a separate JSON.
 
 ```powershell
-python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.en.visuals.json" --family-builder dynamic --lookahead-seconds 60 --position-threshold 2.5 --count-threshold 15 --parent-position 2 --overwrite
+python -m video_audio_translator translate-video-text --regroup --input "media/documentary_generated/documentary.en.visuals.json" --family-builder dynamic --lookahead-seconds 60 --position-threshold 2.5 --family-text-threshold 10 --count-threshold 15 --parent-position 2 --overwrite
 ```
 
 Add `--output "regrouped.en.visuals.json"` to keep the original JSON. Regrouping
@@ -1850,13 +2324,64 @@ or layout and the same changes are saved to its matched child regions in one
 undoable operation. In the complete-frame browser, right-click a child and choose
 **Set as parent within family** or **Release from parent** without a confirmation. Right-click a
 parent and choose **Release all children**; this asks before removing the group.
+Released frames remember their former parent. Select released frames and choose
+**Unlink parent text** to remove their time windows from the former parent's text,
+preserving its display elsewhere. The action is available only when every selected
+frame has no current parent and at least one has a recorded former parent. Adjacent
+windows join without a millisecond text flash. Both release and unlink support undo.
 Turning off **Hide similar/children** shows every sample.
+Bold horizontal dividers in **Review frames** separate rows belonging to different
+parent families; independent frames are treated as separate families.
+In **Review frames**, **Hide all in this frame** appears directly below Reject in
+the right-click menu. With multiple rows selected it becomes **Hide all in selected
+frames**. It hides text only during those frames' time windows, keeps its review
+decision and visibility elsewhere, and supports undo.
+When all included text in the selected frame windows is locally hidden, this menu
+entry becomes **Unhide all elements in this frame** (or **selected frames**).
+Unhide restores visibility only in those windows and leaves rejected elements excluded.
+Right-click inside a text area in either review window's image to **Reject element**
+or **Hide element** when it is included, or **Include element** when excluded.
+Rejection uses the normal warning when other frames are affected; hiding is local
+to the displayed frame. These actions also work in the enlarged context image.
+In **Review frames**, **Extend to other frames** starts target selection for that
+element. The colored footer identifies the source element. Select target rows,
+then choose **Extend to frame(s)** from the row menu or bottom-left button;
+**Cancel extension** or Escape cancels. Extension adds those time windows to the
+same element, preserves its inclusion decision, and supports undo.
+Left-click a text area in the image to select its row in the element list. If a
+filter hides that row, a message explains this without changing the filter.
+**Prev. frame** and **Next frame**, beside the element navigation buttons in
+Video text review, filter the list to the neighboring sample, including child frames.
+**Show frames containing element**, beside **Show frames displaying element** in
+the element menu, also finds associated frames where the text is rejected or hidden.
+
+**Rerun OCR** is available in the **Review frames** row menu (including multiple
+selected rows), and in both review windows' image menus. It reads clean source
+video frames using the recorded local OCR model, replaces frame-specific text,
+and removes shared text only from the selected time windows. A child-frame warning
+explains that it leaves its family. If a selected frame is a parent, an unselected
+member takes its role; selecting the whole family removes the old group. Fresh
+text tracking, merging, harmonization and family detection run among the selected
+frames using the movie pipeline. New text is translated through the usual save
+queue. A progress dialog supports cancellation, and **Undo last save** restores
+the entire rerun. Model/dependency failures leave existing frame content intact.
+To increase sampling density, select two or more rows in Review frames and choose
+**Add frames between selected frames**. It adds one unused native video frame near
+the midpoint of each consecutive selected pair, runs OCR on the new frames, and
+regroups the selected and inserted frames. Existing text edits and translations
+are retained; old shared text is excluded only from the inserted frame windows.
+Unavailable gaps are skipped. Insertion supports cancellation and one-step undo.
 
 The **⚙** button opens thresholds for the current JSON: low OCR score, low source
 coverage, low translation coverage, and the digit percentage for skipping dictionary
 checks. Values are percentages from 0 to 100, including decimals. Applying saves
 them in the JSON and reassesses pending items in the background while keeping
 accepted/rejected decisions. The same thresholds return when you reopen that file.
+**OCR include regex** and **OCR include stage** in this section show the settings
+recorded on the first OCR run (`processing.ocr_include` and
+`processing.ocr_include_stage`). Edit them for this JSON; blank or `false` disables
+the pattern. Existing blocks are reassessed without overriding explicit decisions.
+Use Rerun OCR to rebuild merges with a different inclusion stage.
 Dictionary controls are disabled when `--dictionary-check false` is selected.
 Frame character counts refresh after source/translation saves, rejection, frame
 transfer and undo. They count enabled source regions and current translations,
@@ -1970,6 +2495,9 @@ translations. Source-only JSONs do not trigger translation.
 Right-click a merged region and choose **Split element** to restore its originals.
 The merged record stays hidden in the JSON; merging exactly the same originals
 again reactivates it, including saved edits. Merge and split support undo.
+Splitting automatically queues missing translations for restored nonempty elements,
+using the JSON's recorded translation backend. Existing translations are retained;
+already-target-language text is copied directly without inference.
 New merges use IDs `m-00001`, `m-00002`, and so on, continuing above the highest
 existing numbered ID, including hidden merges. Reactivated merges keep their ID.
 The **Merged** filter lists active merged regions. Both **Merge candidates (vertical)**
@@ -2064,6 +2592,33 @@ total text count and unresolved count. Select a row for the full-frame preview;
 double-click the preview to enlarge it. Search by frame filename or detected text,
 or filter to **No review needed** to inspect images whose detections are all clear.
 This view is independent of the cropped-text table's search/confidence/review filters.
+Select frames and click **Video preview…** at the bottom left, beside
+**Regroup families…**, to open a popup with video and original audio above
+editable **Start**/**End** fields and **Play**/**Stop** controls.
+**With text** defaults on and renders saved text with the normal layout and
+motion rules. Choose the displayed language when the JSON contains multiple
+languages. By default, only detections whose recorded language differs from
+the chosen language receive text overlays. Check **Force text** to also redraw
+same-language detections using their saved text. Preview uses existing source
+text/translations; it does not generate missing translations. These text settings
+and the chosen language are saved in that JSON's review metadata.
+Enter seconds or `hh:mm:ss`, optionally with fractional seconds. One selected frame
+defaults to three seconds before and after its timestamp, clipped to the video.
+The **Speed** selector and **− / +** buttons adjust playback from 0.5× to 2× while
+preserving audio pitch and synchronization. A change during playback continues
+from the current position. The selected speed is saved in this JSON's preview metadata.
+Multiple selections start at the earliest selected timestamp and end after the
+latest selected frame's interval, capped at the video duration. A continuous range includes any gaps between
+nonadjacent selections; the popup points this out. Playback stops at the end time
+or when the popup closes. The **▶** button starts playback, switches to **||**
+to pause at the displayed frame, then returns to **▶** to resume from that
+position with the original audio. **<<** / **>>** jump backward/forward
+by the JSON's frame sampling interval (one second if unavailable), within the
+entered start/end range. Seeking during playback continues playing; seeking while
+paused or stopped shows a still frame with the selected text rendering settings.
+**Play** starts again at the entered start time. Changing a text setting stops playback; press **Play**
+to use the new setting. Preview audio packages use the normal installation
+consent setting if missing.
 Double-click a row in the main text table to open **Review frames…** for that text.
 In every review table/list, **Home** selects and reveals the first row and **End**
 selects and reveals the last row.
@@ -2095,6 +2650,15 @@ one undoable batch. Both tables offer frame rejection and
 clicked item's displayed context frame, including associated items hidden by
 filters. The transfer action opens that source frame in the frame browser and
 starts the transfer dialog.
+If rejection would disable text in additional, unselected frames, a warning lists
+those frames and timestamps, including affected children of a selected parent.
+Choose **Hide instead** to hide the elements only during the selected frames'
+display intervals, **Reject everywhere** to disable them throughout their saved
+timelines, or **Cancel** to leave them unchanged. Local hiding is one undoable
+save and does not propagate to children. Rejecting individual or selected text
+elements in **Video text review** uses the same warning; its local scope is each
+element's displayed context frame, or the active **Elements from selected frames**
+filter. Hidden and already disabled occurrences do not add frames to the warning.
 The main table also offers **Show all in this frame**, directly above the rejection
 action. It applies **Elements from selected frames** for that frame, replaces
 previous frame/family filters and search, sets Status to All and resets confidence
@@ -2130,7 +2694,10 @@ highlighted in yellow with a **[FAMILY PARENT]** marker while you select child
 frames. Click **Declare children** at the bottom left to save, or **Cancel family
 selection** beside it to abandon the selection. Selecting an existing parent also
 moves all its children to the chosen parent. Existing children of the chosen
-parent are retained. Declaring children immediately copies the parent's text,
+parent are retained. Declaring children prepares the family and matching text in
+the background, with an activity indicator. You can continue editing; newer edits
+are kept. Closing or switching documents waits for preparation and saving.
+Once preparation completes, the action copies the parent's text,
 translation, inclusion/review decisions, Done flag and rectangle positions
 to matching text tracks in every child, using the separate child-track matching
 settings in the main window's **Configuration** gear dialog. **General** lets you
@@ -2243,6 +2810,10 @@ To add missing text, right-click the full-frame image and choose **Add text**.
 New manual elements use sequential IDs `mn-00001`, `mn-00002`, and so on,
 continuing above the highest existing `mn-` number. Existing element IDs are preserved.
 This also works in the focused image popup opened by double-clicking the frame.
+Choose **Load original frame** from the same menu to replace the saved picture
+with a clean frame extracted from the video. If the video is missing, the app
+shows its path. The loaded frame stays available during this review session;
+subsequent **Add text** reads its clean pixels instead of the saved OCR annotations.
 Click and hold, then drag in any direction to draw a green rectangle. Release
 to choose **Text rotation** (0°, 90°, −90°) and **Apply to** (**Frame family** or
 **Single frame**). **OK** creates and selects the element; **Cancel** discards it.
@@ -2250,9 +2821,14 @@ Escape cancels drawing. The rectangle uses original video coordinates even when
 the preview is scaled. A single frame lasts until the next frame's timestamp
 (or video end for the last frame); a family
 element lasts from the first family sample through the last member's interval.
-OCR reads the selected crop once from the original video with the recorded model
-and options, then immediately queues translation when the document has a target
-language. The interface stays responsive. Empty or failed OCR leaves an editable
+OCR reads the selected crop once from the loaded original frame, or the stored
+review picture when no original has been loaded (falling back to the video if
+there is no stored picture), with the recorded model
+and options. It then selects the language using the same primary/secondary source
+language comparison as automatic OCR, before queuing translation. Ambiguous text
+keeps the primary source language; without a configured secondary source language,
+only the primary is used. Text already in the target language passes through unchanged.
+The interface stays responsive. Empty or failed OCR leaves an editable
 element; errors appear in its details. Manually created elements have **Delete
 element** directly below **Copy -> selected** in the text list's context menu.
 Creation and deletion support **Undo** and the normal background save queue.
@@ -2290,6 +2866,10 @@ Preview and video export resolve overlapping rendered textboxes using
 fixed original ordering: downward and rightward passes repeat until the layout
 settles, with at most eight passes per direction. Movement that creates another
 collision is checked again.
+Included text already in the target language keeps its original appearance unless
+the completed layout would cover it fully or partially. Covered text joins the
+rendered elements, then layout and coverage checks repeat until no additional
+original text needs rendering. This also protects text when old regions are cleared.
 The smaller overlap dimension selects the direction; ties move horizontally.
 Groups crossing a frame edge shift back together. Groups too large to fit shrink
 uniformly; if this would reduce text below the configured minimum font size,
@@ -2390,7 +2970,7 @@ Both metric checkboxes can be checked together. **And** requires both to pass;
 **Or** accepts either. Unchecked metrics are ignored, and at least one must be
 selected. The result table shows each passing metric's distance and identifies
 which metrics matched; a dash means that metric was disabled or did not pass.
-Selections, operator and all four thresholds are remembered in the JSON after
+Selections, operator and all four similarity thresholds are remembered in the JSON after
 clicking **Apply to similar frames (review in the next step)**. Cancel leaves settings unchanged.
 
 Choose one of three transfer modes:
@@ -2570,7 +3150,7 @@ The following differences apply when combining the stages:
 - **Synthesis timing:** use `--synthesis-timing aligned|sequential` instead of
   `--timing`; the default is `aligned`. Other synthesis controls, including
   `--voice`, `--speaker-voice`, `--synth-model`, `--pronunciation-map`, `--speed`, `--audio-bitrate`,
-  `--max-segments`, `--max-drift`, `--overlap-threshold`, `--auto-speedup`, and `--retry-speedup`,
+  `--max-segments`, `--max-drift`, `--overlap-threshold`, `--auto-speedup`, `--retry-speedup`, and `--speedup-max`,
   retain their names and defaults.
   A `--max-segments` preview automatically skips video assembly.
 - **Backend settings:** use repeatable `--transcription-backend-option KEY=VALUE`,
@@ -2836,3 +3416,29 @@ use `transcribe --device cpu`.
 
 For manual GPU setup, model revisions, JSON schema, and implementation details,
 see [README_dev.md](README_dev.md).
+
+
+Codex translation can process contiguous blocks concurrently with `--translation-threads 4` on `translate`, `translate-video-text`, or `run`. Blocks differ by at most one unit. Each narration block receives the preceding source sentence as numbered context, whose translation is discarded. Workers share the terminology snapshot, retain independent completed-batch journals, and combine results in original order. Progress counts completed units across workers. Keep the thread count unchanged when resuming a failed parallel run to reuse its block journals; `--no-resume` regenerates those blocks. Local translation backends currently require one thread. Simultaneous Codex requests may be constrained by account limits.
+
+```powershell
+.\.venv\Scripts\python.exe -m video_audio_translator translate --input media/documentary_generated/documentary.de.json --target-language en --backend codex --translation-threads 4
+```
+
+Visual translation collects duplicate normalized source text before queueing inference, sending each unique text only once per language pair and applying the result to all eligible matching elements. Rejected/disabled elements are excluded from that collection by default; `--translate-rejected true` opts them in without accepting or enabling them.
+
+When you close **Video text review**, the JSON remembers its filters, selected
+text elements, and whether **Review frames** is open, including that window's
+filters and selected frames. Reopening the JSON restores this workspace and
+scrolls both lists to the first selected row. Rows that no longer exist are
+ignored. Close Review frames before leaving to keep it closed on the next startup.
+
+After synthesis, the console reports mean and median speed factors for passages
+that exceeded their available source windows, before and after any automatic
+speed adjustment. For aligned timing, a `SYNTHESIS_SPEED_RECOMMENDATION` summary
+also gives explicit mean/median `--speed` settings and percentage increases.
+Each remaining overrun is corrected using the model’s settings before averaging.
+This summary is saved in the warning log and timing JSON even below the overall
+overlap warning threshold. These estimates do not guarantee that most passages
+will fit; the median describes half of the overrunning passages. The timing JSON records each window, synthesized duration and
+overrun under `window_overrun_diagnostics`. These factors are proportional
+estimates; actual TTS durations may not scale exactly with requested speed.

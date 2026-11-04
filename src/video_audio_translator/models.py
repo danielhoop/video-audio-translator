@@ -1,5 +1,7 @@
 """Configured model downloads using Python's standard library."""
 
+from .interaction import read_input
+
 import os
 import re
 import sys
@@ -70,7 +72,7 @@ def model_config(task: str, config_path: Path | None = None,
     if not isinstance(model.get("directory"), str) or not model["directory"].strip():
         raise ValueError(f"Model configuration requires a nonempty directory for {task}.")
     entries = model.get("files")
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, list) or (not entries and not (task == "translate" and model.get("external") is True)):
         raise ValueError("Model files must be a nonempty list of objects with name and url.")
     resolved = []
     names = set()
@@ -118,6 +120,8 @@ def ensure_model(args) -> None:
     from .dependencies import interactive
 
     model = getattr(args, "resolved_model", None) or model_config(args.command, args.config_path)
+    if args.command == "translate" and model.get("external") is True:
+        return
     directory = args.model_path.expanduser().resolve()
     required = [name for name in model_filenames(model) if not name.lower().endswith(".md")]
     if args.command == "translate" and (directory / "model.safetensors").is_file():
@@ -135,7 +139,7 @@ def ensure_model(args) -> None:
     allowed = args.auto_install is True
     if args.auto_install is None and interactive():
         try:
-            allowed = input("\nDownload the missing model files now? [y/N] ").strip().lower() in ("y", "yes")
+            allowed = read_input("\nDownload the missing model files now? [y/N] ").strip().lower() in ("y", "yes")
         except EOFError:
             allowed = False
     if not allowed:

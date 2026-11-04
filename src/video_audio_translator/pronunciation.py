@@ -4,25 +4,38 @@ import json
 import re
 from pathlib import Path
 
+
+def pronunciation_map_disabled(value):
+    return value is False or (value is not None and str(value).lower() == 'false')
+
+
+def resolve_pronunciation_map(value, document):
+    """Explicit path wins; false disables discovery; missing convention file is optional."""
+    if pronunciation_map_disabled(value):
+        return None
+    if value is not None:
+        return Path(value).expanduser().resolve()
+    if not (document.get('source') or {}).get('path') and not document.get('processing', {}).get('language_config'):
+        return None
+    from .language_config import language_config_path
+    candidate = language_config_path(document)
+    return candidate if candidate.is_file() else None
+
 from .models import normalize_language
 from .stage_warnings import warning_stage, warn, attach_warnings, clear_warning
 
 
 def load_pronunciation_map(path: Path, language: str | None = None) -> dict:
-    """Validate every dictionary; optionally select an exact normalized language."""
+    """Validate dictionaries; an absent language needs no pronunciation help."""
     path = path.expanduser().resolve()
 
     try:
         from .language_config import load_language_config
         languages = load_language_config(path).get("languages", {})
-        if not languages:
-            raise ValueError("languages must be a nonempty object.")
         if language is None:
             return languages
         language = normalize_language(language)
-        if language not in languages:
-            raise ValueError(f"No dictionary for synthesis language {language!r}.")
-        return languages[language]
+        return languages.get(language, {})
     except (OSError, UnicodeError, ValueError) as error:
         raise ValueError(f"Pronunciation map {path}: {error}") from error
 
@@ -140,7 +153,12 @@ def merge_candidate_review(candidate: dict, previous: dict) -> dict:
             merged["contexts"].append(merge_local_context(context, old.pop(0), candidate["word"]) if old else context)
         merged.update(source_sentence=merged["contexts"][0].get("source_sentence"),
                       target_sentence=merged["contexts"][0].get("target_sentence"))
-    if previous.get("accepted") and candidate.get("contexts") != previous.get("contexts"):
+    # Compare the context actually shown to the reviewer, after retaining local
+    # corrections. Audit metadata alone must not reopen an accepted decision.
+    def review_contexts(contexts):
+        return [{key: value for key, value in context.items() if key != 'local_sentence_edits'}
+                for context in contexts or []]
+    if previous.get("accepted") and review_contexts(merged.get("contexts")) != review_contexts(previous.get("contexts")):
         merged["accepted"] = False
     return merged
 
@@ -184,9 +202,14 @@ def find_pronunciation_candidates(document: dict, number_settings: dict) -> list
     for segment in segments:
         text = segment.get("text", "")
         context = sentence_context(document, segment)
-        matches = list(re.finditer(r"(?<!\w)[^\W_]*[A-Za-z][^\W_]*(?:['’][^\W_]+)*(?!\w)", text))
-        for match in matches:
-            collect(match.group(), segment, context, match.start(), match.end())
+        for match in re.finditer(r"(?<!\w)[^\W_]+(?:['’][^\W_]+)*(?!\w)", text):
+            token = match.group()
+            has_latin = bool(re.search(r"[A-Za-z]", token))
+            # Catalog names can combine digits with native letters (М61, 1978А)
+            # just as with Latin letters (M61, 1978A). Review the whole identifier.
+            mixed_identifier = any(char.isalpha() for char in token) and any(char.isdigit() for char in token)
+            if has_latin or mixed_identifier:
+                collect(token, segment, context, match.start(), match.end())
     from .number_harmonization import review_candidates
     numeric = review_candidates(document, number_settings)
     return sorted([*found.values(), *numeric], key=lambda item: (item["first_start"], item["word"].casefold()))
@@ -203,7 +226,7 @@ def recheck_pronunciation_candidates(candidates: list[dict], document: dict, num
 
 def update_pronunciation_candidates(input_path: Path, map_path: Path, *, transliterate: bool = False,
                                     transliteration_map: str | None = None, config_path: Path | None = None) -> list[dict]:
-    """Find Latin words in translated JSON and persist an ordered, editable review list."""
+    """Find Latin words and alphanumeric identifiers and persist an editable review list."""
     from .language_config import language_config_path, load_language_config
     from .translation import load_transcript
     from .number_harmonization import settings_from_config
@@ -211,7 +234,7 @@ def update_pronunciation_candidates(input_path: Path, map_path: Path, *, transli
     document = load_transcript(input_path.expanduser().resolve())
     target_language = normalize_language(document.get("target_language", document.get("language", "")))
     if target_language not in {"ru", "uk"}:
-        raise ValueError("prevent-sync-problems currently supports Russian and Ukrainian translated JSON.")
+        raise ValueError("dictionary currently supports Russian and Ukrainian translated JSON.")
     movie_config_path = map_path.expanduser().resolve() if map_path else language_config_path(document)
     config = load_language_config(movie_config_path, missing_ok=True)
     candidates = find_pronunciation_candidates(document, settings_from_config(config_path, config))
@@ -314,23 +337,31 @@ def save_pronunciation_candidates(map_path: Path, target_language: str, candidat
             lambda data: data.update(candidate_configuration(data, target_language, candidates)))
 
 
-def prepare_speech_text(text: str, documentary: dict, backend, settings: dict) -> str:
+def prepare_speech_text(text: str, documentary: dict, backend, settings: dict, *, language=None, config_path=None) -> str:
+    from .translation_cleanup import TranslationCleanup
+    text = TranslationCleanup.from_config(config_path).apply(text, language)
+    # Join complete thousands groups while preserving separate numbers and line breaks.
+    text = re.sub(r"(?<![\w.,])[0-9]{1,3}(?:[^\S\r\n]+[0-9]{3})+(?!\w)",
+                  lambda match: re.sub(r"\s+", "", match.group()), text)
     profile_hook = getattr(backend, "pronunciation_configuration", None)
     profile = profile_hook() if profile_hook else {}
     return apply_pronunciations(text, documentary, profile, settings.get("pronunciation_overrides", {}))
 
 
-@warning_stage('prevent-sync-problems')
+@warning_stage('dictionary')
 def run_prevent_sync_problems(args) -> int:
     from .language_config import language_config_path, load_language_config
     from .translation import load_transcript
 
     document = load_transcript(args.input.expanduser().resolve())
     target = normalize_language(document.get("target_language", document.get("language", "")))
-    if target not in {"ru", "uk"}:
-        raise ValueError("prevent-sync-problems currently supports Russian and Ukrainian translated JSON.")
+    if target not in {"ru", "uk"} and not args.use_gui:
+        raise ValueError("Headless synthesis prevention currently supports Russian and Ukrainian translated JSON.")
     source = normalize_language(document.get("source_language", "de"))
     map_path = args.pronunciation_map.expanduser().resolve() if args.pronunciation_map else language_config_path(document)
+    if args.use_gui and target not in {"ru", "uk"}:
+        from .pronunciation_review import run_pronunciation_review
+        return run_pronunciation_review(args, [], map_path, source, target, {}, "Not applicable")
     if args.use_gui:
         candidates = update_pronunciation_candidates(args.input, map_path, config_path=args.config_path)
         movie_config = load_language_config(map_path, missing_ok=True)
@@ -393,7 +424,8 @@ def run_prepare_speech(args) -> int:
     args.overwrite = confirm_overwrite((output,), args.overwrite)
     for segment in document["segments"]:
         # Always rebuild from the subtitle text, never recursively from prior preparation.
-        segment["synthesis_text"] = prepare_speech_text(segment["text"], entries, backend, settings)
+        segment["synthesis_text"] = prepare_speech_text(segment["text"], entries, backend, settings,
+                                                      language=document['language'], config_path=args.config_path)
     document["speech_preparation"] = {
         "schema_version": "1.0", "language": normalize_language(document["language"]),
         "pronunciation_map": entries, "profile_pronunciations": profile,

@@ -15,7 +15,7 @@ from pathlib import Path
 from .diarization_runtime import ensure_runtime
 from .models import ensure_model, model_config, model_filenames
 from .stage_warnings import warning_stage
-from .output import check_outputs, output_paths, write_outputs
+from .output import check_outputs, output_paths, write_outputs, output_in_directory
 from .gpu_errors import gpu_call
 
 
@@ -235,7 +235,7 @@ def run_diarization(args) -> int:
     setup = prepare_diarization(args)
     from .artifact_naming import derived_stem
 
-    paths = output_paths((args.output or input_path.with_name(derived_stem(input_path.stem, "transcript.diarized", source, document["language"]) + ".json")).expanduser().resolve())
+    paths = output_paths((output_in_directory(args.output, input_path.with_name(derived_stem(input_path.stem, "transcript.diarized", source, document["language"]) + ".json"))).expanduser().resolve())
     args.overwrite = check_outputs(paths, input_path, setup["directory"], args.overwrite)
     if media in paths:
         raise ValueError("Diarization output must not replace its source media.")

@@ -1,17 +1,17 @@
-"""Rectangle-only grouping of repeated sampled video frames."""
+"""Group sampled frames by one-to-one rectangle and text matches."""
 
 import math
 
 
 def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
-                         parent_position=2, position_percent=3.0, count_percent=20.0,
+                         parent_position=2, position_percent=3.0, count_percent=20.0, text_percent=10.0,
                          family_builder="dynamic", range_from=0.0, range_to=None,
-                         sequence_length=None):
+                         sequence_length=None, frame_names=None):
     """Greedily group following rectangle-matching samples into disjoint groups."""
-    values = (lookahead_seconds, position_percent, count_percent)
+    values = (lookahead_seconds, position_percent, count_percent, text_percent)
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
         raise ValueError("Frame similarity values must be finite numbers.")
-    if lookahead_seconds <= 0 or not 0 <= position_percent <= 100 or not 0 <= count_percent <= 100:
+    if lookahead_seconds <= 0 or any(not 0 <= value <= 100 for value in (position_percent, count_percent, text_percent)):
         raise ValueError("Lookahead must be positive and similarity thresholds must be in [0, 100].")
     if type(minimum_frames) is not int or minimum_frames < 1:
         raise ValueError("Minimum comparison frames must be a positive integer.")
@@ -25,18 +25,33 @@ def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
     frames = frames_for_transfer(document)
     from .visual_harmonization import family_frames
     frames = family_frames(document, frames)
+    original_positions = {frame["name"]: index for index, frame in enumerate(frames)}
+    tracks = {track["id"]: track for track in document["tracks"]}
+    for frame in frames:
+        readings = []
+        for identifier in frame["track_ids"]:
+            track = tracks[identifier]
+            observation = next((item for item in track.get("observations", [])
+                                if item.get("timestamp") == frame["timestamp"]), {})
+            # Harmonized roots carry the consolidated wording through gaps;
+            # ordinary detections retain their sample-specific OCR evidence.
+            text = (track["text"] if track.get("harmonization") or track.get("geometry_stabilization") else
+                    observation.get("raw_text", track.get("raw_text", track["text"])))
+            readings.append(text.strip())
+        frame["rectangle_texts"] = readings
     from types import SimpleNamespace
     from .time_range import requested_range, selected_range
     selection = SimpleNamespace(range_from=range_from, range_to=range_to,
                                 sequence_length=sequence_length)
     start, end = requested_range(selection)
     retained_groups = []
-    if (start, end) != (0.0, None):
+    if (start, end) != (0.0, None) or frame_names is not None:
         duration = max([document.get("source", {}).get("duration", 0)] +
                        [track["end"] for track in document["tracks"]] +
                        [frame["timestamp"] + 0.001 for frame in frames])
         start, end = selected_range(selection, duration)
-        frames = [frame for frame in frames if start <= frame["timestamp"] < end]
+        frames = [frame for frame in frames if start <= frame["timestamp"] < end
+                  and (frame_names is None or frame["name"] in frame_names)]
         if not frames:
             raise ValueError("The regrouping interval contains no sampled frames.")
         selected = {frame["name"] for frame in frames}
@@ -55,23 +70,33 @@ def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
     assigned = set()
     groups = []
     for index, source in enumerate(frames):
-        if source["name"] in assigned or not source["rectangles"]:
+        if source["name"] in assigned:
             continue
-        following = [frame for frame in frames[index + 1:] if frame["name"] not in assigned]
-        within_window = [frame for frame in following
-                         if frame["timestamp"] - source["timestamp"] <= lookahead_seconds]
-        candidates = within_window
-        if family_builder == "static" and len(candidates) < minimum_frames:
-            candidates = following[:minimum_frames]
-        if family_builder == "dynamic":
-            matches, reference = [], source
-            for candidate in candidates:
-                if not similar_rectangle_frames(reference, [candidate], position_percent, count_percent):
+        if not source["rectangles"]:
+            matches = []
+            previous = source
+            for candidate in frames[index + 1:]:
+                if (candidate["name"] in assigned or candidate["rectangles"] or
+                        original_positions[candidate["name"]] != original_positions[previous["name"]] + 1):
                     break
                 matches.append(candidate)
-                reference = candidate
+                previous = candidate
         else:
-            matches = similar_rectangle_frames(source, candidates, position_percent, count_percent)
+            following = [frame for frame in frames[index + 1:] if frame["name"] not in assigned]
+            within_window = [frame for frame in following
+                             if frame["timestamp"] - source["timestamp"] <= lookahead_seconds]
+            candidates = within_window
+            if family_builder == "static" and len(candidates) < minimum_frames:
+                candidates = following[:minimum_frames]
+            if family_builder == "dynamic":
+                matches, reference = [], source
+                for candidate in candidates:
+                    if not similar_rectangle_frames(reference, [candidate], position_percent, count_percent, text_threshold=text_percent):
+                        break
+                    matches.append(candidate)
+                    reference = candidate
+            else:
+                matches = similar_rectangle_frames(source, candidates, position_percent, count_percent, text_threshold=text_percent)
         members = [source, *matches]
         if len(members) < 2:
             continue
@@ -88,6 +113,7 @@ def group_similar_frames(document, *, lookahead_seconds=60.0, minimum_frames=60,
                                     "parent_position": parent_position,
                                     "position_percent": float(position_percent),
                                     "count_percent": float(count_percent)}})
+        groups[-1]["settings"]["text_percent"] = float(text_percent)
         if end is not None:
             groups[-1]["settings"].update(range_from=start, range_to=end)
         assigned.update(frame["name"] for frame in members)

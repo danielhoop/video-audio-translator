@@ -110,6 +110,17 @@ class ConfigMirrorTests(unittest.TestCase):
         self.assertEqual(result['processing']['visual_review']['merge_overlap']['vertical']['value'], -15)
         self.assertEqual(result['tracks'], destination['tracks'])
 
+    def test_visual_output_stays_compact_and_preserves_content(self):
+        destination = fixture()
+        self.output.write_text(json.dumps(destination, separators=(',', ':')), encoding='utf-8')
+        expected, paths = mirror_settings(self.document, destination)
+        self.assertTrue(paths)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(run_mirror_config(self.args()), 0)
+        raw = self.output.read_bytes()
+        self.assertEqual(raw, (json.dumps(expected, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8'))
+        self.assertEqual(json.loads(raw)['tracks'], destination['tracks'])
+
     def test_generic_settings_intersection_preserves_unknown_keys_and_contents(self):
         source = {'settings': {'shared': {'value': 5, 'source_only': 1}}, 'text': 'source'}
         destination = {'settings': {'shared': {'value': 2, 'destination_only': 3}}, 'text': 'destination'}

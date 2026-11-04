@@ -38,7 +38,7 @@ class MergeCliTests(unittest.TestCase):
         before = copy.deepcopy(self.document)
         merged = auto_merge_document(self.document, args)
         self.assertEqual(self.document, before)
-        self.assertEqual([t['id'] for t in merged['tracks'] if t.get('merged_from')], ['m-00001', 'm-00002'])
+        self.assertEqual([t['id'] for t in merged['tracks'] if t.get('merged_from')], ['me-000001', 'me-000002'])
         self.assertTrue(all(t['merge_hidden'] for t in merged['tracks'][:4]))
         self.assertEqual(auto_merge_document(merged, args)['tracks'], merged['tracks'])
 
@@ -123,13 +123,14 @@ class MergeCliTests(unittest.TestCase):
         self.assertEqual(merge_parameters(args)[0]['horizontal'], {'value': 12.5, 'unit': '%'})
 
     def test_translation_includes_hidden_constituents_and_excluded_text(self):
-        args = self.args()
+        args = self.args('--translate-rejected')
         data = auto_merge_document(self.document, args)
         data['tracks'][0]['enabled'] = False
         args.source_language, args.target_language = 'de', 'en'
         args.invocation = []
         seen = []
         class Translator:
+            name = 'fake'
             configuration, dependencies, options = {}, {}, {}
             @staticmethod
             def validate_model(path): pass

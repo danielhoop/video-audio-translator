@@ -45,7 +45,9 @@ def translate_again(document, source_text, source_language, config_path=None, au
 
     if not isinstance(source_text,str) or not source_text.strip():
         raise ValueError("Enter nonempty source text before translating.")
-    from .language_config import remembered_translation, language_config_path
+    if source_language == document.get("target_language"):
+        return source_text, {"source": source_language, "target": source_language, "passthrough": True}
+    from .language_config import remembered_translation, language_config_path, apply_translation_suggestions
     remembered = remembered_translation(document, source_text, source_language, document.get("target_language"))
     if remembered is not None:
         if progress:
@@ -87,6 +89,8 @@ def translate_again(document, source_text, source_language, config_path=None, au
         if progress:
             progress("Loading the recorded translation model…")
         backend = gpu_call(setup,adapter,model_path,options,target_prefix=recipe["target_prefix"],device=recipe["device"])
+        if hasattr(backend, "set_document"):
+            backend.set_document(document)
         if backend_cache is not None:
             backend_cache[cache_key] = backend
     try:
@@ -94,6 +98,8 @@ def translate_again(document, source_text, source_language, config_path=None, au
         size = recipe["batch_size"]
         if type(size) is not int or size < 1:
             raise ValueError("Recorded translation batch size must be a positive integer.")
+        if hasattr(backend, "settings") and recipe["backend"] == "codex":
+            backend.settings["text_kind"] = "visual"
         translations = []
         for offset in range(0,len(pieces),size):
             if progress:
@@ -106,8 +112,14 @@ def translate_again(document, source_text, source_language, config_path=None, au
             raise ValueError("Translation backend returned no text.")
         provenance = {key:copy.deepcopy(value) for key,value in recipe.items() if key != "configuration"}
         raw = ' '.join(translations)
-        provenance.update(translation_model_text=raw, translation_cleanup=cleanup.configuration)
-        return cleanup.apply(raw), provenance
+        provenance.update(translation_cleanup=cleanup.configuration)
+        corrected, applied = apply_translation_suggestions(
+            document, source_text, cleanup.apply(raw, document.get("target_language")), source_language, document.get("target_language"))
+        if applied:
+            provenance["translation_terminology"] = applied
+        if raw != corrected:
+            provenance['translation_model_text'] = raw
+        return corrected, provenance
     finally:
         # Cached review backends stay loaded until the review save queue closes.
         # Standalone callers keep the prior one-shot lifetime.

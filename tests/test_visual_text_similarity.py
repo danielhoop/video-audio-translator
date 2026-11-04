@@ -23,6 +23,13 @@ def document():
 
 
 class TextSimilarityTests(unittest.TestCase):
+    def test_dynamic_family_default_does_not_stop_individual_text_search(self):
+        data = document()
+        data["tracks"][1].update(text="Unrelated", raw_text="Unrelated")
+        data["tracks"][2].update(start=100, end=101, reviewed=False)
+        matches = self.find(data, settings=dict(family_builder="dynamic", lookahead_seconds=1))
+        self.assertIn("t1", {item["name"] for item in matches})
+
     def test_reference_action_respects_rejection_and_exclusion(self):
         self.assertEqual(reference_action({"enabled":False}),"rejected")
         self.assertEqual(reference_action({"review_status":"rejected"}),"rejected")
@@ -134,17 +141,17 @@ class TextSimilarityDesktopTests(unittest.TestCase):
             self.assertEqual(self.viewer.include_accepted.get(),enabled)
             self.assertEqual("t1" in self.viewer.tables[0].get_children(),enabled)
 
-    def test_multiselect_move_apply_and_one_undo_preserve_unselected_and_accepted(self):
+    def test_selected_target_apply_and_one_undo_preserve_reference_and_accepted(self):
         left,right = self.viewer.tables
-        self.assertEqual(set(left.get_children()),{"s1","s2"})
+        self.assertEqual(set(left.get_children()),{"s2"})
         self.assertEqual(right.get_children(),())
         left.selection_set(left.get_children())
         self.viewer.move(0)
-        self.assertEqual(set(right.get_children()),{"s1","s2"})
+        self.assertEqual(set(right.get_children()),{"s2"})
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")),self.data)
         self.viewer.apply_button.invoke()
         self.assertFalse(self.viewer.window.winfo_exists())
-        self.assertTrue(self.owner.session.track("s1")["reviewed"])
+        self.assertEqual(self.owner.session.track("s1"), self.data["tracks"][0])
         self.assertTrue(self.owner.session.track("s2")["enabled"])
         self.assertEqual(self.owner.session.track("t1"),self.data["tracks"][2])
         self.assertEqual(self.owner.session.track("t2"),self.data["tracks"][3])
@@ -173,7 +180,7 @@ class TextSimilarityDesktopTests(unittest.TestCase):
         self.assertEqual(viewer.field_box.cget("values")[-1],"Final text")
         viewer.field.set("Final text")
         self.wait_search()
-        self.assertEqual(set(viewer.tables[0].get_children()),{"s1","s2"})
+        self.assertEqual(set(viewer.tables[0].get_children()),{"s2"})
         self.assertEqual(viewer.tables[0].item("s2","values")[1],"Alpha")
         viewer.tables[0].selection_set("s2")
         viewer.move(0)
@@ -183,11 +190,11 @@ class TextSimilarityDesktopTests(unittest.TestCase):
 
     def test_hiding_accepted_removes_them_from_both_lists_and_staged_choices(self):
         viewer = self.viewer
-        self.assertEqual(viewer.apply_button.cget("text"), "Copy to selected and save")
+        self.assertEqual(viewer.apply_button.cget("text"), "Copy reference text to selected and save")
         self.assertIn("Copy targets", viewer.titles[1].cget("text"))
         viewer.include_accepted.set(True)
         self.wait_search()
-        viewer.tables[0].selection_set(("t1","s1"))
+        viewer.tables[0].selection_set(("t1","s2"))
         viewer.move(0)
         viewer.include_accepted.set(False)
         self.wait_search()
@@ -199,15 +206,17 @@ class TextSimilarityDesktopTests(unittest.TestCase):
 
     def test_context_menus_preserve_multiselection_and_single_click_moves(self):
         viewer = self.viewer
+        viewer.include_accepted.set(True)
+        self.wait_search()
         left,right = viewer.tables
         left.selection_set(left.get_children())
         menu = Mock()
-        with patch.object(left,"identify_row",return_value="s1"):
+        with patch.object(left,"identify_row",return_value="s2"):
             viewer.context_menu(Mock(y=1,x_root=0,y_root=0),0,menu)
-            self.assertEqual(set(left.selection()),{"s1","s2"})
+            self.assertEqual(set(left.selection()),{"s2", "t1"})
             viewer.click(Mock(y=1),0)
         menu.tk_popup.assert_called_once()
-        self.assertEqual(set(right.get_children()),{"s1","s2"})
+        self.assertEqual(set(right.get_children()),{"s2", "t1"})
         viewer.move(1)
         self.assertFalse(viewer.overrides)
 
@@ -219,12 +228,12 @@ class TextSimilarityDesktopTests(unittest.TestCase):
             table = viewer.tables[side]
             self.assertFalse(table.bind("<Double-Button-1>"))
             self.assertTrue(table.bind("<ButtonRelease-1>"))
-            x,y,width,height = table.bbox("s1")
+            x,y,width,height = table.bbox("s2")
             table.event_generate("<ButtonPress-1>",x=x+10,y=y+height//2)
             table.event_generate("<ButtonRelease-1>",x=x+10,y=y+height//2)
             self.root.update()
-            self.assertIn("s1",viewer.tables[1-side].get_children())
-            self.assertNotIn("s1",table.get_children())
+            self.assertIn("s2",viewer.tables[1-side].get_children())
+            self.assertNotIn("s2",table.get_children())
 
     def test_select_all_buttons_select_without_moving_on_either_side(self):
         viewer = self.viewer
@@ -269,7 +278,7 @@ class TextSimilarityDesktopTests(unittest.TestCase):
         self.assertEqual(self.viewer.action,"accepted")
         self.assertEqual(owner.session.track("s1")["text"],"Corrected source")
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["tracks"][0]["text"],"Corrected source")
-        self.assertEqual(self.viewer.reference_signature[0],"Corrected source")
+        self.assertEqual(self.viewer.reference_signatures["s1"][0],"Corrected source")
         self.assertEqual(self.viewer.field.get(),"Source text")
 
     def test_save_and_apply_does_not_open_dialog_when_saving_fails(self):
@@ -291,7 +300,7 @@ class TextSimilarityDesktopTests(unittest.TestCase):
         self.assertTrue(viewer.apply_button.instate(["disabled"]))
         viewer.text.set(True)
         self.wait_search()
-        viewer.tables[0].selection_set("s1")
+        viewer.tables[0].selection_set("s2")
         viewer.move(0)
         self.owner.session.track("s1")["text"] = "A newer edit"
         with patch("tkinter.messagebox.showerror") as error:
@@ -314,14 +323,14 @@ class TextSimilarityDesktopTests(unittest.TestCase):
 
     def test_failed_save_keeps_choices_and_restores_decisions(self):
         viewer = self.viewer
-        viewer.tables[0].selection_set("s1")
+        viewer.tables[0].selection_set("s2")
         viewer.move(0)
         original = copy.deepcopy(self.owner.session.document)
         with patch.object(self.owner.session,"_commit",side_effect=OSError("save failed")), \
                 patch("tkinter.messagebox.showerror"):
             viewer.apply()
         self.assertTrue(viewer.window.winfo_exists())
-        self.assertIn("s1",viewer.tables[1].get_children())
+        self.assertIn("s2",viewer.tables[1].get_children())
         self.assertEqual(self.owner.session.document,original)
         self.assertFalse(self.owner.session.undo_stack)
 
@@ -329,15 +338,15 @@ class TextSimilarityDesktopTests(unittest.TestCase):
         left,right = self.viewer.tables
         self.viewer.window.deiconify()
         self.root.update()
-        left.selection_set("s1")
+        left.selection_set("s2")
         left.focus_force()
         left.event_generate("<Return>")
         self.root.update()
-        self.assertIn("s1",right.get_children())
+        self.assertIn("s2",right.get_children())
         right.focus_force()
         right.event_generate("<Return>")
         self.root.update()
-        self.assertIn("s1",left.get_children())
+        self.assertIn("s2",left.get_children())
         self.assertFalse(self.viewer.overrides)
 
     def rejected_reference(self):
@@ -357,9 +366,9 @@ class TextSimilarityDesktopTests(unittest.TestCase):
         viewer = self.viewer
         before = copy.deepcopy(self.owner.session.document)
         self.assertEqual(viewer.action,"rejected")
-        self.assertEqual(viewer.apply_button.cget("text"),"Copy to selected and save")
+        self.assertEqual(viewer.apply_button.cget("text"),"Copy reference text to selected and save")
         self.assertIn("Copy targets",viewer.titles[1].cget("text"))
-        self.assertEqual(set(viewer.tables[0].get_children()),{"s1","s2"})
+        self.assertEqual(set(viewer.tables[0].get_children()),{"s2"})
         viewer.tables[0].selection_set(viewer.tables[0].get_children())
         viewer.move(0)
         with patch.object(self.owner.session,"_request_translation") as translation:

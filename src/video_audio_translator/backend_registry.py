@@ -71,6 +71,22 @@ def read_global_config(path: Path | None = None, *, strict: bool = False) -> dic
     return config
 
 
+def resolve_project_config(global_path: Path | None, explicit_path: Path | None = None) -> Path | None:
+    """Select an explicit project file or an existing global-config default (cwd relative)."""
+    if explicit_path is not None:
+        return explicit_path
+    settings = read_global_config(global_path).get("config", {})
+    if not isinstance(settings, dict):
+        raise ValueError("config must be an object.")
+    value = settings.get("project_default")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("config.project_default must be a nonempty path string or null.")
+    path = Path(value).expanduser()
+    return path if path.is_file() else None
+
+
 def _read_config_file(path: Path | None = None, *, strict: bool = False) -> dict:
     text = (path.expanduser().read_text(encoding="utf-8-sig") if path is not None else
             files("video_audio_translator").joinpath("config.json").read_text(encoding="utf-8"))

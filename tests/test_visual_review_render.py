@@ -19,6 +19,24 @@ from types import SimpleNamespace
 
 
 class PreviewRenderTests(unittest.TestCase):
+    def test_annotations_respect_active_tracks_and_selection(self):
+        from video_audio_translator.visual_review_render import annotate_tracks
+        tracks = [copy.deepcopy(self.data['tracks'][0]) for _ in range(4)]
+        for index, track in enumerate(tracks):
+            track.update(id=str(index), bbox=[10 + index * 100, 10, 80 + index * 100, 40],
+                         start=0, end=2, enabled=True)
+        tracks[2]['enabled'] = False
+        tracks[3]['hidden_spans'] = [{'start': 0, 'end': 2}]
+        document = dict(self.data, tracks=tracks, source=dict(self.data['source'], width=500, height=200))
+        image = annotate_tracks(self.image, document, 1, framed=True)
+        self.assertEqual(image.getpixel((10, 10)), (160, 32, 240))
+        self.assertEqual(image.getpixel((110, 10)), (160, 32, 240))
+        self.assertEqual(image.getpixel((210, 10)), (255, 255, 255))
+        self.assertEqual(image.getpixel((310, 10)), (255, 255, 255))
+        image = annotate_tracks(self.image, document, 1, ['1'], framed=True)
+        self.assertEqual(image.getpixel((10, 10)), (255, 255, 255))
+        self.assertEqual(image.getpixel((110, 10)), (160, 32, 240))
+
     def test_tall_merged_box_has_only_text_height_and_padding_without_labels(self):
         from PIL import ImageChops
         track = dict(self.data['tracks'][0], id='m-00045', bbox=[330, 273, 591, 350],
@@ -134,14 +152,56 @@ class PreviewRenderTests(unittest.TestCase):
 
     def test_excluded_pending_and_wrong_time_keep_original_pixels(self):
         for change in ({"enabled": False},
-                       {"_translation_request": "pending"}, {"translated_text": ""},
-                       {"translation_status": "already-target-language"}):
+                       {"_translation_request": "pending"}, {"translated_text": ""}):
             with self.subTest(change=change):
                 track = dict(self.data["tracks"][0], **change)
                 image, _ = self.render([track])
                 self.assertEqual(image.tobytes(), self.image.tobytes())
         image, _ = self.render([self.data["tracks"][0]], timestamp=2)
         self.assertEqual(image.tobytes(), self.image.tobytes())
+
+    def test_uncovered_target_language_text_keeps_original_pixels(self):
+        track = dict(self.data['tracks'][0], translation_status='already-target-language')
+        image, _ = self.render([track])
+        self.assertEqual(image.tobytes(), self.image.tobytes())
+
+    def test_sample_004008_already_target_text_is_pushed_below_translation(self):
+        from video_audio_translator.visual_overlap import compose_patches
+        from video_audio_translator.visual_render import track_render_reason
+
+        # Actual patch geometry: enlarged quotation, author, then book title.
+        entries = [
+            ('text-004368', [899, 546, 1151, 579], '- Arthur Eddington', True),
+            ('text-004369', [689, 578, 1159, 608],
+             'The Internal Constitution of the Stars (1926)', True),
+            ('text-004370', [380, 117, 1206, 588], 'Translated quotation', False),
+        ]
+        tracks = []
+        for identifier, box, text, already_target in entries:
+            track = dict(self.data['tracks'][0], id=identifier, bbox=box,
+                         translated_text=text, enabled=True, reviewed=True)
+            if already_target:
+                track.update(text=text, language='en', translation_status='already-target-language')
+            self.assertIsNone(track_render_reason(track))  # Export uses this same gate.
+            tracks.append(track)
+        before = copy.deepcopy(tracks)
+
+        def patch_for(track, *args):
+            box = track['bbox']
+            return (Image.new('RGB', (box[2]-box[0], box[3]-box[1]), 'black'),
+                    box[:2], {'bbox': box[:], 'font_size': 24, 'background': [255, 255, 255]})
+
+        image = Image.new('RGB', (1280, 720), 'white')
+        with patch('video_audio_translator.visual_render.make_patch', side_effect=patch_for), \
+                patch('video_audio_translator.visual_overlap.compose_patches', wraps=compose_patches) as compose:
+            _, note = self.preview._render(image, tracks, image.size, DEFAULTS, 'sample-004008', 0)
+        _, diagnostics = compose_patches(*compose.call_args.args)
+        self.assertEqual(len(diagnostics['placements']), 3)
+        title = next(p for p in diagnostics['placements'] if p['id'] == 'text-004369')
+        self.assertEqual(title['bbox'], [689, 621, 1159, 651])
+        self.assertFalse(diagnostics['remaining_overlaps'])
+        self.assertNotIn('Unrendered', note)
+        self.assertEqual(tracks, before)
 
     def test_explicit_display_spans_render_outside_original_times_and_preserve_gaps(self):
         track = dict(self.data["tracks"][0], display_spans=[

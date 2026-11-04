@@ -1,5 +1,7 @@
 """Operation-specific dependency setup using the current Python interpreter."""
 
+from .interaction import read_input
+
 import importlib
 import importlib.util
 import os
@@ -48,7 +50,8 @@ def operation_packages(command: str, backend: str | None = None, config_path: Pa
 
 
 def interactive() -> bool:
-    return sys.stdin.isatty() and (sys.stderr.isatty() or sys.stdout.isatty())
+    from .interaction import gui_input_enabled
+    return gui_input_enabled() or (sys.stdin.isatty() and (sys.stderr.isatty() or sys.stdout.isatty()))
 
 
 def format_command(arguments: list[str]) -> str:
@@ -75,7 +78,7 @@ def install_packages(requirements: list[str], auto_install: bool | None, *,
             "nvidia-" in item or "torch" in item or "onnxruntime-gpu" in item for item in requirements)
               else "The packages will be installed into the current Python environment.", file=sys.stderr)
         try:
-            permitted = input("\nInstall these dependencies now? [y/N] ").strip().lower() in ("y", "yes")
+            permitted = read_input("\nInstall these dependencies now? [y/N] ").strip().lower() in ("y", "yes")
         except EOFError:
             permitted = False
     if not permitted:
@@ -128,6 +131,8 @@ def missing_packages(packages: dict) -> list[str]:
 def ensure_dependencies(args) -> None:
     selected = getattr(args, "resolved_model", {}).get("backend") or getattr(args, "backend", None)
     packages = operation_packages(args.command, selected, getattr(args, "config_path", None))
+    if args.command == "mux" and getattr(args, "white_noise", 0):
+        packages = {**packages, "numpy": CPU_PACKAGES["numpy"]}
     if args.command == "mux" and getattr(args, "with_text", None) is not None:
         packages = {**packages, **operation_packages("translate-video-text", config_path=getattr(args, "config_path", None))}
     if args.command == "transcribe" and getattr(args, "multilingual_source", False) and not args.list_backend_options:
@@ -225,9 +230,10 @@ def restart_with_gpu_libraries(invocation: list[str], setup_key: str | None = No
 
 
 def pause_on_error(policy: str) -> None:
-    if policy == "never" or not interactive():
+    from .interaction import gui_input_enabled
+    if policy == "never" or gui_input_enabled() or not interactive():
         return
     try:
-        input("\nPress Enter to close...")
+        read_input("\nPress Enter to close...")
     except (EOFError, KeyboardInterrupt):
         pass

@@ -60,6 +60,39 @@ class RenderTextMotionOptionsTests(unittest.TestCase):
 
 @unittest.skipUnless(samples.MEDIA_AVAILABLE, "Media dependencies unavailable")
 class RenderTextMotionMediaTests(unittest.TestCase):
+    def test_chunk_export_only_draws_target_original_while_covered(self):
+        from video_audio_translator.visual_render import render_video
+        sample = samples.MediaTests()
+        sample.setUp()
+        self.addCleanup(sample.doCleanups)
+        self.addCleanup(sample.tearDown)
+        sample.create_media()
+        document = sample.document()
+        original = document['tracks'][0]
+        original.update(start=0, end=4, translation_status='already-target-language',
+                        translated_text='Original title')
+        overlay = copy.deepcopy(original)
+        overlay.update(id='overlay', start=1, end=2, translation_status='translated',
+                       translated_text='New overlay')
+        document['tracks'].append(overlay)
+        before = copy.deepcopy(document)
+        args = sample.args
+        args.translated_audio, args.audio_stream = sample.audio, 0
+        args.render_text_motion, args.render_threads = False, 2
+        destination = sample.root / 'conditional-target.mp4'
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            render_video(args, sample.media, destination, document, DEFAULTS)
+        report = json.loads(destination.with_suffix('.render.json').read_text())
+        layouts = report['overlap_layouts']
+        self.assertTrue(any(item['start'] < 1 and item['placements'] == []
+                            and item['preserved_ids'] == [original['id']] for item in layouts))
+        self.assertTrue(any(1 <= item['start'] < 2 and
+                            {p['id'] for p in item['placements']} == {original['id'], 'overlay'}
+                            and not item['remaining_overlaps'] for item in layouts))
+        self.assertTrue(any(item['start'] >= 2 and item['placements'] == []
+                            and item['preserved_ids'] == [original['id']] for item in layouts))
+        self.assertEqual(document, before)
+
     def test_disabled_chunk_render_matches_saved_static_positions_and_preserves_audio_and_visibility(self):
         import av
         from video_audio_translator.visual_render import render_video

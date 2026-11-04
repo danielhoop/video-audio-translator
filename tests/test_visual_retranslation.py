@@ -69,7 +69,7 @@ class RetranslationTests(unittest.TestCase):
             for _ in range(2):
                 text,provenance = translate_again(self.data,"Die schöne Sonne scheint","de")
             self.assertEqual(text,"English Die schöne English Sonne scheint")
-            self.assertEqual(provenance['translation_model_text'], text)
+            self.assertNotIn('translation_model_text', provenance)
             self.assertEqual(sum(isinstance(value,list) for value in Backend.calls),2)
             self.assertEqual(Backend.calls[0][1],{"num_beams":5})
             self.assertEqual(Backend.calls[0][3], "cpu")

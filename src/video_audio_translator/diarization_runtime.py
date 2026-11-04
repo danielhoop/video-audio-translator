@@ -1,5 +1,7 @@
 """Install a pinned native Nemotron runtime without changing Python ML packages."""
 
+from .interaction import read_input
+
 import hashlib
 import os
 import platform
@@ -126,7 +128,7 @@ def ensure_runtime(args, model: dict) -> Path:
     permitted = args.auto_install is True
     if args.auto_install is None and interactive():
         try:
-            permitted = input("\nDownload and install the diarization runtime now? [y/N] ").strip().lower() in ("y", "yes")
+            permitted = read_input("\nDownload and install the diarization runtime now? [y/N] ").strip().lower() in ("y", "yes")
         except EOFError:
             permitted = False
     if not permitted:

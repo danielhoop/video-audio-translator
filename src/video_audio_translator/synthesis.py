@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
 
+from .synthesis_speed import speed_settings, next_speed, correct_speed
 from .audio_encoding import AudioWriter, narration_bit_rate
 from .backend_registry import backend_class as get_backend_class
 from .models import ensure_model, model_config, model_filenames, normalize_language
@@ -40,6 +41,7 @@ def validate_synthesis_config(config: dict) -> None:
     for model_name, model in models.items():
         if not isinstance(model, dict):
             raise ValueError(f"Synthesis model {model_name!r} must be an object.")
+        speed_settings(model)
         model_voices = model.get("voice_ids")
         if (not isinstance(model_voices, list) or not model_voices
                 or any(not isinstance(voice, str) or not voice.strip() for voice in model_voices)):
@@ -198,13 +200,98 @@ def validate_synthesis_parameters(args) -> None:
         raise ValueError("--overlap-threshold must be a fraction between 0 and 1, for example 0.05 for 5%.")
     if args.auto_speedup and getattr(args, "timing", getattr(args, "synthesis_timing", "aligned")) != "aligned":
         raise ValueError("--auto-speedup requires aligned timing (--timing aligned or --synthesis-timing aligned).")
+    maximum = getattr(args, "speedup_max", 2.0)
+    if not math.isfinite(maximum) or not 0.5 <= maximum <= 2.0:
+        raise ValueError("--speedup-max must be between 0.5 and 2.0.")
+    if args.auto_speedup and maximum < args.speed:
+        raise ValueError("--speedup-max must be at least --speed when --auto-speedup is enabled.")
     if args.retry_speedup and not args.auto_speedup:
         raise ValueError("--retry-speedup requires --auto-speedup.")
     if args.max_segments is not None and args.max_segments <= 0:
         raise ValueError("--max-segments must be greater than zero.")
 
 
-def overlap_summary(records: list[dict], speed: float, threshold: float) -> dict:
+def window_overrun_summary(records: list[dict], speed: float = 1.0,
+                           dynamic_speed: dict | None = None) -> dict:
+    """Collect own overruns, excluding inherited playback delay and padding.
+
+    Windows end at the next source start (last passage: its source end).
+    Factors describe proportional duration scaling, not a TTS guarantee.
+    """
+    from statistics import mean, median
+
+    findings = []
+    recommendations = []
+    settings = dynamic_speed or speed_settings({})
+    for index, record in enumerate(records):
+        end = (records[index + 1]["source_start"] if index + 1 < len(records)
+               else record["source_end"])
+        window = max(0.0, end - record["source_start"])
+        initial = record["initial_audio_duration_seconds"]
+        final = record["end"] - record["start"]
+        if max(initial, final) <= window:
+            continue
+        findings.append({"passage_id": record["id"],
+                         "source_segment_ids": record["source_segment_ids"],
+                         "original_window_seconds": window,
+                         "initial_synthesized_seconds": initial,
+                         "final_synthesized_seconds": final,
+                         "initial_overrun_seconds": max(0.0, initial - window),
+                         "final_overrun_seconds": max(0.0, final - window),
+                         "initial_speed_factor": initial / window if window else None,
+                         "final_speed_factor": final / window if window else None})
+        if window and final > window:
+            correction = correct_speed(record.get("speed", speed) * final / window, settings)
+            findings[-1]["final_speed_recommendation"] = correction
+            recommendations.append(correction["corrected_total_speed"])
+    initial_factors = [f["initial_speed_factor"] for f in findings
+                       if f["initial_overrun_seconds"] > 0 and f["initial_speed_factor"] is not None]
+    final_factors = [f["final_speed_factor"] for f in findings
+                     if f["final_overrun_seconds"] > 0 and f["final_speed_factor"] is not None]
+    return {"basis": "own_duration_over_window_to_next_source_start_last_uses_source_end",
+            "formula": "synthesized_seconds / original_window_seconds",
+            "passages": findings, "count": len(findings),
+            "zero_window_count": sum(f["original_window_seconds"] == 0 for f in findings),
+            "initial_mean_speed_factor": mean(initial_factors) if initial_factors else None,
+            "initial_median_speed_factor": median(initial_factors) if initial_factors else None,
+            "final_mean_speed_factor": mean(final_factors) if final_factors else None,
+            "final_median_speed_factor": median(final_factors) if final_factors else None,
+            "recommendations": {
+                "basis": "mean_and_median_of_individually_corrected_total_speeds_for_final_overruns",
+                "passage_count": len(recommendations), "requested_speed": speed,
+                "mean_speed": mean(recommendations) if recommendations else None,
+                "median_speed": median(recommendations) if recommendations else None}}
+
+
+def speed_recommendation_message(summary: dict) -> str | None:
+    recommendations = summary["recommendations"]
+    if not recommendations["passage_count"]:
+        return None
+    base = recommendations["requested_speed"]
+    lines = [f"{recommendations['passage_count']} passages ran past their allotted time."]
+    for label in ("mean", "median"):
+        value = recommendations[f"{label}_speed"]
+        increase = (value / base - 1) * 100
+        if value <= 2.0:
+            action = "To reduce overruns, try" if label == "mean" else "The median estimate suggests"
+            lines.append(f"{action} --speed {value:.6g} ({increase:.1f}% faster than your "
+                         f"requested speed of {base:g}; {label} estimate).")
+        else:
+            lines.append(f"The {label} estimate is {value:.6g} ({increase:.1f}% faster), "
+                         "above the supported maximum. The highest setting is --speed 2.0.")
+    if summary["zero_window_count"]:
+        lines.append(f"Excluded {summary['zero_window_count']} zero-length windows from speed estimates.")
+    lines.append("These estimates include the model’s speed correction and are based on passages "
+                 "that overran. Applying one speed to the whole narration may still leave some "
+                 "passages too long.")
+    lines.append("Alternatively, enable --auto-speedup to automatically increase the speed of "
+                 "individual passages that overrun their time windows. Add --retry-speedup "
+                 "to allow up to three adjustments per passage.")
+    return "\n".join(lines)
+
+
+def overlap_summary(records: list[dict], speed: float, threshold: float,
+                    dynamic_speed: dict | None = None) -> dict:
     """Measure source-timeline overruns independently of accumulated playback drift."""
     durations = [record["end"] - record["start"] for record in records]
     overlaps = [min(durations[index], max(0.0, record["source_start"] + durations[index]
@@ -217,13 +304,17 @@ def overlap_summary(records: list[dict], speed: float, threshold: float) -> dict
     total_duration = sum(durations)
     total_overlap = sum(overlaps)
     fraction = total_overlap / total_duration if total_duration else 0.0
-    suggested_speed = speed * (1 + fraction)
+    uncorrected_speed = speed * (1 + fraction)
+    correction = correct_speed(uncorrected_speed, dynamic_speed or speed_settings({}))
+    # Retain the uncapped estimate so warnings can explain unsupported speeds.
+    suggested_speed = correction["corrected_total_speed"]
     return {"basis": "passages_at_source_starts_before_timeline_shifts",
             "audio_duration_seconds": total_duration, "overlap_seconds": total_overlap,
             "overlapping_boundaries": sum(value > 0 for value in overlaps),
             "evaluated_boundaries": max(0, len(records) - 1),
             "overlap_fraction": fraction, "threshold": threshold,
             "threshold_exceeded": fraction > threshold,
+            "suggested_speed_correction": correction,
             "suggested_speed": suggested_speed,
             "suggested_speed_supported": 0.5 <= suggested_speed <= 2.0}
 
@@ -239,11 +330,12 @@ def synthesis_options(backend_class: type, raw_options: list[str]) -> dict:
 
 def synthesis_paths(input_path: Path, output: Path | None, model: str, voice: str,
                     preview: bool, source=None, language=None) -> tuple[Path, Path]:
-    if output is None:
+    if output is None or output.expanduser().is_dir():
+        directory = output.expanduser().resolve() if output is not None else input_path.parent
         from .artifact_naming import derived_stem
 
         suffix = ".preview" if preview else ""
-        output = input_path.parent / f"{derived_stem(input_path.stem, 'voices', source, language)}{suffix}"
+        output = directory / f"{derived_stem(input_path.stem, 'voices', source, language)}{suffix}"
     else:
         output = output.expanduser().resolve()
     stem = re.sub(r"\.(m4a|wav|json)$", "", output.name, flags=re.IGNORECASE)
@@ -318,14 +410,16 @@ def write_silence(handle, frames: int) -> None:
 
 
 def prepare_passage_texts(passages, backend_class, model_path, settings, language, resolved_numbers,
-                         pronunciations=None):
+                         pronunciations=None, cleanup=None):
     """Prepare a complete input in memory, without constructing a synthesis engine."""
     from .number_harmonization import harmonize_numbers
     texts = [passage["synthesis_text"] for passage in passages]
+    if cleanup is not None and pronunciations is None:
+        texts = [cleanup.apply(text, language) for text in texts]
     pronunciation_configuration = getattr(backend_class, "pronunciation_configuration", None)
     if pronunciations is not None:
         profile = pronunciation_configuration() if pronunciation_configuration else {}
-        texts = [apply_pronunciations(passage["text"], pronunciations, profile,
+        texts = [apply_pronunciations(cleanup.apply(passage["text"], language) if cleanup else passage["text"], pronunciations, profile,
                                      settings.get("pronunciation_overrides", {})) for passage in passages]
     numeric_inputs = [bool(re.search(r"[0-9]", text)) for text in texts]
     if not getattr(backend_class, "harmonizes_numbers", False):
@@ -370,12 +464,16 @@ def run_synthesis(args) -> int:
     document = segment_preview(document, args.max_segments)
     bit_rate, bit_rate_source = narration_bit_rate(document, args.audio_bitrate)
     config, backend_class, voice, language_settings = resolve_synthesis(args, document["language"])
-    map_path = getattr(args, "pronunciation_map", None)
+    dynamic_speed = speed_settings(config)
+    from .pronunciation import resolve_pronunciation_map, pronunciation_map_disabled
+    map_path = resolve_pronunciation_map(getattr(args, "pronunciation_map", None), document)
     from .number_harmonization import settings_from_config as number_settings
     from .language_config import language_config_path, load_language_config
     movie_number_config = {}
     number_config_path = getattr(args, "number_config_path", None)
-    if number_config_path is not None or map_path is not None or (document.get("source") or {}).get("path") or document.get("processing", {}).get("language_config"):
+    discover_numbers = not pronunciation_map_disabled(getattr(args, 'pronunciation_map', None))
+    if number_config_path is not None or map_path is not None or (discover_numbers and (
+            (document.get("source") or {}).get("path") or document.get("processing", {}).get("language_config"))):
         movie_path = number_config_path or map_path or language_config_path(document)
         movie_number_config = load_language_config(movie_path, missing_ok=True)
     resolved_numbers = number_settings(args.config_path, movie_number_config)
@@ -424,9 +522,13 @@ def run_synthesis(args) -> int:
     from .synthesis_warnings import residual_digit_warnings, save_preparation_log
     warning_log = paths[0].with_suffix('.warnings.log')
     print(f"Preparing and checking all {len(passages)} passages in memory before synthesis...", file=sys.stderr, flush=True)
+    from .translation_cleanup import TranslationCleanup
+    cleanup = TranslationCleanup.from_config(args.config_path)
     try:
+        cleanup_changed = any(cleanup.apply(text, document['language']) != text for text in (
+            passage['text'] if pronunciations is not None else passage['synthesis_text'] for passage in passages))
         prepared, numeric_inputs = prepare_passage_texts(passages, backend_class, model_path, settings,
-                                                       document['language'], resolved_numbers, pronunciations)
+                                                       document['language'], resolved_numbers, pronunciations, cleanup)
     except ValueError as error:
         log_error = save_preparation_log(warning_log, input_path, config['name'], document['language'], [],
                                          checked=False, errors=[str(error)])
@@ -483,6 +585,8 @@ def run_synthesis(args) -> int:
                  "phonemizer": language_settings.get("phonemizer"), "voice": configured_voice_pool,
                  "speed": args.speed, "settings": settings, "cache_version": 1}
     signature["backend_configuration"] = backend_class.configuration
+    if cleanup_changed:
+        signature['speech_cleanup'] = cleanup.configuration
     if has_numbers:
         signature["number_harmonization"] = resolved_numbers
     if pronunciations is not None:
@@ -559,19 +663,20 @@ def run_synthesis(args) -> int:
                     for _ in range(3 if args.retry_speedup else 1):
                         if remaining_overlap <= 1 / sample_rate:
                             break
-                        if speed >= 2.0:
+                        if speed >= args.speedup_max:
                             stop_reason = "maximum_speed"
                             break
                         if next_start <= passage["start"]:
                             stop_reason = "no_available_time_window"
                             break
-                        increased_speed = min(2.0, speed * (1 + remaining_overlap / duration))
+                        adjustment = next_speed(speed, duration, next_start - passage["start"], dynamic_speed, args.speedup_max)
+                        increased_speed = adjustment["speed"]
                         print(f"  passage {index}: {remaining_overlap:.2f}s own overlap; "
                               f"retrying at speed {increased_speed:.6g}...", file=sys.stderr, flush=True)
                         candidate_pcm, candidate_clip, candidate_reused = passage_clip(
                             passage["text"], passage_voice, increased_speed, index)
                         candidate_duration = len(candidate_pcm) / 2 / sample_rate
-                        attempts.append({"speed": increased_speed, "audio_duration_seconds": candidate_duration,
+                        attempts.append({**adjustment, "audio_duration_seconds": candidate_duration,
                                          "clip": str(candidate_clip), "reused": candidate_reused})
                         if candidate_duration >= duration:
                             stop_reason = "no_duration_improvement"
@@ -580,7 +685,7 @@ def run_synthesis(args) -> int:
                         duration = candidate_duration
                         remaining_overlap = max(0.0, passage["start"] + duration - next_start)
                     if remaining_overlap > 1 / sample_rate:
-                        stop_reason = stop_reason or ("maximum_speed" if speed >= 2.0 else
+                        stop_reason = stop_reason or ("maximum_speed" if speed >= args.speedup_max else
                                                       "retry_limit" if args.retry_speedup else "single_adjustment_complete")
                         if remaining_overlap > args.max_drift:
                             warn('RESIDUAL_PASSAGE_OVERLAP', f"Passage {index} retains {remaining_overlap:.2f}s of its own "
@@ -629,7 +734,8 @@ def run_synthesis(args) -> int:
                 if position / sample_rate > desired_end + args.max_drift:
                     warn('NARRATION_PAST_SOURCE', f"Narration extends {position / sample_rate - desired_end:.1f}s "
                          "beyond the source window; speech has not been truncated.")
-        overlap = overlap_summary(records, args.speed, args.overlap_threshold)
+        window_overruns = window_overrun_summary(records, args.speed, dynamic_speed)
+        overlap = overlap_summary(records, args.speed, args.overlap_threshold, dynamic_speed)
         report = {"schema_version": "1.0", "task": "synthesize",
                   "created_at": datetime.now(timezone.utc).isoformat(), "input_transcript": str(input_path),
                   "language": document["language"], "synth_model": config["name"], "voice": voice,
@@ -642,9 +748,12 @@ def run_synthesis(args) -> int:
                   "auto_speedup": args.auto_speedup,
                   "retry_speedup": args.retry_speedup,
                   "auto_speedup_settings": {"max_retries_per_passage": 3 if args.retry_speedup else 1,
-                                            "maximum_speed": 2.0, "overlap_basis": "own_source_timeline_overrun"},
+                                            "formula": "current_speed * synthesized_duration / source_window",
+                                            "dynamic_speed_increase": dynamic_speed,
+                                            "maximum_speed": args.speedup_max, "overlap_basis": "own_source_timeline_overrun"},
                   "timing": args.timing, "preview": args.max_segments is not None,
                   "overlap_diagnostics": overlap,
+                  "window_overrun_diagnostics": window_overruns,
                   "speech_preparation_check": {"scope": "complete_selected_input",
                                                "prepared_passages": prepared_passage_count,
                                                "rendered_passages": len(passages),
@@ -669,17 +778,14 @@ def run_synthesis(args) -> int:
         print(f"Auto-speedup adjusted {sum(record['speed'] > args.speed for record in records)} "
               f"of {len(records)} passages; per-passage speeds are recorded in the timing report.",
               file=sys.stderr, flush=True)
+    recommendation_message = speed_recommendation_message(window_overruns)
+    if args.timing == "aligned" and recommendation_message:
+        warn('SYNTHESIS_SPEED_RECOMMENDATION', recommendation_message,
+             recommendations=window_overruns['recommendations'])
     if args.timing == "aligned" and overlap["threshold_exceeded"]:
         warn('SPEECH_OVERLAP', f"{overlap['overlap_fraction']:.1%} of generated speech would overlap "
               f"following passages at their intended source starts "
               f"({overlap['overlap_seconds']:.1f}s across {overlap['overlapping_boundaries']} "
               f"of {overlap['evaluated_boundaries']} passage boundaries).\n"
              "The saved track shifts passages later to avoid simultaneous speech.")
-        if overlap["suggested_speed_supported"]:
-            print(f"Estimated faster setting: --speed {overlap['suggested_speed']:.6g}\n"
-                  "This estimate may not eliminate every timing overlap.", file=sys.stderr, flush=True)
-        else:
-            print(f"The estimated speed {overlap['suggested_speed']:.6g} exceeds the supported maximum 2.0.\n"
-                  "The highest available setting is --speed 2.0; shortening the translation may also help.",
-                  file=sys.stderr, flush=True)
     return 0

@@ -11,7 +11,7 @@ def without_diagnostic_settings(value):
     """Diagnostic capability metadata must not invalidate existing speech clips."""
     if isinstance(value, dict):
         return {key: without_diagnostic_settings(item) for key, item in value.items()
-                if key != 'requires_spoken_numbers'}
+                if key not in ('requires_spoken_numbers', 'dynamic_speed_increase')}
     if isinstance(value, list):
         return [without_diagnostic_settings(item) for item in value]
     return value

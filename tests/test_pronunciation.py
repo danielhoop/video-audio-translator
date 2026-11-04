@@ -14,6 +14,46 @@ from video_audio_translator.pronunciation import apply_pronunciations, load_pron
 
 
 class PronunciationTests(unittest.TestCase):
+    def test_map_discovery_explicit_override_and_false(self):
+        from video_audio_translator.pronunciation import resolve_pronunciation_map
+        from video_audio_translator.language_config import default_language_config_path
+        from video_audio_translator.cli import build_parser
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            media = Path(directory) / 'film.mp4'
+            document = {'source': {'path': str(media)}}
+            expected = default_language_config_path(media)
+            self.assertIsNone(resolve_pronunciation_map(None, document))
+            expected.parent.mkdir()
+            expected.write_text('{}')
+            self.assertEqual(resolve_pronunciation_map(None, document), expected)
+            self.assertEqual(resolve_pronunciation_map(Path(directory) / 'other.json', document),
+                             Path(directory).resolve() / 'other.json')
+            for value in (False, Path('false'), 'FALSE'):
+                self.assertIsNone(resolve_pronunciation_map(value, document))
+            parser = build_parser(use_config_defaults=False)
+            args = parser.parse_args(['synthesize', '--pronunciation-map', 'false'])
+            self.assertIsNone(resolve_pronunciation_map(args.pronunciation_map, document))
+
+    def test_cyrillic_and_latin_identifiers_are_reviewed_as_whole_tokens(self):
+        from video_audio_translator.pronunciation import find_pronunciation_candidates
+        from video_audio_translator.number_harmonization import settings_from_config
+
+        for language in ('ru', 'uk'):
+            with self.subTest(language=language):
+                text = 'Галактика М61, 1978A; M61 1978А 61М А1Б2 NASA. Обычные слова.'
+                document = {'language': language, 'segments': [
+                    {'id': 's1', 'start': 2, 'end': 5, 'text': text},
+                    {'id': 's2', 'start': 6, 'end': 7, 'text': 'Снова М61.'}]}
+                candidates = find_pronunciation_candidates(document, settings_from_config())
+                words = {item['word']: item for item in candidates if item.get('kind', 'word') == 'word'}
+                self.assertEqual(set(words), {'М61', '1978A', 'M61', '1978А', '61М', 'А1Б2', 'NASA'})
+                for item in words.values():
+                    for context in item['contexts']:
+                        segment = next(segment for segment in document['segments'] if segment['id'] == context['segment_id'])
+                        self.assertEqual(segment['text'][context['character_start']:context['character_end']], item['word'])
+                self.assertEqual(len(words['М61']['contexts']), 2)
+                self.assertEqual(words['М61']['first_start'], 2)
+
     def test_german_transliteration_rules_and_number_speech(self):
         from video_audio_translator.pronunciation import german_to_russian
         from video_audio_translator.backends.silero import SileroBackend
@@ -112,8 +152,11 @@ class PronunciationTests(unittest.TestCase):
             path.write_text(json.dumps(valid), encoding="utf-8")
             self.assertEqual(load_pronunciation_map(path, "UK"), valid["languages"]["uk"])
             self.assertEqual(load_pronunciation_map(path, "ru"), {})
-            with self.assertRaisesRegex(ValueError, "No dictionary.*en"):
-                load_pronunciation_map(path, "en")
+            for language in ("en", "it", "uk"):
+                path.write_text(json.dumps({"schema_version": "1.0", "languages": {}}), encoding="utf-8")
+                self.assertEqual(load_pronunciation_map(path, language), {})
+            path.write_text(json.dumps(valid), encoding="utf-8")
+            self.assertEqual(load_pronunciation_map(path, "it"), {})
             invalid = ["{", '{"schema_version":"1.0","schema_version":"1.0","languages":{}}',
                        json.dumps({**valid, "schema_version": "2.0"}),
                        json.dumps({**valid, "languages": {"uk": {"Hubble": 2}}}),
@@ -247,7 +290,7 @@ class PronunciationTests(unittest.TestCase):
             def run(stage, parser):
                 calls.append(stage.command)
                 if stage.command == "synthesize":
-                    self.assertIsNone(stage.pronunciation_map)
+                    self.assertIs(stage.pronunciation_map, False)
                     self.assertEqual(stage.input, translated)
                     self.assertEqual(json.loads(stage.input.read_text(encoding="utf-8"))["segments"][0]["synthesis_text"], "spoken")
                     self.assertNotIn(".speech.", stage.output.name)
@@ -285,7 +328,7 @@ class PronunciationTests(unittest.TestCase):
             self.assertEqual(json.loads(translated.read_text(encoding="utf-8"))
                              ["segments"][0]["synthesis_text"], "revised")
 
-    def test_standalone_synthesis_uses_only_explicit_map_flag(self):
+    def test_standalone_synthesis_keeps_configured_map_and_allows_override(self):
         from video_audio_translator.cli import main
 
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
@@ -295,7 +338,7 @@ class PronunciationTests(unittest.TestCase):
             config_path.write_text(json.dumps(config), encoding="utf-8")
             with patch("video_audio_translator.cli.run", return_value=0) as run:
                 main(["synthesize", "--input", "input.json", "--global-config", str(config_path)])
-                self.assertIsNone(run.call_args.args[0].pronunciation_map)
+                self.assertEqual(run.call_args.args[0].pronunciation_map, Path('configured-map.json'))
                 main(["synthesize", "--input", "input.json", "--global-config", str(config_path),
                       "--pronunciation-map", "explicit.json"])
                 self.assertEqual(run.call_args.args[0].pronunciation_map, Path("explicit.json"))

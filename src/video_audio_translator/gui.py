@@ -15,7 +15,7 @@ from .gui_process import CommandProcess
 
 # Keep review helpers next to the stages whose artifacts they operate on.
 MAIN_WORKFLOW = ("transcribe", "diarize", "review-transcript",
-                 "sync-srt-to-json", "translate", "prevent-sync-problems", "prepare-speech", "synthesize",
+                 "sync-srt-to-json", "translate", "assess-translation", "review-translation", "dictionary", "prepare-speech", "synthesize",
                  "translate-video-text", "harmonize-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
 
 
@@ -508,7 +508,7 @@ class CommandForm:
                     "validate-config": "Validate the selected configuration before processing.",
                     "transcribe": "Create a source transcript. If skipped, choose an existing source JSON in Transcription output.",
                     "translate": "Translate the transcript. If skipped, choose an existing target JSON in Output.",
-                    "prevent-sync-problems": "Find Latin words in Cyrillic languages and handle transcription.",
+                    "dictionary": "Manage translation dictionaries and prevent speech synthesis problems with names and numbers.",
                     "prepare-speech": "Optional: prepare pronunciations in place using the movie language config or a selected map.",
                     "synthesize": "Create narration. If skipped, choose existing narration in Speech output for later video assembly.",
                     "translate-video-text": "Optional: choose extract or extract-and-integrate to enable visual text processing. Default: no.",
@@ -609,8 +609,8 @@ class CommandForm:
                       "Use that window for all review actions; close it when finished. "
                       "If Input is blank, it will show its existing file chooser.", wraplength=920).pack(anchor="w", pady=(0, 12))
         selectable_label(body, text="The CLI runs in a separate process. Its output opens in a new window.\n"
-                  "It cannot ask terminal questions here. Set --auto-install=true to authorize missing packages/models, "
-                  "and --overwrite=true to replace existing outputs. Otherwise the CLI keeps its normal protections and may stop with guidance.",
+                  "Questions about replacing files, installing packages or downloading models appear in dialogs. "
+                  "Explicit --overwrite and --auto-install settings still apply.",
                   wraplength=920).pack(anchor="w", pady=(0, 18))
         selectable_label(body, text="Optional log file (choose a new filename)").pack(anchor="w")
         row = ttk.Frame(body)
@@ -770,9 +770,11 @@ class CommandForm:
         from tkinter import filedialog
         name = flag(action)[2:]
         options = {"parent": self.window, "initialdir": str(self.cwd)}
-        if self.command == 'prevent-sync-problems' and name == 'input':
+        if self.command in ('dictionary', 'review-translation') and name == 'input':
             options['filetypes'] = [('Translated JSON', '*.json')]
-        if "model-path" in name or name == "review-directory":
+        if self.command == 'assess-translation' and name in ('input', 'source-input'):
+            options['filetypes'] = [('Speech or visual JSON', '*.json')]
+        if "model-path" in name or name in ("review-directory", "adapter-directory"):
             value = filedialog.askdirectory(**options)
         elif self.command == "mirror-config" and name == "output":
             value = filedialog.askopenfilename(**options)
@@ -871,6 +873,10 @@ class OutputWindow:
         self.status.pack(anchor="w", pady=(0, 8))
         self.text = ScrolledText(body, wrap="word", font=("Consolas", 10), background="#17212b", foreground="#e5edf5")
         self.text.pack(fill="both", expand=True)
+        self.text.configure(exportselection=False)
+        self.text.bind("<Control-c>", self.copy_selection)
+        self.text.bind("<Command-c>", self.copy_selection)
+        self.text.bind("<Button-3>", self.copy_menu)
         controls = ttk.Frame(body)
         controls.pack(fill="x", pady=(8, 0))
         self.stop_button = copyable_button(controls, text="Stop command", command=self.stop)
@@ -894,6 +900,8 @@ class OutputWindow:
                 kind, value = self.runner.events.get_nowait()
                 if kind == "output":
                     self.append(value.replace("\r\n", "\n").replace("\r", "\n"))
+                elif kind == "prompt":
+                    self.answer_prompt(value)
                 else:
                     if kind == "error":
                         status = "Failed: " + str(value)
@@ -923,8 +931,18 @@ class OutputWindow:
             self.append(f"Log file: {log}\n")
         self.status.configure(text="Running…")
         self.stop_button.configure(text="Stop command", command=self.stop, state="normal")
-        self.runner = CommandProcess(self.argv, self.cwd, log, history_path=history_directory())
+        self.runner = CommandProcess(self.argv, self.cwd, log, history_path=history_directory(), interactive=True)
         self.runner.start()
+
+    def answer_prompt(self, prompt):
+        from tkinter import simpledialog
+        context = self.text.get("end-35l", "end-1c")[-6000:]
+        self.status.configure(text="Waiting for your answer…")
+        answer = simpledialog.askstring("Command needs input", context + "\n" + prompt,
+                                        parent=self.window)
+        self.runner.respond(answer)
+        self.append((prompt or "Answer: ") + ("[cancelled]" if answer is None else answer) + "\n")
+        self.status.configure(text="Running…")
 
     def restart(self):
         if self._closing or not self._terminal_received or not self.runner.finished.is_set():
@@ -942,6 +960,31 @@ class OutputWindow:
     def copy(self):
         self.window.clipboard_clear()
         self.window.clipboard_append(self.text.get("1.0", "end-1c"))
+
+    def copy_selection(self, _event=None):
+        selection = self.text.tag_ranges("sel")
+        if selection:
+            value = self.text.get(*selection)
+            self.window.clipboard_clear()
+            self.window.clipboard_append(value)
+        return "break"
+
+    def copy_menu(self, event):
+        import tkinter as tk
+        self.text.focus_set()
+        previous = getattr(self, "_copy_menu", None)
+        if previous is not None:
+            previous.destroy()
+        menu = tk.Menu(self.text, tearoff=False)
+        self._copy_menu = menu
+        menu.add_command(label="Copy", accelerator="Ctrl+C", command=self.copy_selection,
+                         state="normal" if self.text.tag_ranges("sel") else "disabled")
+        menu.add_command(label="Copy all output", command=self.copy)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
 
     def stop(self):
         self.status.configure(text="Stopping command…")

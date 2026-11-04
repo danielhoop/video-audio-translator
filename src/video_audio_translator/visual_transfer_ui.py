@@ -347,6 +347,9 @@ class TransferDialog:
 def frame_image(session,frame):
     from PIL import Image
     from .visual_review_frames import review_frame_path
+    original = getattr(session, "original_frames", {}).get(frame.get("name"))
+    if original is not None:
+        return original.copy()
     path = review_frame_path(session, frame)
     if path is not None:
         try:
@@ -356,19 +359,28 @@ def frame_image(session,frame):
             pass
     # parent/none use source video by default; all uses it when the saved
     # picture is missing or unreadable. Never write a new crop during review.
-    media = Path(session.document["source"]["path"])
-    if media.is_file():
-        try:
-            import av
-        except ImportError as error:
-            raise OSError("This sample has no saved image. PyAV is needed to preview it from the original video.") from error
-        with av.open(str(media)) as container:
-            stream = container.streams.video[session.document["source"].get("video_stream",0)]
-            stamp = frame["timestamp"]+session.document["source"].get("time_origin",0)
-            container.seek(max(0,int(stamp/stream.time_base)),stream=stream,backward=True)
-            for picture in container.decode(stream):
-                if picture.pts is not None and float(picture.pts*picture.time_base)+1e-6 >= stamp:
-                    return picture.to_image().convert("RGB")
+    return original_frame_image(session.document, frame)
+
+
+def original_frame_image(document, frame):
+    """Decode a clean video frame, bypassing saved review images."""
+    media = Path(document["source"]["path"]).expanduser()
+    if not media.is_file():
+        raise FileNotFoundError(f"The video file {media} could not be found.")
+    try:
+        import av
+    except ImportError as error:
+        raise OSError("PyAV is needed to load a frame from the original video.") from error
+    with av.open(str(media)) as container:
+        stream = container.streams.video[document["source"].get("video_stream",0)]
+        stamp = frame["timestamp"]+document["source"].get("time_origin",0)
+        if frame.get("pts") is not None and frame.get("time_base"):
+            from fractions import Fraction
+            stamp = float(frame["pts"] * Fraction(frame["time_base"]))
+        container.seek(max(0,int(stamp/stream.time_base)),stream=stream,backward=True)
+        for picture in container.decode(stream):
+            if picture.pts is not None and float(picture.pts*picture.time_base)+1e-6 >= stamp:
+                return picture.to_image().convert("RGB")
     raise FileNotFoundError("Frame image unavailable. Text and proposed changes remain available below.")
 
 

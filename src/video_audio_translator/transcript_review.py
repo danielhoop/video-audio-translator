@@ -250,7 +250,8 @@ def run_review(args) -> int:
     from .translation import load_transcript
 
     source = args.input.expanduser().resolve()
-    output = args.output.expanduser().resolve() if args.output is not None else None
+    from .output import output_in_directory
+    output = output_in_directory(args.output, source.with_name(source.stem + ".review.srt")) if args.output is not None else None
     if output == source:
         raise ValueError("Review output must not replace the input JSON.")
     overwrite = confirm_overwrite((output,), args.overwrite) if output else False

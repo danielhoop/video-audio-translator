@@ -23,7 +23,7 @@ class CombinedSimilarityTests(unittest.TestCase):
                        dict(self.source,name="neither",raw_text="b"*100,rectangles=[[500,100,600,200]])]
 
     def names(self, **options):
-        results = combined_similar_frames(self.source,[self.source]+self.frames,dict(SIMILARITY_DEFAULTS,**options))
+        results = combined_similar_frames(self.source,[self.source]+self.frames,dict(SIMILARITY_DEFAULTS,**dict(options, family_builder="static")))
         return {frame["name"] for frame in results}
 
     def test_and_or_and_single_metric_selections(self):
@@ -35,7 +35,7 @@ class CombinedSimilarityTests(unittest.TestCase):
 
     def test_results_keep_metric_evidence_and_do_not_mutate_input(self):
         before = copy.deepcopy(self.frames)
-        result = combined_similar_frames(self.source,self.frames,dict(SIMILARITY_DEFAULTS,text=True,operator="Or"))
+        result = combined_similar_frames(self.source,self.frames,dict(SIMILARITY_DEFAULTS,text=True,operator="Or",family_builder="static"))
         by_name = {frame["name"]:frame for frame in result}
         self.assertEqual(by_name["both"]["matched_metrics"],["rectangles","text"])
         self.assertEqual(by_name["text"]["text_distance_percent"],0)
@@ -118,10 +118,12 @@ class SearchControlsDesktopTests(unittest.TestCase):
     def test_track_controls_filter_translations_ids_and_case(self):
         owner = self.owner
         owner.search.set("sun")
+        owner.refresh_list()
         self.assertEqual(owner.tree.get_children(),("s1",))
         owner.search_whole_word.set(True)
         self.assertEqual(owner.tree.get_children(),())
         owner.search.set("moon")
+        owner.refresh_list()
         self.assertEqual(len(owner.tree.get_children()),3)
         owner.search_match_case.set(True)
         self.assertEqual(owner.tree.get_children(),())
@@ -129,13 +131,16 @@ class SearchControlsDesktopTests(unittest.TestCase):
         self.assertFalse(owner.search_whole_word.get())
         owner.search_match_case.set(False)
         owner.search.set(r"^t[12]$")
+        owner.refresh_list()
         self.assertEqual(set(owner.tree.get_children()),{"t1","t2"})
         owner.search.set("[")
+        owner.refresh_list()
         self.assertIn("Invalid regular expression",owner.status.get())
         self.assertEqual(set(owner.tree.get_children()),{"t1","t2"})
         owner.search_whole_word.set(True)
         self.assertFalse(owner.search_regex.get())
         owner.search.set("Alpha")
+        owner.refresh_list()
         self.assertEqual(owner.tree.get_children(),("s1",))
         self.assertEqual(self.path.read_text(encoding="utf-8"),json.dumps(self.document))
 

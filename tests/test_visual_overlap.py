@@ -2,6 +2,7 @@
 
 import copy
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -9,6 +10,77 @@ from video_audio_translator.visual_overlap import arrange_boxes, compose_patches
 
 
 class OverlapLayoutTests(unittest.TestCase):
+    def entry(self, identifier, box, *, preserved=False, erase=None):
+        item = {'id': identifier, 'patch': Image.new('RGB', (box[2]-box[0], box[3]-box[1]), 'red'),
+                'layout': {'bbox': box[:], 'font_size': 20, 'background': [100, 100, 100]}}
+        if preserved:
+            item['preserve_bbox'] = box[:]
+        if erase is not None:
+            item['layout']['erase_bbox'] = erase
+        return item
+
+    def test_preserved_text_without_overlays_is_not_drawn_or_erased(self):
+        image = Image.new('RGB', (200, 200), 'yellow')
+        item = self.entry('original', [10, 10, 90, 90], preserved=True, erase=[0, 0, 100, 100])
+        before = copy.deepcopy(item['layout'])
+        result, diagnostics = compose_patches(image, [item], image.size, 10)
+        self.assertEqual(result.tobytes(), image.tobytes())
+        self.assertEqual(diagnostics['placements'], [])
+        self.assertEqual(diagnostics['preserved_ids'], ['original'])
+        self.assertEqual(item['layout'], before)
+
+    def test_partial_coverage_after_layout_activates_successive_originals(self):
+        image = Image.new('RGB', (200, 200), 'yellow')
+        items = [self.entry('first', [0, 0, 100, 30]),
+                 self.entry('second', [0, 20, 100, 50]),
+                 self.entry('target-one', [0, 55, 100, 75], preserved=True),
+                 self.entry('target-two', [0, 78, 100, 98], preserved=True),
+                 self.entry('untouched', [120, 120, 140, 140], preserved=True),
+                 self.entry('touching-edge', [100, 0, 120, 20], preserved=True)]
+        cache = {}
+        with patch('video_audio_translator.visual_overlap.arrange_boxes', wraps=arrange_boxes) as arrange:
+            result, diagnostics = compose_patches(image, items, image.size, 10, layout_cache=cache)
+        self.assertEqual([len(call.args[0]) for call in arrange.call_args_list], [2, 3, 4])
+        self.assertEqual([p['bbox'][1] for p in diagnostics['placements']], [0, 30, 60, 80])
+        self.assertEqual(diagnostics['preserved_ids'], ['untouched', 'touching-edge'])
+        self.assertFalse(diagnostics['remaining_overlaps'])
+        self.assertEqual(result.getpixel((125, 125)), image.getpixel((125, 125)))
+        repeated, cached = compose_patches(image, items, image.size, 10, layout_cache=cache)
+        self.assertEqual(cached, diagnostics)
+        self.assertEqual(repeated.tobytes(), result.tobytes())
+
+    def test_full_coverage_includes_original_in_layout(self):
+        image = Image.new('RGB', (200, 200), 'white')
+        items = [self.entry('overlay', [0, 0, 100, 60]),
+                 self.entry('original', [0, 20, 100, 40], preserved=True)]
+        _, diagnostics = compose_patches(image, items, image.size, 10)
+        self.assertEqual(diagnostics['placements'][1]['bbox'], [0, 60, 100, 80])
+        self.assertEqual(diagnostics['preserved_ids'], [])
+
+    def test_erase_region_also_triggers_redraw_of_original_text(self):
+        image = Image.new('RGB', (200, 200), 'white')
+        items = [self.entry('compact', [0, 0, 100, 20], erase=[0, 0, 100, 100]),
+                 self.entry('original', [0, 70, 100, 90], preserved=True)]
+        result, diagnostics = compose_patches(image, items, image.size, 10)
+        self.assertEqual(len(diagnostics['placements']), 2)
+        self.assertEqual(result.getpixel((50, 80)), (255, 0, 0))
+
+    def test_layout_cache_tracks_original_geometry_and_preservation_policy(self):
+        image = Image.new('RGB', (200, 200), 'white')
+        items = [self.entry('overlay', [0, 0, 100, 20]),
+                 self.entry('original', [0, 10, 100, 30], preserved=True)]
+        # The new patch would overlap, but the actual source pixels are elsewhere.
+        items[1]['preserve_bbox'] = [100, 100, 120, 120]
+        cache = {}
+        _, first = compose_patches(image, items, image.size, 10, layout_cache=cache)
+        self.assertEqual(first['preserved_ids'], ['original'])
+        items[1]['preserve_bbox'] = [0, 10, 100, 30]
+        _, second = compose_patches(image, items, image.size, 10, layout_cache=cache)
+        self.assertEqual(second['preserved_ids'], [])
+        items[1].pop('preserve_bbox')
+        compose_patches(image, items, image.size, 10, layout_cache=cache)
+        self.assertEqual(len(cache), 3)
+
     def test_compact_patch_erases_full_source_even_without_relocation(self):
         image = Image.new('RGB', (100, 100), 'white')
         image.paste('black', (10, 10, 90, 90))

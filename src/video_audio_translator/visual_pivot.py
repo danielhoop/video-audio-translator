@@ -1,5 +1,7 @@
 """Language-aware visual translation pivots and explicit reverse synchronization."""
 
+from .interaction import read_input
+
 import copy
 import math
 import sys
@@ -222,7 +224,7 @@ def confirm_region_replacement(source, destination):
     print("Are you absolutely sure you want to proceed? [y,N] ",
           end="", file=sys.stderr, flush=True)
     try:
-        answer = input().strip().lower()
+        answer = read_input().strip().lower()
     except EOFError:
         answer = ""
     if answer not in ("y", "yes"):
@@ -235,7 +237,9 @@ def run_mirror_back(args):
 
     if args.output is None:
         raise ValueError("--mirror-back requires --output pointing to an existing visual JSON.")
-    source, output = args.input.expanduser().resolve(), args.output.expanduser().resolve()
+    from .output import output_in_directory
+    source = args.input.expanduser().resolve()
+    output = output_in_directory(args.output, source)
     if source == output:
         raise ValueError("Mirror-back input and output must differ.")
     if not source.is_file() or not output.is_file() or output.suffix.lower() != ".json":

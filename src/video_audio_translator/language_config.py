@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .models import normalize_language
@@ -28,6 +29,7 @@ def language_config_path(document):
 
 def empty_language_config():
     return {"schema_version": "1.0", "languages": {}, "dictionary_extension": {}, "translation_extension": [],
+            "translation_suggestions": [],
             "transliteration_maps": [], "pronunciation_candidates": [],
             "number-harmonization": {}, "number_candidates": [],
             "_examples": {"_comment": "Inactive examples. Copy entries into the top-level sections to enable them.",
@@ -43,7 +45,7 @@ def _language(code):
 
 def validate_language_config(document):
     allowed = {"schema_version", "languages", "dictionary_extension", "translation_extension",
-               "transliteration_maps", "pronunciation_candidates", "number-harmonization", "number_candidates", "_examples", "_comment"}
+               "translation_suggestions", "transliteration_maps", "pronunciation_candidates", "number-harmonization", "number_candidates", "_examples", "_comment"}
     if not isinstance(document, dict) or set(document) - allowed or document.get("schema_version") != "1.0":
         raise ValueError("Expected language-config schema_version '1.0' and supported language sections.")
     languages = document.get("languages", {})
@@ -71,6 +73,42 @@ def validate_language_config(document):
             _language(code)
             if not isinstance(text, str) or not text.strip() or text != text.strip():
                 raise ValueError("Remembered translations must be nonempty and have no surrounding whitespace.")
+    suggestions = document.get("translation_suggestions", [])
+    if not isinstance(suggestions, list):
+        raise ValueError("translation_suggestions must be an array.")
+    for entry in suggestions:
+        if (not isinstance(entry, dict) or set(entry) - {"source_language", "target_language", "source_text", "target_text",
+                "status", "wrong_translations", "origins", "review"} or entry.get("status") not in ("automatic", "approved", "rejected")):
+            raise ValueError("Translation suggestions require a status: automatic, approved or rejected.")
+        for key in ("source_language", "target_language"):
+            _language(entry.get(key))
+        if entry["source_language"] == entry["target_language"]:
+            raise ValueError("Translation suggestion languages must differ.")
+        for key in ("source_text", "target_text"):
+            if not isinstance(entry.get(key), str) or not entry[key].strip() or entry[key] != entry[key].strip():
+                raise ValueError("Translation suggestions require trimmed nonempty source_text and target_text.")
+        if "review" in entry:
+            review = entry["review"]
+            if (not isinstance(review, dict) or any(not isinstance(review.get(key), str) for key in
+                    ("original_text", "model_text", "user_text", "action", "updated_at"))
+                    or type(review.get("done")) is not bool or not isinstance(review.get("history"), list)):
+                raise ValueError("Term review must retain original/model/user text, action, timestamp, done and history.")
+            for event in review["history"]:
+                if (not isinstance(event, dict) or any(not isinstance(event.get(key), str) for key in ("action", "user_text", "updated_at"))
+                        or type(event.get("done")) is not bool or event.get("status") not in ("approved", "rejected")):
+                    raise ValueError("Invalid term review history event.")
+        wrong = entry.get("wrong_translations", [])
+        if not isinstance(wrong, list) or any(not isinstance(text, str) or not text.strip() for text in wrong):
+            raise ValueError("Suggestion wrong_translations must be an array of nonempty strings.")
+        origins = entry.get("origins", [])
+        if not isinstance(origins, list):
+            raise ValueError("Suggestion origins must be an array.")
+        for origin in origins:
+            if (not isinstance(origin, dict) or set(origin) != {"run_key", "assessment_ids"}
+                    or not isinstance(origin["run_key"], str) or not origin["run_key"]
+                    or not isinstance(origin["assessment_ids"], list)
+                    or any(not isinstance(value, str) or not value for value in origin["assessment_ids"])):
+                raise ValueError("Suggestion origins must retain run_key and assessment_ids.")
     maps = document.get("transliteration_maps", [])
     from .config_mirror import validate_transliteration_maps
     validate_transliteration_maps(maps)
@@ -173,12 +211,149 @@ def remembered_translation(document, source_text, source, target, *, config=None
         if not document.get("source", {}).get("path") and not document.get("processing", {}).get("language_config"):
             return None
         config = load_language_config(language_config_path(document), missing_ok=True)
-    key = " ".join(source_text.split())
+    key = normalized_term(source_text)
     values = {entry[target] for entry in config.get("translation_extension", [])
-              if source in entry and target in entry and " ".join(entry[source].split()) == key}
+              if source in entry and target in entry and normalized_term(entry[source]) == key}
     if len(values) > 1:
         raise ValueError("Conflicting remembered translations in the movie language config.")
-    return next(iter(values), None)
+    if values:
+        return next(iter(values))
+    candidates = [entry for entry in config.get("translation_suggestions", [])
+                  if entry["source_language"] == source and entry["target_language"] == target
+                  and normalized_term(entry["source_text"]) == normalized_term(source_text)
+                  and entry["status"] != "rejected"]
+    approved = [entry for entry in candidates if entry["status"] == "approved"]
+    selected = approved or candidates
+    proposed = {entry["target_text"] for entry in selected}
+    # Conflicting automatic suggestions are retained, but cannot silently choose an override.
+    return next(iter(proposed)) if len(proposed) == 1 else None
+
+
+def normalized_term(text):
+    return unicodedata.normalize("NFC", " ".join(text.split()))
+
+
+def save_translation_suggestions(path, suggestions, run_key):
+    """Merge a whole run atomically without changing manual approval/rejection."""
+    def change(document):
+        entries = document.setdefault("translation_suggestions", [])
+        for proposal in suggestions:
+            keys = ("source_language", "target_language", "source_text", "target_text")
+            matches = [entry for entry in entries if all(normalized_term(entry[key]) == normalized_term(proposal[key]) for key in keys)]
+            if len(matches) > 1:
+                raise ValueError("Duplicate terminology suggestions in movie config; merge their manual decisions first.")
+            entry = matches[0] if matches else {key: proposal[key] for key in keys}
+            if not matches:
+                entry.update(status="automatic", wrong_translations=[], origins=[])
+                entries.append(entry)
+            for wrong in proposal["wrong_translations"]:
+                if normalized_term(wrong) not in {normalized_term(value) for value in entry.get("wrong_translations", [])}:
+                    entry.setdefault("wrong_translations", []).append(wrong)
+            origin = next((value for value in entry.get("origins", []) if value["run_key"] == run_key), None)
+            if origin is None:
+                origin = {"run_key": run_key, "assessment_ids": []}
+                entry.setdefault("origins", []).append(origin)
+            for identifier in proposal["assessment_ids"]:
+                if identifier not in origin["assessment_ids"]:
+                    origin["assessment_ids"].append(identifier)
+    return _update(path, change)
+
+
+def save_translation_reviews(path, decisions):
+    """Publish explicit word decisions and approved memory entries in one update."""
+    def change(document):
+        suggestions = document.setdefault("translation_suggestions", [])
+        memory = document.setdefault("translation_extension", [])
+        for decision in decisions:
+            source, target = decision["source_language"], decision["target_language"]
+            source_text, target_text = normalized_term(decision["source_text"]), normalized_term(decision["target_text"])
+            if decision["status"] not in ("approved", "rejected") or not source_text or not target_text:
+                raise ValueError("Word review requires nonempty text and an approved/rejected status.")
+            previous = decision.get("original_target_text", target_text)
+            for entry in suggestions:
+                if (entry["source_language"] == source and entry["target_language"] == target
+                        and normalized_term(entry["source_text"]) == source_text
+                        and normalized_term(entry["target_text"]) == normalized_term(previous)):
+                    entry["status"] = decision["status"] if target_text == normalized_term(previous) else "rejected"
+                    if target_text != normalized_term(previous):
+                        stamp = decision.get("review", {}).get("updated_at") or datetime.now(timezone.utc).isoformat()
+                        event = {"action": "superseded", "user_text": entry["target_text"], "user_input": target_text,
+                                 "status": "rejected", "done": True, "updated_at": stamp}
+                        old_review = entry.get("review", {})
+                        entry["review"] = {**old_review, **event,
+                            "original_text": old_review.get("original_text", next(iter(entry.get("wrong_translations", [])), entry["target_text"])),
+                            "model_text": old_review.get("model_text", entry["target_text"]), "superseded_by": target_text,
+                            "history": [*old_review.get("history", []), event]}
+            matches = [entry for entry in suggestions if entry["source_language"] == source and entry["target_language"] == target
+                       and normalized_term(entry["source_text"]) == source_text and normalized_term(entry["target_text"]) == target_text]
+            if matches:
+                for entry in matches:
+                    entry["status"] = decision["status"]
+            else:
+                suggestions.append({"source_language": source, "target_language": target, "source_text": source_text,
+                                    "target_text": target_text, "status": decision["status"],
+                                    "wrong_translations": list(decision.get("wrong_translations", [])), "origins": []})
+            for entry in suggestions:
+                if (entry["source_language"] == source and entry["target_language"] == target
+                        and normalized_term(entry["source_text"]) == source_text and normalized_term(entry["target_text"]) == target_text):
+                    if decision.get("review"):
+                        entry["review"] = copy.deepcopy(decision["review"])
+                    for wrong in decision.get("wrong_translations", []):
+                        if wrong not in entry.setdefault("wrong_translations", []):
+                            entry["wrong_translations"].append(wrong)
+            if decision["status"] == "approved":
+                remembered = [entry for entry in memory if source in entry and normalized_term(entry[source]) == source_text]
+                if len(remembered) > 1:
+                    raise ValueError("Conflicting manual translation entries; resolve them in the movie config before approving this word.")
+                entry = remembered[0] if remembered else {source: source_text}
+                entry[target] = target_text
+                if not remembered:
+                    memory.append(entry)
+            else:
+                for entry in list(memory):
+                    if (source in entry and target in entry and normalized_term(entry[source]) == source_text
+                            and normalized_term(entry[target]) in {target_text, normalized_term(previous)}):
+                        del entry[target]
+                        if len(entry) < 2:
+                            memory.remove(entry)
+    return _update(path, change)
+
+
+def apply_translation_suggestions(document, source_text, translated_text, source, target, *, config=None):
+    """Use attested wrong→correct forms only when the associated source term occurs.
+
+    No stemming, inflection guessing or recursive replacements. Whole-block memory
+    lookup is handled before inference by remembered_translation().
+    """
+    if config is None:
+        if not document.get("source", {}).get("path") and not document.get("processing", {}).get("language_config"):
+            return translated_text, []
+        config = load_language_config(language_config_path(document), missing_ok=True)
+    rules, evidence = {}, {}
+    for entry in config.get("translation_suggestions", []):
+        if entry["source_language"] != source or entry["target_language"] != target or entry["status"] == "rejected":
+            continue
+        term = entry["source_text"]
+        if not re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", normalized_term(source_text)):
+            continue
+        selected = remembered_translation(document, term, source, target, config=config)
+        if selected is None or selected != entry["target_text"]:
+            continue
+        for wrong in entry.get("wrong_translations", []):
+            if wrong != selected:
+                rules.setdefault(wrong, set()).add(selected)
+                evidence.setdefault((wrong, selected), []).append({"source": term, "status": entry["status"]})
+    rules = {wrong: next(iter(values)) for wrong, values in rules.items() if len(values) == 1}
+    if not rules:
+        return translated_text, []
+    pattern = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(term) for term in sorted(rules, key=len, reverse=True)) + r")(?!\w)")
+    applied = []
+    def replace(match):
+        old = match.group()
+        applied.append({"translated_wrong": old, "translated_correctly": rules[old],
+                        "suggestions": evidence[(old, rules[old])]})
+        return rules[old]
+    return pattern.sub(replace, translated_text), applied
 
 
 def _update(path, change):

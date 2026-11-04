@@ -1,4 +1,7 @@
 {
+  "config": {
+    "project_default": "media/config.json"
+  },
   "models": {
     "fonts": {
       "Times New Roman": {
@@ -31,7 +34,52 @@
       }
     }
   },
+  "translation-assessment": {
+    "adapters": {
+      "codex.py": {
+        "options": {
+          "model": {"type": "str", "default": "gpt-6-luna"},
+          "effort": {"type": "str", "default": "low", "choices": ["low", "medium", "high", "xhigh", "max"]},
+          "executable": {"type": "str", "default": "codex"}
+        }
+      }
+    }
+  },
   "defaults": {
+    "review-translation": {
+      "input": null,
+      "language-config": null,
+      "run-key": null,
+      "filter": "Needs review",
+      "update-srt": true,
+      "verbose": false,
+      "pause-on-error": "auto"
+    },
+    "assess-translation": {
+      "input": null,
+      "source-input": null,
+      "source-language": null,
+      "target-language": null,
+      "output": null,
+      "adapter-directory": null,
+      "adapter": "codex.py",
+      "context-file": null,
+      "context": null,
+      "batch-size": 20,
+      "context-units": 3,
+      "max-batch-characters": 24000,
+      "timeout": 300,
+      "backend-option": [],
+      "list-backend-options": false,
+      "resume": true,
+      "retry-failed": false,
+      "omit-good": false,
+      "existing-assessments": null,
+      "language-config": null,
+      "overwrite": null,
+      "verbose": false,
+      "pause-on-error": "auto"
+    },
     "diarize": {
       "input": null,
       "output": null,
@@ -53,6 +101,7 @@
       "pause-on-error": "auto"
     },
     "mux": {
+      "white-noise": 0.00001,
       "input": null,
       "audio": null,
       "with-text": null,
@@ -118,6 +167,7 @@
       "target-language": null,
       "device": "cuda",
       "batch-size": 4,
+      "translation-threads": 1,
       "resume": true,
       "backend-option": [],
       "list-backend-options": false,
@@ -143,6 +193,7 @@
       "stop-on-prep-error": true,
       "auto-speedup": false,
       "retry-speedup": false,
+      "speedup-max": 2.0,
       "audio-bitrate": null,
       "timing": "aligned",
       "max-segments": null,
@@ -224,8 +275,10 @@
       "output": null,
       "text-position-percent": null,
       "text-difference-percent": null,
-      "text-lookahead-frames": null,
-      "text-lookahead-seconds": null,
+      "text-harmonization-lookahead-frames": null,
+      "text-harmonization-lookahead-seconds": null,
+      "text-gap-fill-lookahead-frames": null,
+      "text-gap-fill-lookahead-seconds": null,
       "overwrite": null,
       "verbose": false,
       "pause-on-error": "auto"
@@ -245,8 +298,10 @@
       "harmonize-text": true,
       "text-position-percent": null,
       "text-difference-percent": null,
-      "text-lookahead-frames": null,
-      "text-lookahead-seconds": null,
+      "text-harmonization-lookahead-frames": null,
+      "text-harmonization-lookahead-seconds": null,
+      "text-gap-fill-lookahead-frames": null,
+      "text-gap-fill-lookahead-seconds": null,
       "merge-horizontal-overlap": "20px",
       "merge-vertical-overlap": "-5px",
       "merge-remove-hyphen": true,
@@ -262,6 +317,7 @@
       "minimum-frames": null,
       "position-threshold": null,
       "count-threshold": null,
+      "family-text-threshold": null,
       "ocr-output": null,
       "translation-output": null,
       "hide-text-for-review": false,
@@ -276,6 +332,8 @@
       "text-background-sampling": null,
       "ocr-save-review-frames": "all",
       "ocr-min-length": 3,
+      "ocr-include": "[a-zA-Z]",
+      "ocr-include-stage": "single",
       "ocr-rotation": "90,270",
       "ocr-auto-concat": true,
       "ocr-threads": 4,
@@ -286,6 +344,8 @@
       "translation-backend-option": [],
       "translation-device": "cuda",
       "batch-size": 4,
+      "translation-threads": 1,
+      "translate-rejected": false,
       "font": null,
       "glossary": null,
       "skip": [],
@@ -304,10 +364,12 @@
   },
   "transliteration_maps": [{"source":["de"],"target":["ru"],"map":{"Eu":"Ой","eu":"ой","äu":"ой","Ju":"Ю","ju":"ю","Ja":"Я","ja":"я","Jo":"Ё","jo":"ё","Tsch":"Ч","tsch":"ч","Scha":"Ша","scha":"ша","Schu":"Шу","schu":"шу","Schi":"Ши","schi":"ши","Scho":"Шо","scho":"шо","Sho":"Шо","sho":"шо","Sche":"Ше","sche":"ше","Sch":"Ш","sch":"ш","ß":"сс","ss":"сс","Ts":"Ц","ts":"ц","Qu":"Кв","qu":"кв","QU":"КВ","qU":"кВ","Q":"К","q":"к","Ch":"Х","ch":"х","C":"К","c":"к","H":"Х","h":"х","J":"Й","j":"й","Y":"Й","y":"й","A":"А","a":"а","K":"К","k":"к","M":"М","m":"м","O":"О","o":"о","T":"Т","t":"т","V":"В","v":"в","W":"В","w":"в","E":"Е","e":"е","N":"Н","n":"н","R":"Р","r":"р","S":"З","s":"з","U":"У","u":"у","B":"Б","b":"б","G":"Г","g":"г","D":"Д","d":"д","Z":"Ц","z":"ц","I":"И","i":"и","L":"Л","l":"л","P":"П","p":"п","F":"Ф","f":"ф","Ä":"Э","ä":"э","X":"Кс","x":"кс"}}],
   "text-harmonization": {
-    "position_percent": 1.5,
+    "position_percent": 3.0,
     "text_percent": 10.0,
-    "lookahead_frames": 3,
-    "lookahead_seconds": 3.0
+    "harmonization_lookahead_frames": 999999,
+    "harmonization_lookahead_seconds": 10.0,
+    "gap_fill_lookahead_frames": 999999,
+    "gap_fill_lookahead_seconds": 3.0
   },
   "number-harmonization": {
     "grouping-separators": ["'", "’", " ", "\u00a0", "\u202f"],
@@ -423,6 +485,107 @@
       }
     },
     "translate": {
+      "codex": {
+        "adapter": "video_audio_translator.backends.codex:CodexBackend",
+        "runtime": "adapter",
+        "dependencies": {},
+        "runtime_distributions": [],
+        "parameter_mappings": {},
+        "model": {
+          "external": true,
+          "repository": "codex",
+          "repository_template": "codex",
+          "directory": "models/codex",
+          "directory_template": "models/codex",
+          "revision": "cli",
+          "files": [],
+          "language_pairs": {},
+          "language_support": [
+            {
+              "source_languages": [
+                "de",
+                "en",
+                "fr",
+                "it",
+                "es",
+                "pt",
+                "ru",
+                "uk",
+                "pl",
+                "nl",
+                "cs",
+                "ja",
+                "zh"
+              ],
+              "target_languages": [
+                "de",
+                "en",
+                "fr",
+                "it",
+                "es",
+                "pt",
+                "ru",
+                "uk",
+                "pl",
+                "nl",
+                "cs",
+                "ja",
+                "zh"
+              ]
+            }
+          ]
+        },
+        "options": {
+          "model": {
+            "target": "translate",
+            "type": "str",
+            "default": "gpt-6-luna"
+          },
+          "effort": {
+            "target": "translate",
+            "type": "str",
+            "default": "low",
+            "choices": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          "executable": {
+            "target": "translate",
+            "type": "str",
+            "default": "codex"
+          },
+          "context": {
+            "target": "translate",
+            "type": "str",
+            "default": null
+          },
+          "text_kind": {
+            "target": "translate",
+            "type": "str",
+            "default": "speech",
+            "choices": [
+              "speech",
+              "visual"
+            ]
+          },
+          "max_input_tokens": {
+            "target": "translate",
+            "type": "int",
+            "default": 4096,
+            "minimum": 1
+          },
+          "timeout": {
+            "target": "translate",
+            "type": "int",
+            "default": 600,
+            "minimum": 1
+          }
+        }
+      },
       "marian": {
         "adapter": "video_audio_translator.backends.marian:MarianBackend",
         "runtime": "pytorch",
@@ -867,6 +1030,10 @@
     "default_models_by_language": {"ru": "silero-ru", "uk": "piper-uk"},
     "models": {
       "silero-ru": {
+        "dynamic_speed_increase": {
+          "fixed_factor": {"enabled": true, "value": 1.01},
+          "lookup_table": {"enabled": false, "value": {}}
+        },
         "backend": "silero",
         "repository": "snakers4/silero-models",
         "revision": "v5_6_ru",
@@ -940,6 +1107,38 @@
         "languages": {"uk": {"voice_ids": ["lada", "mykyta", "tetiana"], "default_voice_ids": ["mykyta"], "requires_spoken_numbers": true}}
       },
       "kokoro": {
+        "dynamic_speed_increase": {
+          "fixed_factor": {"enabled": false, "value": 1.05},
+          "lookup_table": {
+            "enabled": true,
+            "value": {
+              "1.00": 1.01,
+              "1.02": 1.03,
+              "1.04": 1.05,
+              "1.06": 1.04,
+              "1.08": 1.06,
+              "1.10": 1.06,
+              "1.12": 1.07,
+              "1.14": 1.07,
+              "1.16": 1.07,
+              "1.18": 1.07,
+              "1.20": 1.09,
+              "1.22": 1.1,
+              "1.24": 1.1,
+              "1.26": 1.11,
+              "1.28": 1.1,
+              "1.30": 1.12,
+              "1.32": 1.1,
+              "1.34": 0.97,
+              "1.36": 0.97,
+              "1.38": 0.95,
+              "1.40": 0.96,
+              "1.42": 0.97,
+              "1.44": 0.98,
+              "1.46": 1
+            }
+          }
+        },
         "backend": "kokoro-onnx",
         "repository": "hexgrad/Kokoro-82M",
         "revision": "model-files-v1.1",
@@ -1076,7 +1275,8 @@
     "similar_frame_minimum_frames": 60,
     "similar_frame_parent_position": 2,
     "similar_frame_position_percent": 3.0,
-    "similar_frame_count_percent": 20.0
+    "similar_frame_count_percent": 20.0,
+    "similar_frame_text_percent": 10.0
   },
   "dictionary-review": {
     "enabled": true,

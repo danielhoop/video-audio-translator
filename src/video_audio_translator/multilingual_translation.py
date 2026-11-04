@@ -1,5 +1,7 @@
 """Translate tagged source languages one model at a time, retaining source order."""
 
+from .parallel_translation import validate_threads, translate_blocks, remove_block_journals, remove_translation_journals
+
 import argparse
 import gc
 import hashlib
@@ -19,7 +21,7 @@ from .checkpoints import TranslationCheckpoint, file_identity
 from .dependencies import ensure_dependencies
 from .models import ensure_model, model_config, normalize_language
 from .options import parse_options
-from .output import check_outputs, output_paths, write_outputs
+from .output import check_outputs, output_paths, write_outputs, output_in_directory
 from .gpu_errors import gpu_call
 from .translation import default_output, translation_units
 
@@ -32,7 +34,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
     cleanup = TranslationCleanup.from_config(args.config_path)
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be greater than zero.")
-    paths = output_paths((args.output or default_output(input_path, fallback, target, document.get("source"))).expanduser().resolve())
+    paths = output_paths((output_in_directory(args.output, default_output(input_path, fallback, target, document.get("source")))).expanduser().resolve())
     def selected_language(segment):
         return normalize_language(segment.get("language", fallback))
     languages = list(dict.fromkeys(selected_language(segment) for segment in document["segments"]
@@ -62,6 +64,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
     if setups:
         for setup in setups.values():
             ensure_dependencies(setup)
+    block_journals = []
     started = time.monotonic()
     source_order = {segment["id"]: index for index, segment in enumerate(document["segments"])}
     ordered_runs = [(language, list(run)) for language, run in
@@ -95,6 +98,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
         options = parse_options(args.backend_option, adapter.options)
         model_runtime = {name: version(name) for name in adapter.runtime_distributions}
         runtime.update(model_runtime)
+        threads = validate_threads(args, adapter.name)
         backend = None
         checkpoint = None
         try:
@@ -102,6 +106,8 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                   file=sys.stderr, flush=True)
             backend = gpu_call(args, adapter, setup.model_path, options,
                               target_prefix=setup.resolved_model.get("target_prefix", ""), device=args.device)
+            if hasattr(backend, "set_document"):
+                backend.set_document(document)
             # Build units within contiguous language runs, not filtered disjoint text.
             units = []
             for run in runs:
@@ -115,8 +121,9 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
             signature = {
                 "task": "translate_multilingual", "application_version": __version__, "backend": adapter.name,
                 "backend_configuration": adapter.configuration,
+                "terminology": getattr(backend, "terminology", ()),
                 "input": file_identity(input_path), "input_sha256": input_hash,
-                "model": [file_identity(path) for path in sorted(setup.model_path.iterdir())
+                "model": [file_identity(path) for path in (sorted(setup.model_path.iterdir()) if setup.model_path.is_dir() else [])
                           if path.is_file() and path.suffix.lower() in (".json", ".spm", ".bin", ".safetensors")],
                 "repository": setup.resolved_model.get("repository"), "revision": setup.resolved_model.get("revision"),
                 "source_language": language, "target_language": target,
@@ -137,16 +144,27 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
             if resumed == len(units):
                 print(format_progress(100, time.monotonic()-pair_started, f"Translation {language} -> {target}",
                                       f"{resumed}/{len(units)} units | cached"), file=sys.stderr, flush=True)
+            parallel_values = None
+            if threads > 1:
+                parallel_values, journals = translate_blocks(backend, units, threads=threads,
+                    batch_size=args.batch_size, checkpoint_path=checkpoint_path, signature=signature,
+                    resume=args.resume, start=resumed, progress_started=pair_started,
+                    progress_label=f"Translation {language} -> {target}")
+                block_journals.extend(journals)
             for offset in range(resumed, len(units), args.batch_size):
                 batch = units[offset:offset + args.batch_size]
-                texts = gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch])
+                if hasattr(backend, 'set_translation_contexts'):
+                    backend.set_translation_contexts([{'before': units[offset-1]['source_text']
+                                                       if offset and units[offset-1]['end'] <= batch[0]['start'] else ''}])
+                texts = ([parallel_values[offset+i] for i in range(len(batch))] if parallel_values is not None else
+                     gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch]))
                 if len(texts) != len(batch):
                     raise ValueError("Translation backend returned the wrong number of results.")
                 checkpoint.add_batch([{"id": f"translation-{offset + index + 1:06d}", **unit,
                                        "text": text, "words": []}
                                       for index, (unit, text) in enumerate(zip(batch, texts))])
                 percent = len(checkpoint.segments) * 100 // len(units)
-                if percent > last_percent:
+                if parallel_values is None and percent > last_percent:
                     print(format_progress(len(checkpoint.segments)*100/len(units), time.monotonic()-pair_started, f"Translation {language} -> {target}",
                                           f"{len(checkpoint.segments)}/{len(units)} units",
                                           initial_percent=resumed*100/max(1,len(units))), file=sys.stderr, flush=True)
@@ -175,7 +193,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                     import torch
 
                     torch.cuda.empty_cache()
-    translated = cleanup.segments(translated)
+    translated = cleanup.segments(translated, args.target_language)
     translated.sort(key=lambda segment: (segment["start"], segment["source_order"]))
     for index, segment in enumerate(translated, 1):
         segment["id"] = f"translation-{index:06d}"
@@ -189,7 +207,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                        "task": "translate", "backends": sorted({item["backend"] for item in model_reports}), "device": args.device,
                        "multilingual_source": True, "application_version": __version__,
                        "input_transcript": str(input_path), "models": model_reports, "runtime": runtime,
-                       "resumed_units": resumed_units, "batch_size": args.batch_size,
+                       "resumed_units": resumed_units, "translation_threads": getattr(args, "translation_threads", 1), "batch_size": args.batch_size,
                        "elapsed_seconds": round(time.monotonic() - started, 3)},
         "segments": translated, "text": " ".join(segment["text"] for segment in translated),
     }
@@ -198,11 +216,8 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
     except BaseException:
         print("Translation checkpoints retained because final publication failed.", file=sys.stderr, flush=True)
         raise
-    for checkpoint in checkpoints:
-        try:
-            checkpoint.path.unlink()
-        except OSError as error:
-            warn('CHECKPOINT_CLEANUP_FAILED', f"Output saved, but checkpoint cleanup failed: {error}")
+    remove_translation_journals([checkpoint.path for checkpoint in checkpoints])
+    remove_block_journals(block_journals)
     args.result_json = paths[0]
     print(f"Wrote {len(translated)} translated units:\n{paths[0]}\n{paths[1]}")
     return 0

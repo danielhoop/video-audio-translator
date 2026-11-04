@@ -7,8 +7,9 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from statistics import median
 
-DEFAULTS = {"position_percent": 1.5, "text_percent": 10.0,
-            "lookahead_frames": 3, "lookahead_seconds": 3.0}
+DEFAULTS = {"position_percent": 3.0, "text_percent": 10.0,
+            "harmonization_lookahead_frames": 999999, "harmonization_lookahead_seconds": 10.0,
+            "gap_fill_lookahead_frames": 999999, "gap_fill_lookahead_seconds": 3.0}
 
 
 def validate_settings(settings):
@@ -22,8 +23,9 @@ def validate_settings(settings):
             raise ValueError(f"text-harmonization.{key} must be between 0 and 100.")
         if key.startswith("lookahead") and value <= 0:
             raise ValueError(f"text-harmonization.{key} must be positive.")
-    if type(result["lookahead_frames"]) is not int:
-        raise ValueError("text-harmonization.lookahead_frames must be an integer.")
+    for key in ("harmonization_lookahead_frames", "gap_fill_lookahead_frames"):
+        if type(result[key]) is not int:
+            raise ValueError(f"text-harmonization.{key} must be an integer.")
     return result
 
 
@@ -40,13 +42,14 @@ def settings_for(args=None, config=None, document=None):
 
 def add_arguments(parser):
     parser.add_argument("--text-position-percent", type=float,
-                        help="Maximum average corner-coordinate difference as percent of frame dimensions (default 1.5).")
+                        help="Maximum average corner-coordinate difference as percent of frame dimensions (default 3).")
     parser.add_argument("--text-difference-percent", dest="text_text_percent", type=float, metavar="PERCENT",
                         help="Maximum normalized Levenshtein text difference percent (default 10).")
-    parser.add_argument("--text-lookahead-frames", type=int,
-                        help="Maximum distance in sampled frames between detections (default 3).")
-    parser.add_argument("--text-lookahead-seconds", type=float,
-                        help="Maximum seconds between detections; both lookahead limits apply (default 3).")
+    for mode in ("harmonization", "gap-fill"):
+        parser.add_argument(f"--text-{mode}-lookahead-frames", type=int,
+                            help=f"Maximum sampled-frame distance for {mode} (default 999999).")
+        parser.add_argument(f"--text-{mode}-lookahead-seconds", type=float,
+                            help=f"Maximum elapsed seconds for {mode} (default {10 if mode == 'harmonization' else 3}; 0.01 seconds added for rounding).")
 
 
 def normalized(text):
@@ -77,10 +80,12 @@ def text_difference(left, right):
 def eligible(track):
     automatic = track.get("automatic_merge") and all(entry.get("action") == "merge-elements"
         for entry in track.get("review_history", []))
+    automatic_partition = (isinstance(track.get("merge_timing_source"), str)
+                           and not track.get("merged_from") and not track.get("review_history"))
     return (track.get("enabled", True) and not any(track.get(key) for key in (
         "reviewed", "done", "review_status", "manual_created",
         "merge_hidden", "copy_backup", "hidden_spans", "harmonization", "harmonized_into", "geometry_stabilization"))
-        and (automatic or not (track.get("merged_from") or track.get("review_history") or "display_spans" in track))
+        and (automatic or automatic_partition or not (track.get("merged_from") or track.get("review_history") or "display_spans" in track))
         and ("display_spans" not in track or track["display_spans"] == [{"start": track["start"], "end": track["end"]}])
         and not track.get("_translation_request"))
 
@@ -193,14 +198,15 @@ def harmonize_document(document, *, recalculate=False, **parameters):
         end = root["end"]
         while True:
             possible = []
-            for other in by_first[bisect_right(first_times, last):bisect_right(first_times, last + settings["lookahead_seconds"])]:
+            for other in by_first[bisect_right(first_times, last):bisect_right(
+                    first_times, last + settings["harmonization_lookahead_seconds"] + 0.01)]:
                 if other["id"] in used or other["id"] in member_ids:
                     continue
                 first = min(o["timestamp"] for o in observations(other))
                 delta = first - last
-                if delta <= 0 or delta > settings["lookahead_seconds"]:
+                if delta <= 0 or delta > settings["harmonization_lookahead_seconds"] + 0.01:
                     continue
-                if samples and bisect_left(samples, first) - bisect_right(samples, last) + 1 > settings["lookahead_frames"]:
+                if samples and bisect_left(samples, first) - bisect_right(samples, last) + 1 > settings["harmonization_lookahead_frames"]:
                     continue
                 # Concurrent labels are separate elements, even with similar spelling.
                 if other["start"] < end - 0.001 or any(last < cut <= first for cut in cuts):
@@ -253,14 +259,26 @@ def harmonize_document(document, *, recalculate=False, **parameters):
         gaps = [(a["end"], b["start"]) for a, b in zip(members, members[1:]) if a["end"] < b["start"]]
         conflicts = []
         original_states = {member["id"]: state(member) for member in members}
-        gap_tracks = {track["id"]: track for left, right in gaps for track in overlapping(left, right)}
+        gap_tracks = {track["id"]: track for track in overlapping(*span)}
         for other in gap_tracks.values():
-            if (other["id"] in member_ids or other["id"] in used or not eligible(other)
-                    or position(root["bbox"], other["bbox"]) > settings["position_percent"]):
+            if other["id"] in member_ids or other["id"] in used or not eligible(other):
                 continue
-            if root.get("language", working.get("source_language")) != other.get("language", working.get("source_language")):
+            if (root.get("language", working.get("source_language")) != other.get("language", working.get("source_language"))
+                    or root.get("rotation", 0) != other.get("rotation", 0)):
                 continue
-            removed = [(max(left, other["start"]), min(right, other["end"])) for left, right in gaps
+            other_box = other["bbox"]
+            area = max(0, other_box[2] - other_box[0]) * max(0, other_box[3] - other_box[1])
+            # Check the enclosing detection near this fragment, before median
+            # stabilization slightly shrinks the root's final rectangle.
+            enclosing = min(evidence, key=lambda item: abs(item["timestamp"] - other["start"])).get("bbox", box)
+            root_area = max(0, enclosing[2] - enclosing[0]) * max(0, enclosing[3] - enclosing[1])
+            intersection = (max(0, min(enclosing[2], other_box[2]) - max(enclosing[0], other_box[0])) *
+                            max(0, min(enclosing[3], other_box[3]) - max(enclosing[1], other_box[1])))
+            contained = 0 < area < root_area and intersection / area > 0.95
+            if not contained and position(root["bbox"], other_box) > settings["position_percent"]:
+                continue
+            windows = [span] if contained else gaps
+            removed = [(max(left, other["start"]), min(right, other["end"])) for left, right in windows
                        if left < other["end"] and other["start"] < right]
             if not removed or digit_sequences(root["text"]) != digit_sequences(other["text"]):
                 continue
@@ -269,7 +287,8 @@ def harmonize_document(document, *, recalculate=False, **parameters):
             other["display_spans"] = stored_spans(remaining)
             other["enabled"] = bool(remaining)
             other["harmonized_into"] = root["id"]
-            conflicts.append({"id": other["id"], "disabled_spans": stored_spans(removed), "reason": "intervening-conflict"})
+            conflicts.append({"id": other["id"], "disabled_spans": stored_spans(removed),
+                              "reason": "contained-ocr-region" if contained else "intervening-conflict"})
             suppressed.append(other["id"])
             used.add(other["id"])
         for member in members[1:]:
@@ -285,6 +304,28 @@ def harmonize_document(document, *, recalculate=False, **parameters):
                  "conflicts": conflicts, "bridged_spans": stored_spans(gaps), "observation_count": len(evidence),
                  "original_states": original_states,
                  "applied_states": {identifier: state(track) for identifier, track in changed_tracks.items()}}
+        inserted = []
+        frame_timestamps = sorted({frame["timestamp"] for frame in working.get("frame_ocr", {}).get("frames", [])})
+        for left, right in zip(members, members[1:]):
+            left_time = max(o["timestamp"] for o in observations(left))
+            right_time = min(o["timestamp"] for o in observations(right))
+            if right_time <= left_time:
+                continue
+            between = [timestamp for timestamp in frame_timestamps if left_time < timestamp < right_time]
+            frame_gap = bisect_left(frame_timestamps, right_time) - bisect_right(frame_timestamps, left_time) + 1
+            if (frame_gap > settings["gap_fill_lookahead_frames"] or
+                    right_time - left_time > settings["gap_fill_lookahead_seconds"] + 0.01):
+                continue
+            existing_times = {o["timestamp"] for member in (left, right) for o in observations(member)}
+            for timestamp in between:
+                if timestamp in existing_times:
+                    continue
+                inserted.append({"timestamp": timestamp, "bbox": box, "raw_text": root["text"], "inserted": True})
+        if inserted:
+            root["inserted_observations"] = sorted(
+                [*root.get("inserted_observations", []), *inserted], key=lambda item: item["timestamp"])
+            group["inserted_observation_timestamps"] = [item["timestamp"] for item in inserted]
+            group["applied_states"][root["id"]] = state(root)
         root["harmonization"] = copy.deepcopy({key: value for key, value in group.items()
                                                if key not in ("original_states", "applied_states")})
         groups.append(group)
@@ -311,9 +352,9 @@ def family_frames(document, frames):
         identifiers, boxes = [], []
         for identifier, box in zip(frame["track_ids"], frame["rectangles"]):
             track = tracks[identifier]
+            if not track.get("enabled", True) or not active_at(track, frame["timestamp"]):
+                continue
             if track.get("harmonized_into") or track.get("harmonization") or track.get("geometry_stabilization"):
-                if not track.get("enabled", True) or not active_at(track, frame["timestamp"]):
-                    continue
                 box = track["bbox"]
             identifiers.append(identifier)
             boxes.append(box)
@@ -328,6 +369,7 @@ def prepare_harmonization(document, settings, config):
 
 def rebuild_families(document, config):
     from .visual_frame_similarity import group_similar_frames
+    from .visual_regroup_ui import regroup_defaults
     from .visual_text import settings_from_config
     from .video_translation import validate_visual
     defaults = settings_from_config(config)
@@ -336,7 +378,8 @@ def rebuild_families(document, config):
         minimum_frames=defaults["similar_frame_minimum_frames"],
         parent_position=defaults["similar_frame_parent_position"],
         position_percent=defaults["similar_frame_position_percent"],
-        count_percent=defaults["similar_frame_count_percent"])
+        count_percent=defaults["similar_frame_count_percent"],
+        text_percent=regroup_defaults(document, config)["text_percent"])
     return validate_visual(updated)
 
 

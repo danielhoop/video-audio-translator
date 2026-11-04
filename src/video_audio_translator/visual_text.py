@@ -4,6 +4,33 @@ import math
 import re
 import unicodedata
 
+DEFAULT_OCR_INCLUDE = "[a-zA-Z]"
+
+
+def ocr_include_pattern(value):
+    """An optional search pattern that OCR text must match to be included."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("--ocr-include must be a regular expression or null.")
+    try:
+        return re.compile(value)
+    except re.error as error:
+        raise ValueError(f"Invalid --ocr-include regular expression: {error}") from error
+
+
+def ocr_include_argument(value):
+    if value is False or value is None or (isinstance(value, str) and value.strip().lower() in ("", "false")):
+        return None
+    ocr_include_pattern(value)
+    return value
+
+
+def ocr_include_stage(value):
+    if value not in ("single", "merged"):
+        raise ValueError("--ocr-include-stage must be single or merged.")
+    return value
+
 
 DEFAULTS = {
     "secondary_language_min_margin": 0.8, "secondary_language_min_coverage": 0.7,
@@ -22,7 +49,7 @@ DEFAULTS = {
     "retry_ocr_scale": 2.0, "max_ocr_retries_per_sample": 3, "max_geometry_drift": 2.0,
     "similar_frame_lookahead_seconds": 60.0, "similar_frame_minimum_frames": 60,
     "similar_frame_parent_position": 2, "similar_frame_position_percent": 3.0,
-    "similar_frame_count_percent": 20.0,
+    "similar_frame_count_percent": 20.0, "similar_frame_text_percent": 10.0,
     "family_builder": "dynamic",
     "text_background_sampling": "grouped",
     "text_motion_distance_percent": 3.0,
@@ -69,6 +96,7 @@ def settings_from_config(config, *, ocr_review_confidence=None):
     distance_percent(settings["text_motion_distance_percent"])
     distance_percent(settings["text_motion_max_position_percent"])
     if (settings["similar_frame_position_percent"] > 100 or settings["similar_frame_count_percent"] > 100
+            or settings["similar_frame_text_percent"] > 100
             or settings["similar_frame_minimum_frames"] != int(settings["similar_frame_minimum_frames"])
             or settings["similar_frame_parent_position"] != int(settings["similar_frame_parent_position"])):
         raise ValueError("Similar-frame thresholds must be percentages <=100; frame and parent positions must be integers.")

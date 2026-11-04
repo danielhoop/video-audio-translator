@@ -14,7 +14,8 @@ class ReviewSaveQueue:
         from .visual_review_translation import ReviewTranslations
         self.translations = ReviewTranslations(config_path, auto_install)
         from .visual_manual import ManualOCR
-        self.manual_ocr = ManualOCR(config_path)
+        self.manual_ocr = ManualOCR(config_path, review_directory=session.review_directory,
+                                    original_frames=session.original_frames)
         from .visual_review_serialization import ReviewTimestampCache
         self.timestamp_cache = ReviewTimestampCache()
         self.events = queue.Queue()

@@ -2,6 +2,9 @@
 
 
 COMMAND_TITLES = {
+    "dictionary": "Manage translation dictionaries and prevent speech synthesis problems with names and numbers.",
+    "assess-translation": "Assess translation meaning and terminology with an LLM",
+    "review-translation": "Review translated speech and model suggestions",
     "mirror-config": "Mirror settings between JSON files",
     "run": "Create a translated video or audio file",
     "transcribe": "Transcribe spoken audio to text and subtitles",
@@ -22,6 +25,17 @@ COMMAND_TITLES = {
 
 
 COMMAND_HELP = {
+    "dictionary": ("Manage translation dictionaries and cleanup rules, and prevent speech synthesis problems. Find Latin names and numbers in translated Russian/Ukrainian speech text, review pronunciation "
+                              "and transliteration, and prepare the movie language config before synthesis. Its sentence "
+                              "editor supports contextual checking; use review-translation for LLM quality findings and term approvals."),
+    "assess-translation": ("Compare source and translated speech or visual JSON. Source JSON is optional when source text/history "
+                           "is embedded. Batches are sent to the selected LLM adapter. Save corrected full-phrase suggestions and "
+                           "movie terminology; automatic terms remain usable until reviewed. Omit good hides good annotations, "
+                           "preserving the actual transcript. Use review-translation afterward for speech."),
+    "review-translation": ("Open translated speech JSON and filter model findings by quality or review status. "
+                           "Edit each timed phrase, use a full correction, or keep the original. Approve/edit/reject term "
+                           "suggestions independently. Save publishes JSON, optional SRT and approved movie terminology, "
+                           "with backups and protection against external edits. No inference is needed."),
     "mirror-config": ("Copy matching configuration settings from Input into an existing Output JSON. "
                       "Use config.json as Output to make the settings defaults for later commands, or another "
                       "visual JSON to share review and merging settings. Text, translations and frame contents are preserved."),

@@ -59,11 +59,28 @@ class HarmonizationTests(unittest.TestCase):
         self.assertEqual(set(group["disabled_element_ids"]), {"t-1", "t-2"})
         self.assertEqual(group["conflicts"][0]["disabled_spans"], [{"start": 1, "end": 2}])
 
-    def test_both_lookahead_limits_are_hard_bounds(self):
+    def test_time_threshold_has_rounding_tolerance_and_no_sample_count_limit(self):
+        data = document([(0, "Label", 0), (3.009, "Label", 0)])
+        self.assertIn("harmonization", harmonize_document(data, harmonization_lookahead_seconds=3)["tracks"][0])
+        data = document([(0, "Label", 0), (3.011, "Label", 0)])
+        self.assertNotIn("harmonization", harmonize_document(data, harmonization_lookahead_seconds=3)["tracks"][0])
+        data = document([(0, "Label", 0), (0.5, "Label", 0)])
+        data["tracks"][1]["start"] = 1.01
+        data["frame_ocr"]["frames"] = [{"timestamp": i * 0.005} for i in range(100)]
+        self.assertIn("harmonization", harmonize_document(data)["tracks"][0])
+
+    def test_gap_fill_adds_inferred_observations_to_each_intervening_sample(self):
         data = document([(0, "Label", 0), (3, "Label", 0)])
-        for kwargs in ({"lookahead_frames": 2}, {"lookahead_seconds": 2.9}):
-            self.assertNotIn("harmonization", harmonize_document(data, **kwargs)["tracks"][0])
-        self.assertEqual(harmonize_document(data)["tracks"][0]["end"], 4)
+        result = harmonize_document(data, harmonization_lookahead_seconds=3,
+                                    gap_fill_lookahead_seconds=3)
+        inserted = result["tracks"][0]["inserted_observations"]
+        self.assertEqual([item["timestamp"] for item in inserted], [1, 2])
+        self.assertTrue(all(item["inserted"] for item in inserted))
+        self.assertEqual(result["frame_ocr"], data["frame_ocr"])
+        from video_audio_translator.visual_review import frame_index
+        indexed = {frame["timestamp"]: frame["track_ids"] for frame in frame_index(result)}
+        self.assertIn("t-0", indexed[1])
+        self.assertIn("t-0", indexed[2])
 
     def test_digits_and_known_scene_cuts_do_not_merge(self):
         data = document([(0, "Temperature 20 C", 0), (1, "Temperature 80 C", 0)])
@@ -252,8 +269,8 @@ class HarmonizationTests(unittest.TestCase):
             self.assertEqual(groups(result), groups(first))
 
     def test_validates_thresholds_without_dependencies(self):
-        for kwargs in ({"position_percent": -1}, {"text_percent": 101}, {"lookahead_seconds": float("nan")},
-                       {"lookahead_frames": 1.5}, {"lookahead_frames": True}, {"unknown": 1}):
+        for kwargs in ({"position_percent": -1}, {"text_percent": 101}, {"harmonization_lookahead_seconds": float("nan")},
+                       {"unknown": 1}):
             with self.assertRaises(ValueError):
                 harmonize_document(document([(0, "Label", 0)]), **kwargs)
 

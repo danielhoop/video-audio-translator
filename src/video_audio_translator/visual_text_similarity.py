@@ -31,7 +31,9 @@ def similar_text_tracks(source_id, tracks, image_size, settings, field="raw_text
     tracks = [track for track in tracks if not track.get("copy_backup", False) and not track.get("merge_hidden", False)]
     if field not in ("text","raw_text","translated_text","final_text"):
         raise ValueError("Choose source text, translation or final text for similarity.")
-    settings = validate_similarity_settings(dict(settings,count_percent=0))
+    # Individual text candidates are independent, not consecutive video frames.
+    # A dynamic frame-family default must not stop at an unrelated text track.
+    settings = validate_similarity_settings(dict(settings,count_percent=0, family_builder="static"))
     frames = []
     for track in tracks:
         text = comparison_text(track, field)

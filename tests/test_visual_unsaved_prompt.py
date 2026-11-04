@@ -80,7 +80,7 @@ class UnsavedPromptTests(unittest.TestCase):
         with patch("tkinter.messagebox.askyesnocancel", return_value=True), \
                 patch.object(self.owner, "after_pending_saves") as wait:
             self.owner.close()
-        wait.assert_called_once_with(self.owner._finish_close)
+        wait.assert_called_once_with(self.owner._save_workspace_and_close)
         self.assertEqual(self.owner.session.track("text-1")["text"], "Alpha corrected")
 
     def test_save_first_prompt_keeps_translation_choice_separate(self):

@@ -855,6 +855,7 @@ class MediaTests(unittest.TestCase):
         doc["tracks"].append(copy.deepcopy(doc["tracks"][0]))
         doc["tracks"][1]["id"] = "text-2"
         class Translator:
+            name = "fake"
             configuration, dependencies = {}, {}
             options = {}
             calls = []
@@ -963,7 +964,9 @@ class MediaTests(unittest.TestCase):
         self.args.ocr_output = original
         self.args.hide_text_for_review = True
         self.args.translation_output = self.root/"new.fr.json"
+        self.args.translate_rejected = True  # This test explicitly retranslates the rejected source too.
         class Translator:
+            name = "fake"
             configuration, dependencies, options = {}, {}, {}
             calls = []
             def __init__(self, *args, **kwargs):
@@ -1017,6 +1020,7 @@ class MediaTests(unittest.TestCase):
         model_path.mkdir()
 
         class Translator:
+            name = "fake"
             configuration, dependencies, options = {}, {}, {}
             calls = 0
             def __init__(self, *args, **kwargs):
@@ -1254,10 +1258,44 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(restored["enabled"] and restored["reviewed"])
             self.assertEqual(restored["review_status"],"accepted")
             self.args.ocr_min_length = 0
+            self.args.ocr_include = None  # This test isolates minimum-length filtering.
             doc = analyze_video(self.args,self.media,path,model,self.root,DEFAULTS,{})
             self.assertEqual(OCR.calls,calls)
             self.assertEqual(len(doc["tracks"]),3)
             self.assertTrue(all(t["enabled"] for t in doc["tracks"]))
+
+    def test_include_regex_stage_is_saved_and_can_test_after_merging(self):
+        from video_audio_translator.visual_merge_cli import auto_merge_document
+        self.create_media(audio_tracks=0)
+        self.args.ocr_min_length = 0
+        self.args.merge_horizontal_overlap = "1px"
+        class OCR:
+            options, dependencies, configuration = {}, {}, {}
+            def __init__(self, *args): pass
+            @staticmethod
+            def validate_model(path): pass
+            @staticmethod
+            def recognize(image):
+                return [{"text": "10000", "confidence": .99, "polygon": [[10, 10], [90, 10], [90, 30], [10, 30]]},
+                        {"text": "Sonne", "confidence": .99, "polygon": [[85, 10], [165, 10], [165, 30], [85, 30]]}]
+        model = {"backend": "fake", "directory": str(self.root), "files": []}
+        path = self.root / "include.json"
+        with patch("video_audio_translator.video_translation.backend_class", return_value=OCR), \
+             patch("video_audio_translator.video_translation.ensure_model"):
+            single = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, {})
+            self.assertEqual(single["processing"]["ocr_include"], "[a-zA-Z]")
+            self.assertEqual(single["processing"]["ocr_include_stage"], "single")
+            self.assertFalse(next(track for track in single["tracks"] if track["text"] == "10000")["enabled"])
+            self.args.ocr_include_stage = "merged"
+            merged = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, {})
+            self.assertTrue(all(track["enabled"] for track in merged["tracks"]))
+            merged = auto_merge_document(merged, self.args)
+            final = [track for track in merged["tracks"] if track.get("enabled") and not track.get("merge_hidden")]
+            self.assertTrue(any("Sonne" in track["text"] and "10000" in track["text"] for track in final))
+            self.args.ocr_include = None
+            disabled = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, {})
+            self.assertIsNone(disabled["processing"]["ocr_include"])
+            self.assertTrue(all(track["enabled"] for track in disabled["tracks"]))
 
     def test_target_language_blocks_pass_without_loading_translation_model(self):
         self.create_media(audio_tracks=0)
@@ -1282,6 +1320,7 @@ class MediaTests(unittest.TestCase):
         english.update(id="english",text="The Sun",language="en")
         doc["tracks"].append(english)
         class Translator:
+            name = "fake"
             configuration,dependencies,options = {},{},{}
             calls = []
             @classmethod

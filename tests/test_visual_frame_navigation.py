@@ -18,9 +18,9 @@ class FrameNavigationTests(unittest.TestCase):
         browser.refresh()
         browser.tree.selection_set('sample-000001.jpg')
         browser.tree.focus('sample-000001.jpg')
-        index = browser.frame_menu.index('Release all children')
-        self.assertEqual(browser.frame_menu.entrycget(index + 1, 'label'), 'Jump to parent')
-        browser.frame_menu.invoke(index + 1)
+        index = browser.frame_menu.index('Jump to parent')
+        self.assertEqual(browser.frame_menu.entrycget(index, 'label'), 'Jump to parent')
+        browser.frame_menu.invoke(index)
         self.assertEqual(browser.tree.focus(), 'sample-000002.jpg')
         self.assertEqual(browser.tree.selection(), ('sample-000002.jpg',))
         self.assertEqual(browser.search.get(), 'sample-')
@@ -28,11 +28,71 @@ class FrameNavigationTests(unittest.TestCase):
         browser.refresh()
         self.assertFalse(browser.tree.exists('sample-000002.jpg'))
         self.assertEqual(browser.tree.focus(), 'sample-000001.jpg')
-        browser.frame_menu.invoke(index + 1)
+        browser.frame_menu.invoke(index)
         self.assertEqual(browser.search.get(), '')
         self.assertEqual(browser.tree.focus(), 'sample-000002.jpg')
         self.assertEqual(browser.tree.selection(), ('sample-000002.jpg',))
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_selected_frames_label_reopens_browser_and_selects_filtered_frames(self):
+        names = ("sample-000001.jpg", "sample-000002.jpg")
+        self.owner.set_selected_frames_filter(names)
+        self.owner.open_selected_frames()
+        self.root.update()
+        browser = self.owner._frame_browser
+        self.assertEqual(set(browser.tree.selection()), set(names))
+        self.assertEqual(browser.tree.focus(), names[0])
+        browser.close()
+        self.owner.open_selected_frames()
+        self.root.update()
+        browser = self.owner._frame_browser
+        self.assertEqual(set(browser.tree.selection()), set(names))
+        self.assertEqual(browser.tree.focus(), names[0])
+
+    def test_workspace_round_trip_restores_filters_windows_and_selections(self):
+        from unittest.mock import patch
+        from video_audio_translator.visual_review_workspace import save, restore
+        self.owner.set_selected_frames_filter(["sample-000001.jpg", "sample-000002.jpg"])
+        self.owner.open_selected_frames()
+        browser = self.owner._frame_browser
+        browser.search.set("sample-")
+        browser.refresh()
+        self.owner.tree.selection_set(["text-000001", "text-000002"])
+        self.owner.tree.focus("text-000002")
+        with patch.object(self.owner.session, "_commit") as commit:
+            save(self.owner)
+            commit.assert_called_once()
+        state = self.owner.session.document["processing"]["visual_review"]["workspace"]
+        self.assertTrue(state["frames"]["open"])
+        browser.close()
+        self.owner._frame_browser = None
+        self.owner.clear_selected_frames_filter()
+        self.owner.tree.selection_set([])
+        self.owner.install_session(self.owner.session)
+        self.root.update()
+        self.assertEqual(set(self.owner.tree.selection()), {"text-000001", "text-000002"})
+        self.assertEqual(self.owner.tree.focus(), "text-000002")
+        browser = self.owner._frame_browser
+        self.assertTrue(browser.window.winfo_exists())
+        self.assertEqual(browser.search.get(), "sample-")
+        self.assertEqual(set(browser.tree.selection()), {"sample-000001.jpg", "sample-000002.jpg"})
+        self.assertEqual(self.owner.selected_frames_filter, frozenset(["sample-000001.jpg", "sample-000002.jpg"]))
+
+    def test_workspace_keeps_closed_frames_closed_and_ignores_missing_ids(self):
+        from video_audio_translator.visual_review_workspace import capture, restore
+        self.owner.filter_var.set("All")
+        self.owner.search.set("source")
+        self.owner.confidence_threshold.set("25")
+        state = capture(self.owner)
+        state["text"]["selected"] = ["deleted-element"]
+        state["text"]["focused"] = "deleted-element"
+        self.owner.search.set("")
+        restore(self.owner, state)
+        self.assertEqual(self.owner.search.get(), "source")
+        self.assertEqual(self.owner.confidence_threshold.get(), "25")
+        self.assertEqual(self.owner.filter_var.get(), "All")
+        self.assertEqual(self.owner.tree.selection(), ())
+        self.assertIsNone(self.owner._frame_browser)
 
     def setUp(self):
         import tkinter as tk

@@ -19,6 +19,9 @@ class BackupCleanupTests(unittest.TestCase):
                 path.write_text("{}", encoding="utf-8")
             window = ReviewWindow.__new__(ReviewWindow)
             window.root = Mock()
+            window.session = None
+            window._search_refresh_job = None
+            window._retranslation_executor = Mock()
             window._review_backup_paths = paths
             window.discard_allowed = Mock(return_value=False)
             window.close()
@@ -99,7 +102,8 @@ class ReviewTests(unittest.TestCase):
             window.show_current()
             with patch.object(window,"refresh_list",wraps=window.refresh_list) as full, \
                     patch.object(window.tree,"insert",wraps=window.tree.insert) as insert:
-                window.accept()
+                with patch("tkinter.messagebox.askyesno", return_value=False):
+                    window.accept()
                 self.assertEqual(window.tree.get_children(),(second,))
                 self.assertEqual(window.identifier,second)
                 self.assertEqual(window._unresolved_ids,{second})
@@ -144,7 +148,7 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(window.tree.get_children(),())
                 full.assert_not_called()
             # New evidence for an unresolved track still requires normal filtering.
-            window.session.track("text-000001").update(reviewed=False,review_reasons=["low-confidence"])
+            window.session.track("text-000001").update(reviewed=False,done=False,review_reasons=["low-confidence"])
             with patch.object(window,"refresh_list",wraps=window.refresh_list) as full:
                 window.refresh_after_decision(["text-000001"])
                 full.assert_called_once()
@@ -210,9 +214,12 @@ class ReviewTests(unittest.TestCase):
         owner.root = Mock()
         owner.session = ReviewSession(self.path)
         owner.identifier = "text-000001"
+        owner.selected_frame_name = lambda identifier: owner.session.track(identifier)["review_image"]
         owner.discard_allowed = Mock(return_value=True)
         owner.show_current = Mock()
         owner.refresh_list = Mock()
+        owner.filter_var = Mock()
+        owner.filter_var.get.return_value = "All"
         owner.search = Mock()
         owner.search.get.return_value = ""
         owner.tree = Mock()
@@ -222,13 +229,13 @@ class ReviewTests(unittest.TestCase):
         owner.menu.index.return_value = 4
         owner.context_menu(Mock(y=1, x_root=0, y_root=0))
         owner.tree.selection_set.assert_not_called()
-        with patch("tkinter.messagebox.askyesno", return_value=False):
+        with patch.object(owner, "rejection_choice", return_value="cancel"):
             owner.frame_action("reject")
         self.assertEqual(owner.session.document, data)
-        with patch("tkinter.messagebox.askyesno", return_value=True) as confirm:
+        with patch.object(owner, "rejection_choice", return_value="reject") as confirm:
             owner.frame_action("reject")
-        self.assertIn("4 text tracks", confirm.call_args.args[1])
-        self.assertIn("2 selected frames", confirm.call_args.args[1])
+        self.assertEqual(len(confirm.call_args.args[0]), 4)
+        self.assertEqual(len(confirm.call_args.kwargs["frames"]), 2)
         self.assertEqual([track["enabled"] for track in owner.session.document["tracks"]],
                          [False, False, False, False, True])
         self.assertEqual(len(owner.session.undo_stack), 1)
@@ -242,6 +249,7 @@ class ReviewTests(unittest.TestCase):
         for track in data["tracks"]:
             track["review_image"] = "old/sample-000342.jpg"
             track["review_frame"] = {"image":"old/sample-000342.jpg", "timestamp":341}
+            track.update(start=341, end=343)
             track["observations"] = [{"sample_image":"old/sample-000343.jpg", "timestamp":342}]*2
         data["tracks"][1]["review_reasons"] = []
         frames = frame_index(data)
@@ -493,7 +501,7 @@ class DesktopReviewTests(unittest.TestCase):
                                 gap = bottom - (editor.winfo_rooty() + editor.winfo_height())
                                 self.assertLessEqual(gap, 12)
                             self.assertEqual(owner.editor.master.winfo_manager(), "pack")
-                            self.assertTrue(all(child.winfo_manager() == "pack" for child in right.winfo_children()))
+                            self.assertTrue(all(child.winfo_manager() in ("pack", "") for child in right.winfo_children()))
         finally:
             root.destroy()
 
@@ -544,7 +552,8 @@ class DesktopReviewTests(unittest.TestCase):
             self.assertEqual(browser.frames["f-000001.jpg"]["track_ids"], ["text-000001"])
             browser.tree.focus("f-000001.jpg")
             browser.show_frame()
-            self.assertIn("unavailable", browser.preview.cget("text"))
+            self.assertTrue(any(browser.preview.itemcget(item, "text")
+                                for item in browser.preview.find_all() if browser.preview.type(item) == "text"))
             self.assertFalse(browser._current_image_data)
         finally:
             root.destroy()
@@ -630,7 +639,7 @@ class DesktopReviewTests(unittest.TestCase):
             owner.confidence_threshold.set("90")
             with patch.object(browser.tree,"identify_row",return_value="sample-000003.jpg"):
                 browser.return_to_texts(Mock(y=1))
-            self.assertFalse(browser.window.winfo_exists())
+            self.assertTrue(browser.window.winfo_exists())
             self.assertEqual(owner.selected_frames_filter, frozenset(["sample-000003.jpg"]))
             self.assertEqual(owner.search.get(), "")
             self.assertEqual(owner.filter_var.get(),"All")
@@ -693,25 +702,25 @@ class DesktopReviewTests(unittest.TestCase):
                 owner.context_menu(Mock(y=1,x_root=0,y_root=0))
             self.assertTrue(owner.editor.get("1.0","end-1c").endswith(" draft"))
             owner.show_current()
-            owner.menu.invoke(3)
+            owner.menu.invoke("Show all in this frame")
             self.assertEqual(owner.selected_frames_filter, frozenset(["sample-000001.jpg"]))
             self.assertEqual(owner.search.get(), "")
             self.assertEqual(owner.filter_var.get(),"All")
             self.assertEqual(len(owner.tree.get_children()),2)
-            self.assertEqual(owner.menu.entrycget(3,"label"),"Show all in this frame")
-            self.assertEqual(owner.menu.entrycget(4,"label"),"Reject all text in this frame")
+            self.assertEqual(owner.menu.entrycget("Show all in this frame","label"),"Show all in this frame")
+            self.assertEqual(owner.menu.entrycget("Reject all text in this frame","label"),"Reject all text in this frame")
             with patch("tkinter.messagebox.askyesno",return_value=True) as confirm:
-                owner.menu.invoke(4)
-            self.assertIn("sample-000001.jpg",confirm.call_args.args[1])
+                owner.menu.invoke("Reject all text in this frame")
+            confirm.assert_not_called()
             self.assertTrue(all(not track["enabled"] for track in owner.session.document["tracks"]))
             owner.undo()
             self.assertEqual(owner.session.document,data)
             with patch("video_audio_translator.visual_transfer_ui.TransferDialog") as dialog:
-                owner.menu.invoke(5)
+                owner.menu.invoke("Frame -> similar frame(s)")
                 browser = owner._frame_browser
                 self.assertEqual(dialog.call_count,1)
                 self.assertEqual(browser.tree.focus(),"sample-000001.jpg")
-                browser.frame_menu.invoke(1)
+                browser.frame_menu.invoke("Copy -> similar")
                 self.assertEqual(dialog.call_count,2)
         finally:
             root.destroy()
@@ -740,7 +749,7 @@ class DesktopReviewTests(unittest.TestCase):
             folder.mkdir()
             Image.new("RGB",(320,180),"black").save(folder/name)
             for track in data["tracks"]:
-                track.update(review_image=name,review_frame={"image":name,"timestamp":0})
+                track.update(start=0, end=1, review_image=name,review_frame={"image":name,"timestamp":0})
             self.path.write_text(json.dumps(data),encoding="utf-8")
             owner = ReviewWindow(root,self.path,async_saves=async_saves)
             owner.open_frames()
@@ -764,7 +773,7 @@ class DesktopReviewTests(unittest.TestCase):
             root.update()
             self.assertEqual(owner.filter_var.get(),"All")
             self.assertEqual(len(owner.tree.get_children()),2)
-            self.assertFalse(browser.window.winfo_exists())
+            self.assertTrue(browser.window.winfo_exists())
             self.assertTrue(root.winfo_exists())
             self.assertEqual(callback_errors,[])
             self.assertTrue(all(not track["enabled"] for track in owner.session.document["tracks"]))
@@ -799,10 +808,10 @@ class DesktopReviewTests(unittest.TestCase):
                     patch.object(browser.frame_menu,"tk_popup"):
                 browser.context_menu(Mock(y=1,x_root=0,y_root=0))
             self.assertEqual(set(browser.tree.selection()),set(names[:2]))
-            self.assertEqual(browser.frame_menu.entrycget(0,"label"),"Reject all text in selected frames")
+            self.assertEqual(browser.frame_menu.entrycget(1,"label"),"Reject all text in selected frames")
             with patch("tkinter.messagebox.askyesno",return_value=True) as confirm:
-                browser.frame_menu.invoke(0)
-            self.assertIn("2 selected frames",confirm.call_args.args[1])
+                browser.frame_menu.invoke("Reject all text in selected frames")
+            confirm.assert_not_called()
             self.assertEqual([track["enabled"] for track in owner.session.document["tracks"]],[False,False,True])
             self.assertEqual(len(owner.session.undo_stack),1)
             owner.undo()
@@ -812,7 +821,7 @@ class DesktopReviewTests(unittest.TestCase):
                     patch.object(browser.frame_menu,"tk_popup"):
                 browser.context_menu(Mock(y=1,x_root=0,y_root=0))
             self.assertEqual(browser.tree.selection(),(names[2],))
-            self.assertEqual(browser.frame_menu.entrycget(0,"label"),"Reject all text in this frame")
+            self.assertEqual(browser.frame_menu.entrycget(1,"label"),"Reject all text in this frame")
         finally:
             root.destroy()
 
@@ -834,12 +843,17 @@ class DesktopReviewTests(unittest.TestCase):
             for track in data["tracks"]:
                 track["review_image"] = "moved/sample-000342.jpg"
                 track["observations"] = [{"sample_image":"moved/sample-000343.jpg", "timestamp":342}]
+            for track in data["tracks"]:
+                track.update(start=341, end=343)
+            data["tracks"][1]["end"] = 344
+            data["source"]["duration"] = 345
             data["tracks"][1]["review_reasons"] = []
             data["tracks"][1]["observations"].append({"sample_image":"moved/sample-000344.jpg", "timestamp":343})
             self.path.write_text(json.dumps(data), encoding="utf-8")
             owner = ReviewWindow(root, self.path)
             owner.filter_var.set("All")
             owner.search.set("sample-000343")
+            owner.refresh_list()
             root.update()
             self.assertEqual(len(owner.tree.get_children()), 2)
             owner.filter_var.set("Needs review")
@@ -853,12 +867,12 @@ class DesktopReviewTests(unittest.TestCase):
             browser.filter.set("No review needed")
             browser.refresh()
             self.assertEqual(browser.tree.get_children(), ("sample-000344.jpg",))
-            self.assertTrue(browser.preview.cget("image"))
+            self.assertTrue(any(browser.preview.type(item) == "image" for item in browser.preview.find_all()))
             browser.filter.set("All frames")
             browser.refresh()
             browser.tree.selection_set("sample-000343.jpg")
             browser.tree.focus("sample-000343.jpg")
-            with patch("tkinter.messagebox.askyesno", return_value=False):
+            with patch("video_audio_translator.visual_rejection.choose_rejection", return_value="cancel"):
                 browser.reject()
             self.assertTrue(all(track["enabled"] for track in owner.session.document["tracks"]))
             browser.tree.selection_set(browser.tree.get_children())
@@ -866,14 +880,14 @@ class DesktopReviewTests(unittest.TestCase):
                  patch.object(browser.frame_menu,"tk_popup"):
                 browser.context_menu(Mock(y=1,x_root=0,y_root=0))
             self.assertEqual(set(browser.tree.selection()),set(browser.tree.get_children()))
-            self.assertEqual(browser.frame_menu.entrycget(0,"label"),"Reject all text in selected frames")
+            self.assertEqual(browser.frame_menu.entrycget(1,"label"),"Reject all text in selected frames")
             with patch("tkinter.messagebox.askyesno", return_value=True):
-                browser.frame_menu.invoke(0)
+                browser.frame_menu.invoke("Reject all text in selected frames")
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             self.assertTrue(all(not track["enabled"] for track in saved["tracks"]))
             owner.undo()
             self.assertEqual(owner.session.document, data)
-            self.assertEqual(browser.tree.set("sample-000343.jpg", "pending"), "1")
+            self.assertEqual(int(browser.tree.set("sample-000343.jpg", "pending")), 1)
             browser.window.destroy()
             owner.open_frames()
             self.assertTrue(owner._frame_browser.window.winfo_exists())
@@ -954,10 +968,13 @@ class DesktopReviewTests(unittest.TestCase):
             window.session.track("text-000002")["text"] = "8"
             window.refresh_list(force=True)
             window.search.set("0NN")
+            window.refresh_list()
             self.assertEqual(window.tree.get_children(), ("text-000001",))
             window.search.set("000002")
+            window.refresh_list()
             self.assertEqual(window.tree.get_children(), ("text-000002",))
             window.search.set("")
+            window.refresh_list()
             window.confidence_threshold.set("85")
             window.confidence_mode.set("Below")
             self.assertEqual(window.tree.get_children(), ("text-000002",))
@@ -1014,7 +1031,8 @@ class DesktopReviewTests(unittest.TestCase):
             self.assertFalse(window.references["Source text"][0].winfo_manager())
             window.editor.delete("1.0", "end")
             window.editor.insert("1.0", "Sonne")
-            window.accept()
+            with patch("tkinter.messagebox.askyesno", return_value=False):
+                window.accept()
             root.update()
             window.filter_var.set("All")
             window.refresh_list(preferred="text-000001")
@@ -1027,7 +1045,8 @@ class DesktopReviewTests(unittest.TestCase):
             self.assertTrue(window.dirty())
             with patch("tkinter.messagebox.askyesnocancel", return_value=None):
                 self.assertFalse(window.discard_allowed())
-            window.accept()
+            with patch("tkinter.messagebox.askyesno", return_value=False):
+                window.accept()
             saved = json.loads(self.path.read_text(encoding="utf-8"))["tracks"][0]
             self.assertEqual((saved["text"], saved["translated_text"]), ("Die Sonne", "The sun"))
             self.assertNotIn("translation_outdated", saved)
@@ -1071,7 +1090,7 @@ class DesktopReviewTests(unittest.TestCase):
             root.update()
             self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["tracks"][0]["text"],"Sonne")
             self.assertEqual(window.identifier,"text-000002")
-            window.included_box.invoke()
+            window.reject()
             root.update()
             rejected = json.loads(self.path.read_text(encoding="utf-8"))["tracks"][1]
             self.assertFalse(rejected["enabled"])

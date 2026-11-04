@@ -133,8 +133,9 @@ class ReviewRefreshTests(unittest.TestCase):
             track["display_spans"] = []
         self.owner.session.document = dict(original, tracks=tracks)
         browser.refresh()
-        self.assertTrue(all(not frame["track_ids"] for frame in browser.frames.values()))
-        self.assertTrue(all(int(browser.tree.set(row, "total")) == 0 for row in browser.tree.get_children()))
+        self.assertTrue(any(frame["track_ids"] for frame in browser.frames.values()))
+        self.assertTrue(all(not names for names in self.owner.search_frame_membership().values()))
+        self.assertTrue(any(int(browser.tree.set(row, "total")) > 0 for row in browser.tree.get_children()))
 
 
 if __name__ == "__main__":

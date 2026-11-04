@@ -182,7 +182,8 @@ def synchronize(document: dict, edited: list[dict], source_map=None) -> tuple[di
 def run_sync(args) -> int:
     srt = args.input.expanduser().resolve()
     transcript = (args.transcript or srt.with_suffix(".json")).expanduser().resolve()
-    output = (args.output or transcript).expanduser().resolve()
+    from .output import output_in_directory
+    output = output_in_directory(args.output, transcript).expanduser().resolve()
     if output.suffix.lower() != ".json":
         output = output.with_name(output.name + ".json")
     if output == srt:

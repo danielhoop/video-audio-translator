@@ -14,6 +14,23 @@ def frames_showing_element(document, frames, identifier, *, motion_threshold=3.0
     return {frame["name"] for frame in frames if active_at(track, frame["timestamp"])}
 
 
+def frames_containing_element(document, frames, identifier, *, motion_threshold=3.0, max_position_percent=None):
+    """Recorded associations, including excluded, locally hidden and dormant text."""
+    from .visual_timeline import display_spans
+    track = next((track for track in document["tracks"] if track["id"] == identifier), None)
+    if track is None:
+        return set()
+    references = [track.get("review_image"), track.get("review_frame", {}).get("image"),
+                  *(item.get("sample_image") for item in track.get("observations", []))]
+    associated = {str(value).replace("\\", "/").rsplit("/", 1)[-1] for value in references if value}
+    raw = {key: value for key, value in track.items() if key not in ("merge_hidden", "copy_backup")}
+    spans = [*display_spans(raw, include_hidden=True), (track["start"], track["end"])]
+    visible = frames_showing_element(document, frames, identifier, motion_threshold=motion_threshold,
+                                     max_position_percent=max_position_percent)
+    return {frame["name"] for frame in frames if frame["name"] in associated or frame["name"] in visible
+            or any(start <= frame["timestamp"] < end for start, end in spans)}
+
+
 def review_frame_mode(document):
     """Older documents retain disk-first review behavior."""
     return document.get("processing", {}).get("ocr_save_review_frames", "all")
@@ -21,6 +38,10 @@ def review_frame_mode(document):
 
 def review_frame_path(session, frame):
     """Look up referenced JPEGs only when the recorded policy is all."""
+    if frame.get("rerun_ocr"):
+        return None  # Old annotated JPEGs describe the previous detections.
+    if frame.get("name") in getattr(session, "original_frames", {}):
+        return None
     if review_frame_mode(session.document) != "all" or not frame.get("image"):
         return None
     path = session.review_directory / frame["image"]

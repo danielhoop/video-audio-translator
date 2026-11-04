@@ -73,6 +73,14 @@ class ThresholdDialog:
             if key != "ocr_confidence_percent" and not owner.dictionary_check:
                 entry.configure(state="disabled")
             self.values[key] = variable
+        from .visual_text import DEFAULT_OCR_INCLUDE
+        self.ocr_include = tk.StringVar(value=owner.session.document.get("processing", {}).get("ocr_include", DEFAULT_OCR_INCLUDE) or "")
+        ttk.Label(review, text="OCR include regex (false or blank disables)").grid(row=4, column=0, sticky="w", pady=5)
+        ttk.Entry(review, textvariable=self.ocr_include, width=22).grid(row=4, column=1, padx=12, pady=5)
+        self.ocr_include_stage = tk.StringVar(value=owner.session.document.get("processing", {}).get("ocr_include_stage", "single"))
+        ttk.Label(review, text="OCR include stage").grid(row=5, column=0, sticky="w", pady=5)
+        ttk.Combobox(review, textvariable=self.ocr_include_stage, values=("single", "merged"),
+                     state="readonly", width=20).grid(row=5, column=1, padx=12, pady=5)
         from .visual_transfer import child_track_matching_settings
         child_matching = child_track_matching_settings(owner.session.document)
         self.child_exact_text = tk.BooleanVar(value=child_matching["exact_text"])
@@ -80,7 +88,7 @@ class ThresholdDialog:
         self.child_operator = tk.StringVar(value=child_matching["operator"])
         self.child_position_percent = tk.StringVar(value=f"{child_matching['position_percent']:g}")
         matching = ttk.LabelFrame(review, text="Copy edits to matching child-frame texts", padding=8)
-        matching.grid(row=4, column=0, columnspan=2, sticky="ew", padx=12, pady=(8, 0))
+        matching.grid(row=6, column=0, columnspan=2, sticky="ew", padx=12, pady=(8, 0))
         ttk.Checkbutton(matching, text="Exact original text", variable=self.child_exact_text).grid(
             row=0, column=0, sticky="w")
         ttk.Checkbutton(matching, text="Rectangle position", variable=self.child_position).grid(
@@ -140,7 +148,9 @@ class ThresholdDialog:
                                                        merge_overlap=overlap_values,
                                                        merge_text={"remove_hyphen": self.remove_hyphen.get(),
                                                                    "dictionary_check_after_removal": self.dictionary_check_after_removal.get()},
-                                                       auto_translate_after_merge=self.auto_translate_after_merge.get())
+                                                       auto_translate_after_merge=self.auto_translate_after_merge.get(),
+                                                       ocr_include=self.ocr_include.get(),
+                                                       ocr_include_stage=self.ocr_include_stage.get())
         except Exception as error:
             messagebox.showerror("Could not save configuration", str(error), parent=self.window)
             return

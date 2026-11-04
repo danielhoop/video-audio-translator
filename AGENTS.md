@@ -206,7 +206,9 @@
   silence/padding; include cached clips. Report seconds, fraction, boundary counts
   and suggested speed in overlap_diagnostics, plus per-passage overlap/duration.
   Warn after successful aligned synthesis only when fraction > threshold, with
-  estimated --speed current_speed*(1+fraction). Only change speed automatically
+  estimated --speed current_speed*(1+fraction), corrected once using the model
+  dynamic_speed_increase on that total estimate. Preserve the uncapped estimate
+  for maximum-speed guidance and record correction details. Only change speed automatically
   with explicit --auto-speedup;
   if the estimate exceeds 2.0, explain the limit rather than suggest an invalid
   command. Sequential mode records diagnostics without this warning. Threshold
@@ -214,7 +216,16 @@
 - Synthesize/run --auto-speedup accepts bare/true/false, default false, and requires
   aligned timing. For each passage with a following source start, generate/reuse
   the requested-speed clip, then adjust on its own source-start-based overlap at
-  current_speed*(1+overlap_seconds/current_clip_duration), capped at 2.0. First
+  current_speed*current_clip_duration/available_source_window, corrected once
+  using the model's dynamic_speed_increase and capped at --speedup-max (default
+  2.0, finite range 0.5–2.0; at least --speed when auto-speedup is enabled).
+  defaults.synthesize.speedup-max is inherited by run; caps first/retry adjustments. fixed_factor and
+  lookup_table are mutually exclusive; both disabled/missing means no correction.
+  Kokoro uses the configured interpolated table, Silero fixed 1.01. Lookup uses
+  total candidate speed, never the incremental retry multiplier; outside the
+  table or lookup values <=1 apply no correction. No hardcoded 1.05 margin.
+  Correction settings must not invalidate clip caches. Report correction inputs,
+  method and capped output on every attempt. First
   retry uses requested speed; subsequent retries use selected speed and remaining
   own overlap. Apply once by default. --retry-speedup bare/true enables at most
   three adjustments; false is default and this flag requires --auto-speedup.

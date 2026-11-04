@@ -11,6 +11,24 @@ from video_audio_translator.translation_cleanup import TranslationCleanup
 
 
 class CleanupRulesTests(unittest.TestCase):
+    def test_optional_language_filters_fixed_and_regex_in_order(self):
+        cleanup = TranslationCleanup({'fixed': [
+            {'search': 'x', 'replace': 'y'},
+            {'search': 'y', 'replace': 'z', 'language': 'en'}],
+            'regex': [{'search': 'z', 'replace': 'English', 'language': 'en'},
+                      {'search': 'y', 'replace': 'Ukrainian', 'language': 'uk'}]})
+        self.assertEqual(cleanup.apply('x', 'en'), 'English')
+        self.assertEqual(cleanup.apply('x', 'uk'), 'Ukrainian')
+        self.assertEqual(cleanup.apply('x', 'fr'), 'y')
+        self.assertEqual(cleanup.apply('x'), 'y')
+        self.assertEqual(cleanup.segments([{'text': 'x', 'language': 'de'}], 'en')[0]['text'], 'English')
+        for language in ('', None):
+            self.assertEqual(TranslationCleanup({'fixed': [{'search': 'x', 'replace': 'all',
+                                                          'language': language}]}).apply('x', 'de'), 'all')
+        for language in ('EN', 'all languages', ['en'], True, 42):
+            with self.subTest(language=language), self.assertRaises(ValueError):
+                TranslationCleanup({'regex': [{'search': 'x', 'replace': 'y', 'language': language}]})
+
     def test_config_defaults_fixed_and_variable_spacing(self):
         cleanup = TranslationCleanup.from_config()
         for left, right in (('&lt; &lt;', '&gt; &gt;'), ('&lt;&lt;', '&gt;&gt;'), ('&lt;   &lt;', '&gt;    &gt;')):
@@ -92,7 +110,7 @@ class CleanupRulesTests(unittest.TestCase):
         session._begin_edit, session._commit = Mock(), Mock()
         session.propagate_parent_edits = Mock(return_value=[])
         session.undo_stack = []
-        session._apply_decision = lambda identifier, action, text, field, *args: track.update({field: text})
+        session._apply_decision = lambda identifier, action, text, field, *args, preserve_decision=False: track.update({field: text})
         session.decide_editors('t1', 'accepted', 'Source.', '« Clean »', 'de',
                                translation_provenance={'translation_model_text': '&lt; &lt; Clean &gt; &gt;'})
         self.assertEqual(track['translation_model_text'], '&lt; &lt; Clean &gt; &gt;')

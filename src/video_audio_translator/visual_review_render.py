@@ -52,6 +52,34 @@ def frame_selected_track(image, document, identifier, timestamp, *, max_position
     return frame_selection(image, track["bbox"], (document["source"]["width"], document["source"]["height"]))
 
 
+
+def annotate_tracks(image, document, timestamp, identifiers=None, *, framed=False, labelled=False,
+                    max_position_percent=None):
+    """Annotate active tracks, optionally restricted to selected identifiers."""
+    from PIL import ImageDraw
+    from .visual_motion import TextMotion
+    from .visual_timeline import active_at, display_spans
+    if timestamp is None:
+        return image
+    selected = None if identifiers is None else set(identifiers)
+    motion = TextMotion(document, max_position_percent=max_position_percent)
+    result = image.copy()
+    dimensions = (document["source"]["width"], document["source"]["height"])
+    for track in document["tracks"]:
+        track = motion.timeline(track)
+        if (selected is not None and track["id"] not in selected) or (
+                selected is None and (not track.get("enabled", True) or not active_at(track, timestamp))) or (
+                selected is not None and not any(start <= timestamp < end for start, end in display_spans(track, include_hidden=True))):
+            continue
+        track = motion.move(track, timestamp)
+        if framed:
+            result = frame_selection(result, track["bbox"], dimensions)
+        if labelled:
+            x, y = track["bbox"][:2]
+            ImageDraw.Draw(result).text((x * image.width / dimensions[0], y * image.height / dimensions[1]),
+                                        track["id"], fill="#a020f0", stroke_width=1, stroke_fill="white")
+    return result
+
 def labelled_patch(patch, layout, identifier, font_path, dimensions):
     """Add a small footer before arranging boxes, without changing cached patches."""
     from PIL import Image, ImageDraw, ImageFont
@@ -82,7 +110,9 @@ class FinalTextPreview:
         self.window = window
         self.settings = settings_from_config(config)
         self.font_config = config
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="review-preview")
+        # A windowless instance provides the same compositor to video playback.
+        self.executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="review-preview")
+                         if window is not None else None)
         self.future = None
         self.pending = None
         self.generation = 0
@@ -90,14 +120,15 @@ class FinalTextPreview:
         self.closed = False
         self.cache = OrderedDict()
         self.cache_bytes = 0
-        window.bind("<Destroy>", self._destroyed, add="+")
+        if window is not None:
+            window.bind("<Destroy>", self._destroyed, add="+")
 
     def invalidate(self):
         self.generation += 1
         self.pending = None
 
     def request(self, image, document, frame_name, timestamp, callback, *, language=None, labelled=False,
-                selected_id=None):
+                selected_id=None, selected_ids=None, frame_all=False, framed=True):
         self.invalidate()
         # Session edits replace these values; keep a detached top-level snapshot
         # so the worker never reads the session's changing track list.
@@ -106,6 +137,9 @@ class FinalTextPreview:
         settings = dict(self.settings)
         settings["preview_labelled"] = labelled
         settings["preview_selected_id"] = selected_id
+        settings["preview_selected_ids"] = selected_ids
+        settings["preview_frame_all"] = frame_all
+        settings["preview_framed"] = framed
         from .visual_review_settings import target_font
         settings["font"] = target_font(document) or settings["font"]
         motion_document = dict(document, tracks=[dict(track) for track in document["tracks"]])
@@ -199,23 +233,32 @@ class FinalTextPreview:
                     old_patch = self.cache.popitem(last=False)[1][0]
                     self.cache_bytes -= old_patch.width * old_patch.height * 3
                 check_patch_overlap(track, layout, tracks, timestamp=timestamp)
-                if settings.get("preview_labelled"):
+                if settings.get("preview_labelled") and (settings.get("preview_selected_ids") is None or track["id"] in settings["preview_selected_ids"]):
                     patch, layout = labelled_patch(patch, layout, track["id"], font, dimensions)
-                prepared.append({"id": track["id"], "patch": patch, "layout": layout})
+                item = {"id": track["id"], "patch": patch, "layout": layout}
+                if track.get("translation_status") == "already-target-language":
+                    item["preserve_bbox"] = track["bbox"]
+                prepared.append(item)
             except ValueError as error:
                 skipped.append(f"{track['id']}: {error}")
         from .visual_overlap import compose_patches
         result, diagnostics = compose_patches(image, prepared, dimensions, settings["minimum_font_size"])
-        selected = next((placement for placement in diagnostics["placements"]
-                         if placement["id"] == settings.get("preview_selected_id")), None)
-        if selected is not None:
-            result = frame_selection(result, selected["bbox"], dimensions)
-        elif settings.get("preview_selected_id") and timestamp is not None:
-            from .visual_timeline import display_spans
-            selected_track = next((track for track in tracks if track["id"] == settings["preview_selected_id"]), None)
-            if selected_track and any(start <= timestamp < end for start, end in
-                                      display_spans(selected_track, include_hidden=True)):
-                result = frame_selection(result, selected_track["bbox"], dimensions)
+        selected_ids = settings.get("preview_selected_ids")
+        if selected_ids is None and settings.get("preview_selected_id"):
+            selected_ids = [settings["preview_selected_id"]]
+        frame_ids = ({track["id"] for track in tracks if track.get("enabled", True) and (active_at(track, timestamp) if timestamp is not None else frame_name in frame_references(track))} if settings.get("preview_frame_all")
+                     else set(selected_ids or ()) if settings.get("preview_framed", True) else set())
+        placed = set()
+        for placement in diagnostics["placements"]:
+            if placement["id"] in frame_ids:
+                result = frame_selection(result, placement["bbox"], dimensions)
+                placed.add(placement["id"])
+        if timestamp is not None:
+            from .visual_timeline import active_at
+            for track in tracks:
+                if (track["id"] in frame_ids - placed and track.get("enabled", True)
+                        and active_at(track, timestamp)):
+                    result = frame_selection(result, track["bbox"], dimensions)
         fallbacks = [item["id"] for item in diagnostics["placements"] if item["fallback_reason"]]
         layout_note = (" · Original positions retained: " + ", ".join(fallbacks) if fallbacks else "")
         if diagnostics["remaining_overlaps"]:

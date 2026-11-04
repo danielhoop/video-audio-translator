@@ -13,13 +13,13 @@ from .cli import build_parser
 from .cli_defaults import command_parsers
 
 
-PIPELINE_STEPS = ("validate-config", "transcribe", "translate", "prevent-sync-problems", "prepare-speech",
+PIPELINE_STEPS = ("validate-config", "transcribe", "translate", "dictionary", "prepare-speech",
                   "synthesize", "translate-video-text", "mux")
 
 
 def parsers(config: Path | None = None, invocation=None):
     return {name: parser for name, parser in command_parsers(build_parser(config, invocation=invocation)).items()
-            if name != "translate-visual-text"}
+            if name not in {"translate-visual-text", "prevent-sync-problems"}}
 
 
 def actions(parser):
@@ -29,13 +29,13 @@ def actions(parser):
 def form_actions(parser):
     """Order GUI fields by everyday use, independently of CLI argument order."""
     common = (
-        "input", "output", "transcript", "media", "audio", "with_text", "translated_audio",
+        "input", "source_input", "output", "transcript", "media", "audio", "with_text", "translated_audio",
         "transcription_output", "translation_output", "ocr_output", "speech_output", "video_output",
         "range_from", "range_to", "sequence_length",
         "source_language", "language", "secondary_source_language", "target_language",
         "device", "transcription_device", "translation_device", "synthesis_device", "diarization_device",
         "synth_model", "voice", "speaker_voice", "speed", "timing", "synthesis_timing", "max_segments",
-        "pronunciation_map", "overwrite", "resume", "auto_install",
+        "pronunciation_map", "context", "context_file", "language_config", "omit_good", "filter", "update_srt", "overwrite", "resume", "auto_install",
         "skip", "stop_after", "translate", "translate_visual_text", "use_gui", "field",
         "diarize", "multilingual_source", "audio_stream", "device_index",
         "video_translation_interval", "family_builder", "lookahead_seconds", "minimum_frames",
@@ -190,11 +190,14 @@ def validate_arguments(arguments, config=None):
             if regions and not attributes:
                 raise ValueError("--mirror-added-deleted-regions also requires --mirror-attributes. "
                                  "Enable it when copying review edits, or clear the added/deleted regions option.")
-        if namespace.command in {"run", "transcribe", "translate", "synthesize", "prepare-speech", "prevent-sync-problems"}:
+        if namespace.command in {"run", "transcribe", "translate", "synthesize", "prepare-speech", "dictionary"}:
             if getattr(namespace, "input", None) is None:
                 raise ValueError("Choose an input file.")
         if namespace.command in {"run", "translate"} and not getattr(namespace, "target_language", None):
             raise ValueError("Choose a target language; it is never inferred.")
+        if namespace.command == "assess-translation":
+            if not namespace.input or not namespace.source_language or not namespace.target_language:
+                raise ValueError("Choose a target JSON and both comparison languages. Source JSON is optional.")
     # Do not inspect models, load inference packages, or perform CLI operations here.
     return namespace
 
@@ -213,7 +216,7 @@ def pipeline_page(action):
         return "prepare-speech"
     if name.startswith("synthesis-") or name in {
         "speech-output", "synth-model", "voice", "speaker-voice", "speed", "auto-speedup",
-        "retry-speedup", "audio-bitrate", "max-segments", "max-drift", "overlap-threshold", "stop-on-prep-error"}:
+        "retry-speedup", "speedup-max", "audio-bitrate", "max-segments", "max-drift", "overlap-threshold", "stop-on-prep-error"}:
         return "synthesize"
     if name in {"translate-visual-text", "hide-text-for-review"}:
         return "translate-video-text"
@@ -231,6 +234,8 @@ def path_role(command, action):
         return "visual-or-media"
     if command == "mirror-config":
         return None
+    if command == "assess-translation" and name in {"input", "source-input"}:
+        return "assessment-target" if name == "input" else "translation-assessment"
     if name == "merge-existing":
         return "visual"
     if name in {"media"}:
@@ -249,7 +254,7 @@ def path_role(command, action):
         return "visual"
     if command in {"translate", "diarize"}:
         return "transcript"
-    if command == "prevent-sync-problems":
+    if command in {"dictionary", "review-translation"}:
         return "translated"
     if command in {"synthesize", "prepare-speech"}:
         return "speech-text"

@@ -136,7 +136,7 @@ class DisplaySpanTests(unittest.TestCase):
                         container.mux(packet)
                 for packet in stream.encode():
                     container.mux(packet)
-            args = SimpleNamespace(input=media, translated_audio=None, target_language="en", overwrite=True)
+            args = SimpleNamespace(input=media, translated_audio=None, target_language="en", overwrite=True, font=None)
             args.resolved_visual_font = resolve_font(SimpleNamespace(font=None), DEFAULTS)
             render_video(args, media, output, document, DEFAULTS)
             with av.open(str(output)) as container:

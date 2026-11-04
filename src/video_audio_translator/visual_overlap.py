@@ -137,27 +137,57 @@ def arrange_boxes(boxes, dimensions, font_sizes, minimum_font_size):
             for index, (original, box, scale) in enumerate(zip(originals, current, scales))], pass_changes
 
 
+def erase_box(item, placement):
+    box = item["layout"].get("erase_bbox")
+    return placement["original_bbox"] if box is None and placement["moved"] else box
+
+
+def arrange_patches(prepared, dimensions, minimum_font_size):
+    """Add preserved target text only when the completed layout would cover it."""
+    selected = {i for i, item in enumerate(prepared) if item.get("preserve_bbox") is None}
+    passes = []
+    while True:
+        indices = sorted(selected)
+        placements, changes = arrange_boxes(
+            [prepared[i]["layout"]["bbox"] for i in indices], dimensions,
+            [prepared[i]["layout"]["font_size"] for i in indices], minimum_font_size)
+        passes.extend(changes)
+        covered = [box for i, placement in zip(indices, placements)
+                   for box in (placement["bbox"], erase_box(prepared[i], placement)) if box is not None]
+        additions = {i for i, item in enumerate(prepared) if i not in selected
+                     and any(all(v > 0 for v in intersection(item["preserve_bbox"], box))
+                             for box in covered)}
+        if not additions:
+            return indices, placements, passes
+        # Membership only grows: at most one new layout per preserved element.
+        selected.update(additions)
+
+
 def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_cache=None, in_place=False):
     """Erase moved source regions, then draw all relocated patches together.
 
     Call after sampling backgrounds on the unmodified frame. Prepared entries
     carry id, patch and layout. Neither cached patches nor saved track geometry
-    are changed. Review samples scale the same export-coordinate plan.
+    are changed. Optional preserve_bbox marks original target-language text that
+    only joins rendering if covered after layout. Review and export share the plan.
     """
     from PIL import Image, ImageDraw
 
-    key = tuple((tuple(item["layout"]["bbox"]), item["layout"]["font_size"])
+    key = tuple((tuple(item["layout"]["bbox"]), item["layout"]["font_size"],
+                 tuple(item["layout"].get("erase_bbox") or ()), tuple(item.get("preserve_bbox") or ()))
                 for item in prepared)
     cache_key = (dimensions, minimum_font_size, key)
     plan = layout_cache.get(cache_key) if layout_cache is not None else None
     if plan is None:
-        plan = arrange_boxes([item["layout"]["bbox"] for item in prepared], dimensions,
-                             [item["layout"]["font_size"] for item in prepared], minimum_font_size)
+        plan = arrange_patches(prepared, dimensions, minimum_font_size)
         if layout_cache is not None:
             layout_cache[cache_key] = plan
             while len(layout_cache) > 64:
                 layout_cache.pop(next(iter(layout_cache)))
-    placements, passes = plan
+    indices, placements, passes = plan
+    selected = set(indices)
+    preserved_ids = [item["id"] for i, item in enumerate(prepared) if i not in selected]
+    prepared = [prepared[i] for i in indices]
     # Export owns this decoded picture and has already sampled all backgrounds.
     # Preview callers retain copy-on-write behavior unless explicitly requested.
     result = image if in_place else image.copy()
@@ -168,11 +198,9 @@ def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_ca
 
     draw = ImageDraw.Draw(result)
     for item, placement in zip(prepared, placements):
-        erase_box = item["layout"].get("erase_bbox")
-        if erase_box is None and placement["moved"]:
-            erase_box = placement["original_bbox"]
-        if erase_box is not None:
-            x0, y0, x1, y1 = scaled(erase_box)
+        erased = erase_box(item, placement)
+        if erased is not None:
+            x0, y0, x1, y1 = scaled(erased)
             if x1 > x0 and y1 > y0:
                 draw.rectangle((x0, y0, x1-1, y1-1), fill=tuple(item["layout"]["background"]))
     for item, placement in zip(prepared, placements):
@@ -184,6 +212,7 @@ def compose_patches(image, prepared, dimensions, minimum_font_size, *, layout_ca
         result.paste(patch, (x0, y0))
     diagnostics = {"passes": passes, "placements": [dict(placement, id=item["id"])
                                                   for item, placement in zip(prepared, placements)]}
+    diagnostics["preserved_ids"] = preserved_ids
     diagnostics["remaining_overlaps"] = [
         [prepared[i]["id"], prepared[j]["id"]]
         for i in range(len(prepared)) for j in range(i+1, len(prepared))

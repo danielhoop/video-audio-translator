@@ -76,7 +76,7 @@ def _areas(document):
         review = {key: copy.deepcopy(value) for key, value in processing.get('visual_review', {}).items()
                   if key in REVIEW_KEYS}
         command = merge_cli_values(review)
-        for key, option in (('interval', 'video-translation-interval'), ('ocr_min_length', 'ocr-min-length'),
+        for key, option in (('interval', 'video-translation-interval'), ('ocr_min_length', 'ocr-min-length'), ('ocr_include', 'ocr-include'), ('ocr_include_stage', 'ocr-include-stage'),
                             ('ocr_rotation', 'ocr-rotation'), ('ocr_auto_concat', 'ocr-auto-concat'),
                             ('ocr_save_review_frames', 'ocr-save-review-frames')):
             if key in processing:
@@ -163,7 +163,7 @@ def mirror_settings(source, destination):
                 processing[key] = {**processing.get(key, {}), **destination_areas[area]}
         # Include options whose canonical home is the command's defaults block.
         command = destination_areas['defaults']['translate-video-text']
-        for key, option in (('interval', 'video-translation-interval'), ('ocr_min_length', 'ocr-min-length'),
+        for key, option in (('interval', 'video-translation-interval'), ('ocr_min_length', 'ocr-min-length'), ('ocr_include', 'ocr-include'), ('ocr_include_stage', 'ocr-include-stage'),
                             ('ocr_rotation', 'ocr-rotation'), ('ocr_auto_concat', 'ocr-auto-concat'),
                             ('ocr_save_review_frames', 'ocr-save-review-frames')):
             if option in command:
@@ -197,7 +197,9 @@ def run_mirror_config(args):
     from .output import confirm_overwrite
     from .synthesis import temporary_path, publish
 
-    source, destination = (path.expanduser().resolve() for path in (args.input, args.output))
+    from .output import output_in_directory
+    source = args.input.expanduser().resolve()
+    destination = output_in_directory(args.output, source)
     if source == destination:
         raise ValueError('Choose distinct input and output JSON files.')
     before = destination.read_bytes()
@@ -231,7 +233,11 @@ def run_mirror_config(args):
     overwrite = confirm_overwrite((destination,), args.overwrite)
     temporary = temporary_path(destination)
     try:
-        temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+        # Visual documents contain large OCR/track histories; match their compact
+        # serialization without normalizing or otherwise changing content.
+        formatting = {'separators': (',', ':')} if _visual(result) else {'indent': 2}
+        with temporary.open('w', encoding='utf-8', newline='\n') as handle:
+            handle.write(json.dumps(result, ensure_ascii=False, allow_nan=False, **formatting) + '\n')
         if destination.read_bytes() != before:
             raise ValueError('Output JSON changed during mirroring; external edits were preserved. Retry with the current file.')
         publish(temporary, destination, overwrite)

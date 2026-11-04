@@ -202,6 +202,12 @@ def validate_font_characters(font, text):
 def remember_text_recipe(key, recipe):
     from PIL import Image, ImageDraw
     canvas, xy, wrapped, size, spacing, alignment, *_ = recipe
+    # Bounding-box compensation can put the font origin above the canvas even
+    # when all ink fits. Pillow's fractional negative origins can lose the top
+    # glyph row during rasterization. Use a whole-pixel origin on both axes so
+    # centering never changes the glyph mask (including the first line).
+    xy = tuple(round(value) for value in xy)
+    recipe = (canvas, xy, wrapped, size, spacing, alignment, *recipe[6:])
     mask = Image.new("L", canvas, 0)
     ImageDraw.Draw(mask).multiline_text(xy, wrapped, font=render_font(key[0][0], size, key[0]),
                                       fill=255, spacing=spacing, align=alignment)
@@ -377,7 +383,7 @@ def frame_sampled_tracks(tracks, image, dimensions, settings, *, pixels=None, gr
 
 
 def track_render_reason(track, *, hide_text_for_review=False):
-    """Why a track must retain its original pixels, shared with review previews."""
+    """Why a track cannot participate in overlays, shared with review previews."""
     if track.get("copy_backup", False):
         return "hard-copy backup"
     if track.get("merge_hidden", False):
@@ -386,8 +392,7 @@ def track_render_reason(track, *, hide_text_for_review=False):
         return "disabled"
     if track.get("_translation_request"):
         return "translation is pending"
-    if track.get("translation_status") == "already-target-language":
-        return "already in target language; original text preserved"
+    # Already-target text is eligible; shared composition only draws it if covered.
     if not track.get("translated_text"):
         return "no accepted translation"
     if hide_text_for_review and not track["reviewed"]:
@@ -491,7 +496,10 @@ class FramePainter:
             dy = moved["bbox"][1] - self.tracks[identifier]["bbox"][1]
             if dx or dy:
                 layout = shifted_layout(layout, dx, dy)
-            prepared.append({"id": identifier, "patch": patch, "layout": layout})
+            item = {"id": identifier, "patch": patch, "layout": layout}
+            if moved.get("translation_status") == "already-target-language":
+                item["preserve_bbox"] = moved["bbox"]
+            prepared.append(item)
         image, diagnostics = compose_patches(image, prepared, self.dimensions,
                                              self.settings["minimum_font_size"], layout_cache=layout_cache,
                                              in_place=self.in_place)
@@ -583,6 +591,8 @@ def render_video(args, media, destination, document, settings):
                     entries.append((start, end, patch, position, track["id"]))
                 report = {"id": track["id"], "rendered": True,
                           "notes": track["review_reasons"], **layout}
+                if track.get("translation_status") == "already-target-language":
+                    report["render_when"] = "covered"
                 if track.get("sample_background"):
                     report["background_sampling"] = "per-frame"
                 if blocked or "display_spans" in track or "hidden_spans" in track:
@@ -641,7 +651,7 @@ def render_video(args, media, destination, document, settings):
     render_tracks = {track["id"]: track for track in document["tracks"]}
     painter_context = dict(
         tracks={identifier: {key: value for key, value in track.items() if key in
-            {"id", "bbox", "polygon", "style", "rotation", "sample_background", "translated_text"}}
+            {"id", "bbox", "polygon", "style", "rotation", "sample_background", "translated_text", "translation_status"}}
             for identifier, track in render_tracks.items() if identifier in base_layouts},
         layouts=base_layouts,
         patches={entry[4]: (entry[2], entry[3]) for entry in entries},

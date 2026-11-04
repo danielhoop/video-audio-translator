@@ -18,7 +18,7 @@ def enclosing_box(tracks):
 
 def next_merge_id(tracks):
     from .visual_ids import next_numbered_id
-    return next_numbered_id(tracks, "m")
+    return next_numbered_id(tracks, "me")
 
 
 def merge_reading_order(tracks):
@@ -41,6 +41,27 @@ def merge_regions(document, identifiers, *, word_checker=None):
     selected = [tracks[identifier] for identifier in identifiers]
     if any(track.get("merge_hidden") or track.get("copy_backup") for track in selected):
         raise ValueError("Only visible elements can be merged.")
+    if any(track.get("merged_from") for track in selected):
+        # Restore constituents before preparing text, geometry and timing. Also
+        # flatten older nested merges, keeping the whole action in one undo entry.
+        working = document
+        previous = {}
+
+        def originals(identifier):
+            nonlocal working
+            track = next(track for track in working["tracks"] if track["id"] == identifier)
+            if not track.get("merged_from"):
+                return [identifier]
+            working, before, children = split_region(working, identifier)
+            for key, value in before.items():
+                previous.setdefault(key, value)
+            return [leaf for child in children for leaf in originals(child)]
+
+        expanded = [leaf for identifier in identifiers for leaf in originals(identifier)]
+        working, before, identifier = merge_regions(working, expanded, word_checker=word_checker)
+        for key, value in before.items():
+            previous.setdefault(key, value)
+        return working, previous, identifier
     previous = {track["id"]: copy.deepcopy(track) for track in selected}
     existing = next((track for track in document["tracks"]
                      if set(track.get("merged_from", [])) == set(identifiers)), None)
@@ -68,7 +89,8 @@ def merge_regions(document, identifiers, *, word_checker=None):
         identifier = next_merge_id(document["tracks"])
         merged = copy.deepcopy(selected[0])
         for key in ("review_crop", "dictionary_review", "translation_dictionary_review", "automatic_discard",
-                    "_translation_request", "last_review_translation_request", "review_translation_error",
+                    "_translation_request", "_manual_ocr_request", "last_manual_ocr_request", "manual_ocr_error",
+                    "last_review_translation_request", "review_translation_error",
                     "pivot_source_missing", "merged_into", "copy_backup_state"):
             merged.pop(key, None)
         left, top, right, bottom = enclosing_box(selected)

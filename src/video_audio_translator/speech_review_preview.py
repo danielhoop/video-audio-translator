@@ -174,14 +174,16 @@ class SpeechPreviewSession:
                 return None
             backend.number_settings, backend.number_language = numbers, target
             # Character-map validation happens before allocating inference weights.
-            prepared = prepare_speech_text(sentence, movie.get("languages", {}).get(target, {}), backend, options)
+            prepared = prepare_speech_text(sentence, movie.get("languages", {}).get(target, {}), backend, options,
+                                          language=target, config_path=setup.config_path)
             prepared = self.prepare(backend, model_path, prepared, options, target, numbers)
             progress(f"Loading {config['name']} on {setup.device}…")
             self.engine = gpu_call(setup, backend, model_path, voice, language, setup.speed, options, device=setup.device)
             self.backend, self.identity, self.model_path, self.options = backend, identity, model_path, options
         else:
             self.backend.number_settings, self.backend.number_language = numbers, target
-            prepared = prepare_speech_text(sentence, movie.get("languages", {}).get(target, {}), self.backend, self.options)
+            prepared = prepare_speech_text(sentence, movie.get("languages", {}).get(target, {}), self.backend, self.options,
+                                          language=target, config_path=setup.config_path)
             prepared = self.prepare(self.backend, self.model_path, prepared, self.options, target, numbers)
         if stopped.is_set():
             return None

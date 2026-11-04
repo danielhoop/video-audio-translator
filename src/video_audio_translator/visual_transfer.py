@@ -194,11 +194,21 @@ def rectangle_position_difference(box, target):
     return sum(abs(a-b) for a,b in zip(box, target))/4
 
 
-def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0):
+def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0, *, text_threshold=None):
     """Compare normalized corners, with one-to-one rectangle correspondence."""
     for value in (threshold, count_threshold):
         if not math.isfinite(value) or not 0 <= value <= 100:
             raise ValueError("Rectangle thresholds must be from 0 to 100 percent.")
+    if text_threshold is not None and (not math.isfinite(text_threshold) or not 0 <= text_threshold <= 100):
+        raise ValueError("Rectangle text threshold must be from 0 to 100 percent.")
+
+    def text_matches(frame, i, j):
+        if text_threshold is None or text_threshold == 100:
+            return True
+        left, right = source["rectangle_texts"][i], frame["rectangle_texts"][j]
+        average = (len(left) + len(right)) / 2
+        limit = math.floor(text_threshold * average / 100 + 1e-10)
+        return bounded_levenshtein(left, right, limit) <= limit
 
     def normalized(frame):
         width, height = frame["image_size"]
@@ -220,9 +230,10 @@ def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0
         differences = [[rectangle_position_difference(box,target) for target in other] for box in boxes]
         if len(boxes) == len(other) == 1:
             distance = differences[0][0]
-            matched = int(distance < threshold)
+            matched = int(distance < threshold and text_matches(frame, 0, 0))
         else:
-            edges = [[j for j,delta in enumerate(row) if delta < threshold] for row in differences]
+            edges = [[j for j,delta in enumerate(row) if delta < threshold and text_matches(frame, i, j)]
+                     for i, row in enumerate(differences)]
             assigned = {}
 
             def match(i, visited):
@@ -238,7 +249,14 @@ def similar_rectangle_frames(source, frames, threshold=3.0, count_threshold=20.0
             matched = sum(match(i, set()) for i in range(len(boxes)))
             distance = (sum(differences[i][j] for j,i in assigned.items()) / matched
                         if matched else 100.0)
-        if matched / len(boxes) * 100 + 1e-9 >= 100-count_threshold:
+        coverage = matched / len(boxes) * 100
+        # Family building requires strictly more than the tolerated unmatched
+        # fraction. Zero tolerance still permits a perfect (100%) match.
+        if text_threshold is None:
+            enough = coverage + 1e-9 >= 100-count_threshold
+        else:
+            enough = matched == len(boxes) or coverage > 100-count_threshold + 1e-9
+        if enough:
             result.append(dict(frame, distance_percent=distance, matched_rectangles=matched,
                                rectangle_match_percent=matched/len(boxes)*100, similarity_metric="rectangles"))
     return sorted(result, key=lambda item: (item["timestamp"], item["name"]))

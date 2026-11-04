@@ -111,6 +111,135 @@ class SynthesisWarningIntegrationTests(unittest.TestCase):
             self.assertEqual(self.synthesis.run_synthesis(self.args), 0)
         return json.loads(self.args.result_json.read_text(encoding='utf-8')), errors.getvalue()
 
+    def test_auto_speedup_uses_configured_margin_and_preserves_last_passage_speed(self):
+        import numpy as np
+        self.prepared = lambda text: text
+        self.document['segments'] = [
+            {'id': 's1', 'start': 0, 'end': 1, 'text': 'First.', 'speaker_id': 0},
+            {'id': 's2', 'start': 1, 'end': 3, 'text': 'Last.', 'speaker_id': 1}]
+        self.args.auto_speedup = True
+        self.synthesis.resolve_synthesis.return_value[0]['dynamic_speed_increase'] = {
+            'fixed_factor': {'enabled': True, 'value': 1.01}}
+        speeds = []
+        def generate(_self, text, *, speed, **kwargs):
+            speeds.append(speed)
+            return np.zeros(round(150 / speed), dtype=np.float32)
+        backend = self.synthesis.resolve_synthesis.return_value[1]
+        with patch.object(backend, 'synthesize', generate):
+            report, _ = self.run_synthesis()
+        self.assertEqual(len(speeds), 3)
+        self.assertAlmostEqual(speeds[1], 1.515)
+        self.assertEqual(speeds[0], 1.0)
+        self.assertEqual(speeds[2], 1.0)
+        self.assertAlmostEqual(report['segments'][0]['speed'], 1.515)
+        self.assertEqual(report['auto_speedup_settings']['dynamic_speed_increase']['fixed_factor']['value'], 1.01)
+        attempt = report['segments'][0]['auto_speedup_attempts'][0]
+        self.assertAlmostEqual(attempt['uncorrected_total_speed'], 1.5)
+        self.assertEqual(attempt['correction_factor'], 1.01)
+
+    def test_retry_looks_up_total_speed_instead_of_increment(self):
+        import numpy as np
+        from video_audio_translator.models import model_config
+        self.prepared = lambda text: text
+        self.document['segments'] = [
+            {'id': 's1', 'start': 0, 'end': 1, 'text': 'First.', 'speaker_id': 0},
+            {'id': 's2', 'start': 1, 'end': 3, 'text': 'Last.', 'speaker_id': 1}]
+        self.args.auto_speedup = self.args.retry_speedup = True
+        self.synthesis.resolve_synthesis.return_value[0]['dynamic_speed_increase'] = model_config(
+            'synthesize', synth_model='kokoro')['dynamic_speed_increase']
+        speeds = []
+        lengths = iter([140, 120, 100, 100])
+        def generate(_self, text, *, speed, **kwargs):
+            speeds.append(speed)
+            return np.zeros(next(lengths), dtype=np.float32)
+        backend = self.synthesis.resolve_synthesis.return_value[1]
+        with patch.object(backend, 'synthesize', generate):
+            report, _ = self.run_synthesis()
+        self.assertEqual(len(speeds), 4)
+        for actual, expected in zip(speeds, [1.0, 1.4, 1.68, 1.0]):
+            self.assertAlmostEqual(actual, expected)
+        attempts = report['segments'][0]['auto_speedup_attempts']
+        self.assertEqual([a['correction_factor'] for a in attempts], [1.0, 1.0])
+        self.assertIsNone(attempts[1]['lookup_value'])
+
+    def test_configured_automatic_limit_stops_retries_and_is_reported(self):
+        import numpy as np
+        self.prepared = lambda text: text
+        self.document['segments'] = [
+            {'id': 's1', 'start': 0, 'end': 1, 'text': 'First.', 'speaker_id': 0},
+            {'id': 's2', 'start': 1, 'end': 3, 'text': 'Last.', 'speaker_id': 1}]
+        self.args.auto_speedup = self.args.retry_speedup = True
+        self.args.speedup_max = 1.25
+        speeds = []
+        def generate(_self, text, *, speed, **kwargs):
+            speeds.append(speed)
+            return np.zeros(round(140 / speed), dtype=np.float32)
+        backend = self.synthesis.resolve_synthesis.return_value[1]
+        with patch.object(backend, 'synthesize', generate):
+            report, _ = self.run_synthesis()
+        self.assertEqual(speeds, [1, 1.25, 1])
+        self.assertEqual(report['auto_speedup_settings']['maximum_speed'], 1.25)
+        self.assertEqual(report['segments'][0]['auto_speedup_stop_reason'], 'maximum_speed')
+        self.assertTrue(report['segments'][0]['auto_speedup_attempts'][0]['speed_capped'])
+
+    def test_speed_recommendations_saved_below_overlap_warning_threshold(self):
+        import numpy as np
+        self.prepared = lambda text: text
+        self.document['segments'] = [
+            {'id': 's1', 'start': 0, 'end': 1, 'text': 'First.', 'speaker_id': 0},
+            {'id': 's2', 'start': 1, 'end': 3, 'text': 'Last.', 'speaker_id': 1}]
+        lengths = iter([101, 100])
+        def generate(_self, text, **kwargs):
+            return np.zeros(next(lengths), dtype=np.float32)
+        backend = self.synthesis.resolve_synthesis.return_value[1]
+        with patch.object(backend, 'synthesize', generate):
+            report, errors = self.run_synthesis()
+        self.assertFalse(report['overlap_diagnostics']['threshold_exceeded'])
+        self.assertIn('To reduce overruns, try --speed 1.01', errors)
+        self.assertNotIn('Initial overruns:', errors)
+        self.assertNotIn('Final overruns:', errors)
+        self.assertNotIn('Estimated faster setting:', errors)
+        log = self.args.result_audio.with_suffix('.warnings.log').read_text(encoding='utf-8')
+        self.assertIn('SYNTHESIS_SPEED_RECOMMENDATION', log)
+        self.assertIn('The median estimate suggests --speed 1.01', log)
+        self.assertEqual(report['window_overrun_diagnostics']['recommendations']['passage_count'], 1)
+        self.assertTrue(any(w['code'] == 'SYNTHESIS_SPEED_RECOMMENDATION'
+                            for w in report['processing']['warnings']['synthesize']))
+
+    def test_discovered_dictionary_is_applied_and_false_disables_it(self):
+        from video_audio_translator.language_config import default_language_config_path
+        self.document['source'] = {'path': str(self.root / 'film.mp4')}
+        self.document['segments'][0]['text'] = 'М61'
+        path = default_language_config_path(self.root / 'film.mp4')
+        path.parent.mkdir()
+        path.write_text(json.dumps({'schema_version': '1.0',
+                                    'languages': {'ru': {'М61': 'эм шестьдесят один'}}}), encoding='utf-8')
+        self.prepared = lambda text: text
+        self.args.stop_on_prep_error = True
+        self.run_synthesis()
+        self.assertEqual(self.calls, ['эм шестьдесят один'])
+        self.args.pronunciation_map = Path('false')
+        with self.assertRaisesRegex(ValueError, 'UNSPOKEN_DIGITS'), redirect_stderr(io.StringIO()):
+            self.synthesis.run_synthesis(self.args)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_cleanup_reaches_engine_without_changing_input_and_updates_cache(self):
+        from video_audio_translator.translation_cleanup import TranslationCleanup
+        original = 'Пример / „текст'
+        self.document['segments'][0]['text'] = original
+        self.prepared = lambda text: text
+        for separator in (',', ';'):
+            rules = TranslationCleanup({'fixed': [
+                {'search': '/', 'replace': separator, 'language': 'ru'},
+                {'search': '„', 'replace': ''},
+                {'search': 'текст', 'replace': 'WRONG LANGUAGE', 'language': 'uk'}]})
+            with patch('video_audio_translator.translation_cleanup.TranslationCleanup.from_config', return_value=rules):
+                self.run_synthesis()
+            self.assertEqual(self.calls[-1], f'Пример {separator} текст')
+            self.assertEqual(self.document['segments'][0]['text'], original)
+            self.assertEqual(self.input.read_text(), 'original input')
+        self.assertEqual(len(self.calls), 2)
+
     def test_warning_uses_actual_prepared_text_is_last_and_persists_on_cache_reuse(self):
         self.document['segments'][0]['synthesis_text'] = 'Подготовленный текст 456.'
         report, output = self.run_synthesis()

@@ -101,8 +101,12 @@ def _replace_segments(segments, language, edits, default_language):
                     text = prefix + " ".join(replacement[used:stop]) + suffix
                     segment = segments[index]
                     segment["text"] = text.strip()
-                    if 'translation_model_text' in edit and len(owners) == 1 and not prefix and not suffix:
-                        segment['translation_model_text'] = edit['translation_model_text']
+                    if len(owners) == 1 and not prefix and not suffix:
+                        segment.pop('translation_model_text', None)
+                        if edit.get('translation_model_text') and edit['translation_model_text'] != segment['text']:
+                            segment['translation_model_text'] = edit['translation_model_text']
+                    if segment.get("translation_model_text") == segment["text"]:
+                        segment.pop("translation_model_text", None)
                     segment["words"] = []
                     for key in ("subtitle_cues", "synthesis_text", "metrics"):
                         segment.pop(key, None)

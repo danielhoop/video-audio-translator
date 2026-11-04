@@ -21,7 +21,10 @@ def review_roles(window):
 
 def row_label(window, identifier):
     role = review_roles(window).get(identifier)
-    return f"{role['role']} · {role['group_id']}" if role else ""
+    if not role:
+        return ""
+    label = "Subord." if role["role"] == "Subordinate" else role["role"]
+    return f"{label} · {role['group_id']}"
 
 
 def highlight_group(window):
@@ -153,30 +156,29 @@ def open_harmonization(window):
     fields = ttk.Frame(dialog, padding=10)
     fields.pack(fill="x")
     from .visual_transfer_ui import tooltip
-    gap_help = ("Fill missing detections when matching text appears before and after the gap. "
-                "Both limits must be satisfied.")
-    gap_label = ttk.Label(fields, text="Maximum detection gap to fill")
-    gap_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 2))
-    tooltip(gap_label, gap_help)
     variables = {}
     for row, (key, label) in enumerate((("position_percent", "Maximum average corner difference (% of frame)"),
                                       ("text_percent", "Maximum text difference (%)"),
-                                      ("lookahead_frames", "Sampled frames"),
-                                      ("lookahead_seconds", "Seconds"))):
-        is_gap = key.startswith("lookahead_")
-        row += int(is_gap)
+                                      ("harmonization_lookahead_frames", "Harmonization · sampled frames"),
+                                      ("harmonization_lookahead_seconds", "Harmonization · seconds"),
+                                      ("gap_fill_lookahead_frames", "Gap-fill · sampled frames"),
+                                      ("gap_fill_lookahead_seconds", "Gap-fill · seconds"))):
         caption = ttk.Label(fields, text=label)
         caption.grid(row=row, column=0, sticky="w")
         variables[key] = tk.StringVar(value=str(settings[key]))
         entry = ttk.Entry(fields, textvariable=variables[key], width=12)
         entry.grid(row=row, column=1, padx=10)
-        if is_gap:
-            tooltip(caption, gap_help)
-            tooltip(entry, gap_help)
-    status = tk.StringVar(value="Ready to recalculate. Both gap limits apply; only gaps between matching detections are filled.")
+    status = tk.StringVar(value="Ready to recalculate. Harmonization bridges matching detections; gap-fill also adds inferred detections to sampled frames inside eligible gaps.")
     ttk.Label(dialog, textvariable=status, padding=10, wraplength=760).pack(fill="x")
-    viewer = tk.Text(dialog, wrap="none", height=15)
-    viewer.pack(fill="both", expand=True, padx=10)
+    viewer_frame = ttk.Frame(dialog, padding=(10, 0, 10, 0))
+    viewer_frame.pack(fill="both", expand=True)
+    viewer = tk.Text(viewer_frame, wrap="none", height=15)
+    viewer_scrollbar = ttk.Scrollbar(viewer_frame, orient="vertical", command=viewer.yview)
+    viewer.configure(yscrollcommand=viewer_scrollbar.set)
+    viewer.grid(row=0, column=0, sticky="nsew")
+    viewer_scrollbar.grid(row=0, column=1, sticky="ns")
+    viewer_frame.rowconfigure(0, weight=1)
+    viewer_frame.columnconfigure(0, weight=1)
     viewer.configure(state="disabled")
     controls = ttk.Frame(dialog, padding=10)
     controls.pack(fill="x")
@@ -230,7 +232,7 @@ def open_harmonization(window):
         if busy[0]:
             return
         try:
-            selected = validate_settings({key: int(variable.get()) if key == "lookahead_frames" else float(variable.get())
+            selected = validate_settings({key: int(variable.get()) if key.endswith("_frames") else float(variable.get())
                                           for key, variable in variables.items()})
         except ValueError as error:
             messagebox.showerror("Invalid thresholds", str(error), parent=dialog)

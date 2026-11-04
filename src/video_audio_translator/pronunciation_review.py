@@ -35,24 +35,34 @@ class PronunciationReviewWindow:
         self.loading_sentences = False
         self.sentence_editing = False
         self.confirming_sentences = False
-        self.root.title(f"Speech preparation review — {target_language.upper()}")
+        self.root.title(f"Manage terminology — {target_language.upper()}")
         self.root.geometry(f"1100x{min(950, max(650, self.root.winfo_screenheight() - 100))}")
         self.root.minsize(850, 650)
 
         outer = ttk.Frame(root, padding=12)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Speech preparation review", font=("Segoe UI", 15, "bold")).pack(anchor="w")
-        ttk.Label(outer, text="Check names and numbers against the original sentence, then listen to the prepared speech.").pack(anchor="w", pady=(3, 10))
+        header = ttk.Frame(outer)
+        header.pack(fill="x")
+        ttk.Label(header, text="Manage terminology", font=("Segoe UI", 15, "bold")).pack(side="left")
+        ttk.Button(header, text="Save terminology", command=lambda: self.terminology.save()).pack(side="right")
+        ttk.Label(outer, text="Manage translation words and cleanup rules, then review names and numbers for speech.").pack(anchor="w", pady=(3, 10))
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
+        from .terminology_ui import TerminologyPanel
+        translation_page = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(translation_page, text="Transl: words / cleanup")
+        self.terminology = TerminologyPanel(translation_page, self)
+        self.translation_page = translation_page
+        self.synth_details = ttk.Frame(outer)
+        self.synth_details.pack(fill="x")
         self.trees, self.tab_kinds = {}, {}
         self.sort_orders = {kind: ("status", False) for kind in ("word", "number")}
         self.heading_labels = {}
         self.unchecked_only = tk.BooleanVar(value=False)
         self.changed_only = tk.BooleanVar(value=False)
         columns = ("time", "word", "latin", "cyrillic", "status")
-        for kind, title in (("word", "Names / Latin words"), ("number", "Numbers")):
+        for kind, title in (("word", "Synth: names / Latin words"), ("number", "Synth: numbers")):
             page = ttk.Frame(self.notebook)
             self.notebook.add(page, text=title)
             self.tab_kinds[str(page)] = kind
@@ -92,7 +102,7 @@ class PronunciationReviewWindow:
         self.tree = self.trees["word"]
         self.notebook.bind("<<NotebookTabChanged>>", self.switch_tab)
 
-        editor = ttk.LabelFrame(outer, text="Selected candidate", padding=8)
+        editor = ttk.LabelFrame(self.synth_details, text="Selected candidate", padding=8)
         editor.pack(fill="x", pady=(10, 8))
         editor.columnconfigure(1, weight=1)
         self.word_label = tk.StringVar()
@@ -157,7 +167,7 @@ class PronunciationReviewWindow:
         registry = self.application_config["synthesize"]
         selected_model = self.preview_defaults.synth_model or registry.get("default_models_by_language", {}).get(target_language) or registry["default_model"]
         self.initial_preview_model = selected_model
-        preview_controls = ttk.LabelFrame(outer, text="Listen to the selected sentence", padding=6)
+        preview_controls = ttk.LabelFrame(self.synth_details, text="Listen to the selected sentence", padding=6)
         preview_controls.pack(fill="x", pady=(0, 8))
         self.model_value = tk.StringVar(value=selected_model)
         self.voice_value = tk.StringVar(value=self.preview_defaults.voice or "")
@@ -186,7 +196,7 @@ class PronunciationReviewWindow:
         self.preview_activity = ttk.Progressbar(playback, mode="indeterminate", length=100)
         self.last_synthesis_serial = None
 
-        buttons = ttk.Frame(outer)
+        buttons = ttk.Frame(self.synth_details)
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Identify problems", command=self.identify).pack(side="left")
         ttk.Button(buttons, text="Transliterate all", command=self.transliterate_all).pack(side="left", padx=(6, 0))
@@ -195,13 +205,14 @@ class PronunciationReviewWindow:
         self.ignore_button = ttk.Button(buttons, text="Ignore / keep original", command=self.toggle_ignore)
         self.ignore_button.pack(side="left", padx=(6, 0))
         save_buttons = ttk.Frame(outer)
+        self.save_buttons = save_buttons
         save_buttons.pack(fill="x", pady=(8, 0))
         ttk.Button(save_buttons, text="Save", command=self.save).pack(side="left")
         ttk.Button(save_buttons, text="Save and close", command=self.save_and_close).pack(side="right")
         ttk.Button(save_buttons, text="Close", command=self.close_window).pack(side="right", padx=(0, 6))
         self.save_status = tk.StringVar(value="All changes saved")
         ttk.Label(save_buttons, textvariable=self.save_status).pack(side="left", padx=12)
-        prepared_panel = ttk.LabelFrame(outer, text="Prepared sentence (last synthesis)", padding=6)
+        prepared_panel = ttk.LabelFrame(self.synth_details, text="Prepared sentence (last synthesis)", padding=6)
         prepared_panel.pack(fill="x", pady=(8, 0))
         self.prepared_sentence_text = tk.Text(prepared_panel, height=2, width=1, wrap="word", state="disabled")
         prepared_scroll = ttk.Scrollbar(prepared_panel, orient="vertical", command=self.prepared_sentence_text.yview)
@@ -209,13 +220,15 @@ class PronunciationReviewWindow:
         self.prepared_sentence_text.pack(side="left", fill="both", expand=True)
         prepared_scroll.pack(side="right", fill="y")
         self.status = tk.StringVar(value=f"Transliteration map: {pair}")
-        ttk.Label(outer, textvariable=self.status, wraplength=1000).pack(anchor="w", pady=(8, 0))
+        ttk.Label(self.synth_details, textvariable=self.status, wraplength=1000).pack(anchor="w", pady=(8, 0))
         self.root.protocol("WM_DELETE_WINDOW", self.close_window)
         self.preview_poll = self.root.after(100, self.poll_preview)
         self.populate()
-        if not self.tree.get_children() and self.trees["number"].get_children():
-            self.notebook.select(1)
-            self.tree = self.trees["number"]
+        self.synth_details.pack_forget()
+        if target_language not in {"ru", "uk"}:
+            self.notebook.tab(1, state="disabled")
+            self.notebook.tab(2, state="disabled")
+            self.terminology.location.set(self.terminology.location.get() + " — Synthesis review supports Russian/Ukrainian.")
         if self.tree.get_children():
             first = self.tree.get_children()[0]
             self.tree.selection_set(first)
@@ -405,6 +418,16 @@ class PronunciationReviewWindow:
             self.apply_sort(kind)
 
     def switch_tab(self, _event=None):
+        if hasattr(self, "translation_page") and self.notebook.select() == str(self.translation_page):
+            if not self.autosave_before_navigation():
+                previous = next(page for page, kind in self.tab_kinds.items() if self.trees[kind] is self.tree)
+                self.notebook.select(previous)
+                return
+            self.stop_preview()
+            self.synth_details.pack_forget()
+            return
+        if hasattr(self, "synth_details"):
+            self.synth_details.pack(fill="x", before=self.save_buttons)
         tree = self.trees[self.tab_kinds[self.notebook.select()]]
         if tree is self.tree:
             return
@@ -705,6 +728,24 @@ class PronunciationReviewWindow:
             self.schedule_autosave()
         self.status.set("Accepted." if following is not None else
                         "All visible entries in this tab have been checked.")
+
+    def confirm_current_review(self):
+        """Explicit Save confirms only the displayed row; autosave never does."""
+        index = self.editor_index
+        if index is None or not hasattr(self, 'candidates'):
+            return True
+        item = self.candidates[index]
+        if item.get('kind') == 'number' and not item.get('ignored'):
+            from .number_harmonization import format_number
+            try:
+                format_number(item.get('latin_pronunciation'), self.target_language, self.number_settings)
+            except ValueError as error:
+                self.status.set(str(error))
+                return False
+            item['transliteration_status'] = 'manual'
+        item['accepted'] = True
+        self.saved = False
+        return True
 
     def update_preview_voices(self):
         model = self.application_config["synthesize"]["models"].get(self.model_value.get(), {})
@@ -1087,8 +1128,14 @@ class PronunciationReviewWindow:
         return self.saved or self.persist_changes()
 
     def save(self):
+        if hasattr(self, "terminology") and not self.terminology.save():
+            return False
+        if hasattr(self, "translation_page") and self.notebook.select() == str(self.translation_page):
+            return True
         self.commit_editor_without_refresh()
         previous = self.editor_index
+        if not self.confirm_current_review():
+            return False
         rows = self.tree.get_children()
         following = previous
         if previous is not None and str(previous) in rows:
@@ -1113,11 +1160,21 @@ class PronunciationReviewWindow:
         return True
 
     def save_and_close(self):
+        if hasattr(self, "terminology") and not self.terminology.save():
+            return
         self.commit_editor_without_refresh()
+        in_translation = (hasattr(self, 'translation_page') and
+                          self.notebook.select() == str(self.translation_page))
+        if not in_translation and not self.confirm_current_review():
+            return
         if self.persist_changes():
             self.destroy()
 
     def close_window(self):
+        if hasattr(self, "terminology") and self.terminology.dirty:
+            choice = self.messagebox.askyesnocancel("Save terminology?", "Save terminology changes before closing?", parent=self.root)
+            if choice is None or (choice and not self.terminology.save()):
+                return
         self.cancel_autosave()
         self.commit_editor_without_refresh()
         if self.saved:

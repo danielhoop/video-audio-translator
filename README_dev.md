@@ -4,6 +4,253 @@ User installation, command arguments, examples, and troubleshooting are in
 [README.md](README.md). This guide covers implementation and extension points.
 Project decisions and working conventions are maintained in [AGENTS.md](AGENTS.md).
 
+## Launcher input
+
+All CLI questions use `interaction.read_input`. It delegates to ordinary terminal
+input unless the launcher enables its input transport. `CommandProcess` then opens
+a stdin pipe and enables `VIDEO_AUDIO_TRANSLATOR_GUI_INPUT` for the child. Questions
+travel as newline-delimited `VAT_INPUT` JSON records on merged output; answers
+travel as JSON lines on stdin. The output window shows a dialog with recent output
+for context. Cancellation sends JSON null, treated as EOF by the normal decline
+handlers. Explicit overwrite/setup policies still bypass questions as usual.
+Setup restart children inherit the transport; ordinary scripts retain noninteractive
+failure behavior. Error pauses are suppressed in the launcher because its output
+window remains open. New CLI questions must use this shared helper.
+
+## Translation assessment adapters
+
+`assess-translation` is implemented in `translation_assessment.py`, independently
+of translation inference, pipeline orchestration, dictionary review and GUI saves.
+Only this command writes assessments; adapters receive text, not document paths,
+and return results rather than editing the target document. Built-in scripts are
+installed from the `assessment_adapters` Python package. External scripts are
+selected by exact filename with `--adapter-directory` and `--adapter`.
+
+Register every adapter under `translation-assessment.adapters` in application or
+project configuration. For example:
+
+```json
+{
+  "translation-assessment": {
+    "adapters": {
+      "my_llm.py": {
+        "options": {
+          "model": {"type": "str", "default": "my-model"},
+          "temperature": {"type": "float", "default": 0.0, "minimum": 0, "maximum": 2}
+        }
+      }
+    }
+  }
+}
+```
+
+Supported option types are `str`, `int`, `float`, `bool`, `dict`, with optional
+`minimum`/`maximum` and `choices`. `--backend-option` uses the existing typed parser;
+unknown/duplicate options are rejected. `validate-config` validates these
+declarations without importing or executing adapter files. Command-level defaults
+belong in `defaults.assess-translation`; model/effort defaults belong in the adapter
+option declarations. External scripts use the current Python interpreter and
+inherit its environment; configure credentials through the relevant provider.
+
+The program executes `[sys.executable, adapter_path]` without a shell. Read one
+UTF-8 JSON object from stdin. The request contains `protocol_version: "1.0"`,
+`instructions`, `options`, explicit `source_language`/`target_language`,
+`documentary_context`, `response_schema`, and `batch` with `preceding_context`
+and `items`. Items contain stable request IDs, source/target IDs, source/target
+text, timings and a text fingerprint. Context-only units need no results.
+
+Write exactly one JSON envelope to stdout:
+
+```json
+{"protocol_version":"1.0","raw_response":"{\"items\":[{\"id\":\"assessment-000001\",\"quality\":\"good\",\"reason\":null,\"corrected_text\":null,\"words\":[]}]}"}
+```
+
+Medium/poor items must include nonempty `corrected_text` containing the rewritten
+whole target-language assessment unit, in addition to reason/words. Good provider
+items include `corrected_text: null` and `reason: null`; persistence omits both.
+The bundled schema and prompt are part of cache identity, so older outcomes lacking
+the new rewrite cannot masquerade as a current result. `--omit-good` only affects
+current-run publication and is excluded from inference identity. Complete batch
+cache outcomes are retained. `collect_terminology` normalizes Unicode/whitespace
+and deduplicates exact language-pair/source/target suggestions, retaining differing
+translations as distinct candidates and merging occurrence IDs and wrong forms.
+
+`raw_response` may instead be a parsed JSON object. An adapter failure can return
+an `error` string alongside any available `raw_response`. Send diagnostic logs to
+stderr. Do not retry provider requests automatically. The shared command handles
+batch validation, failure reporting, persistence and explicit retries. The schema
+requires `reason: null` for good outputs to accommodate strict structured-output
+providers; persistence removes that field. Poor/medium results require a reason.
+Every requested ID must occur exactly once, with no unknown IDs. A malformed batch
+is rejected as a whole; its raw output remains available.
+
+The Codex adapter uses saved CLI authentication, `--ephemeral`, read-only access,
+an empty temporary working folder, disabled project document loading and ignored
+user configuration. It sends the full prompt over stdin and reads only
+`--output-last-message`, constrained by `--output-schema`. On Windows it resolves
+the npm launcher through Node instead of running a shell shim. It does not install
+Codex or authenticate automatically. The outer adapter timeout terminates the
+process tree. `gpt-6-luna`/`low` are the preliminary configured defaults, verified
+against the official model documentation and local Codex model catalog on
+2026-10-30. No price or quality guarantee is inferred from these defaults.
+
+Speech matching follows `original_transcription` and `source_segment_ids` through
+each language hop; matching source IDs also require matching stored timing.
+Connected components group split/merged targets sharing source IDs, preventing
+false omissions from comparing partial translations against whole source segments.
+Visual matching expands `merged_from` into leaf IDs, rejects ambiguous coverage,
+and checks source media identity. IDs are scoped by their document ancestry;
+timestamps alone never establish correspondence. Visual mirror suggestions search
+same-directory JSONs for compatible shared-language pivots and emit escaped shell
+commands with explicit input/output directions; they never perform mirroring.
+
+`translation_assessment` is a namespaced extension containing `schema_version`,
+`latest_run`, and `runs` keyed by a deterministic fingerprint. Reports retain the
+actual assessed source/target text, IDs, timings, context, options and artifact
+locations. Text fingerprints are snapshots, not automatic edit hooks; consumers
+must compare current text/timing before displaying old annotations as current.
+Different runs are retained for audit. `review-translation` uses
+`translation_review.py` for its headless session and `translation_review_ui.py`
+for Tk. The main launcher's parser-driven forms expose both assessment and review.
+Loading/saving runs off Tk's thread; input mutations are blocked during publication.
+Phrase decisions preserve segment IDs/times, invalidate stale derived speech/word
+fields when text changes, and optionally regenerate SRT plus cue ownership. Review
+metadata retains the model's original assessment and the user's current text.
+Missing/omitted assessments remain manually reviewable; good entries can be
+recovered from matching request/result artifacts for the All/Good filters.
+First-save backups and content fingerprints protect JSON/SRT. Config publication,
+JSON replacement and SRT replacement are individually atomic, not transactional;
+failed saves retain pending edits and word decisions for retry.
+
+Movie-language-config `translation_suggestions` entries contain explicit
+source/target languages and text, status (`automatic`, `approved`, `rejected`),
+attested `wrong_translations`, and origin run/assessment IDs. Automatic proposals
+are active fallbacks as explicitly requested; manual `translation_extension`
+memory wins, followed by approved proposals. Conflicting proposals without a
+single winner are inactive. Reassessment merges origins without revoking decisions.
+`save_translation_reviews` publishes approved/rejected word decisions together;
+approvals also update active translation memory. Source/target terms are directional
+and case-sensitive. No transitive DE→EN→RU glossary inference is performed.
+
+`apply_translation_suggestions` supports source-conditioned whole-word/phrase
+correction of attested wrong target wording in longer visual labels. It applies
+longest-first in one regex pass and does not guess morphology. Both fresh and
+cached visual translations get current terms after cleanup; model caches retain
+raw output and need no invalidation when terminology changes. Visual GUI
+retranslation uses the same helper. Exact full-label memory is resolved before
+inference. Only user-approved vocabulary extends native dictionary coverage;
+automatic terminology is not silently marked dictionary-approved.
+
+Resume identity includes the prompt/schema version, selected languages, complete
+unit content/grouping, context, options, adapter path/file hash and batch controls.
+Each batch also validates its request fingerprint and successful cached results.
+Successful and failed outcomes are durable. After the full initial queue, unreadable
+JSON/schema responses get one automatic recovery pass in newly grouped batches
+with half the original size limit, minimum one. Retrying batches carry an additional
+JSON-format reminder and use the full original timeline for preceding context.
+The retry queue is fixed before this second pass, so another failure never schedules
+a third attempt. Process/timeout/oversize errors are excluded. Each batch records
+its initial/retry phase; final annotations replace prior errors and preserve
+`attempt_history`. Counts/exit status are computed from final unique unit outcomes,
+and `retry_summary` records recovery. Omitted-good recovery and Add missing inspect
+successful retry artifacts just like initial artifacts. Remaining failures need
+an explicit subsequent run (`--retry-failed` or Add missing) for another attempt.
+Retries use unique artifact names so prior provider evidence stays
+intact. Interrupted calls without a complete outcome may repeat on resume.
+Changing the adapter's imported helpers or the provider's underlying model under
+an unchanged name is not automatically detectable; use `--no-resume` if needed.
+
+Completed batches are saved before target publication. Target/source content
+fingerprints detect external edits; output replacement is atomic. The writer
+preserves arbitrary document fields and numeric precision, without transcript
+export normalization or SRT regeneration. Tests cover fake subprocess adapters,
+DE→EN→RU provenance, visual merges, immediate console/mirror guidance, strict IDs,
+failure continuation, explicit retry, resume and external-file protection.
+
+Validation on 2026-10-30: 17 assessment tests and 50 related configuration,
+language-config, visual-pivot and translation-cleanup tests passed; packaged
+configuration validation also passed. A three-unit live Codex CLI smoke test
+using `gpt-6-luna`/`low` returned valid schema-conforming results and identified a
+literal Russian rendering of Milchstraße, proposing Млечный Путь. It rated the
+nonstandard Russian term коричневые карлики for brown dwarfs as good, missing
+the conventional бурые карлики. This confirms transport/validation and demonstrates
+that low-effort model ratings are advisory, not a reliable terminology guarantee.
+Only artificial fixtures were submitted; no production documentary was assessed.
+
+The subsequent rewrite/terminology/GUI extension passed 136 focused tests:
+20 assessment, 10 speech-review, 32 launcher, 14 movie-language-config,
+5 visual-retranslation and 55 video-translation tests, plus configuration
+validation. The updated live fixture returned a complete correction and one
+deduplicated automatic term; `--omit-good` removed two good annotations while the
+review session recovered both from cache. Tk load/save workers retain only
+headless sessions and queues, so final Tk references are released on the GUI
+thread rather than during background-thread/interpreter cleanup.
+
+Speech review also has an independent Terms notebook tab. Its deduplicated session
+index merges current-pair assessment words, run terminology and movie-config
+suggestions/manual memory. It includes config-only terms without row references.
+Search/filter operations work directly on that index; decisions propagate to
+every associated phrase's word-review metadata without approving the phrases or
+editing transcript text. Both tabs share the same pending-word queue and atomic
+movie-config publication. Optional phrase navigation provides context only.
+
+The phrase action row has five controls: save current/done, accept-model/save/done,
+reject-model/save/done, transfer model text into the editor, and recover original. The first three
+dispatch the existing background save path immediately; completion refreshes the
+review filter only after persistence succeeds. Accept/reject are shortcuts for
+loading the model/original text and saving a review decision. Original per-segment
+target wording is persisted under `processing.translation_review.original_texts`,
+with assessment snapshots/first-review backup as compatibility fallbacks. Recovery
+only changes editor drafts. Grouped corrections are never redistributed silently.
+
+Phrase `review` now retains action/done, normalized `user_texts`, raw
+`user_input_texts`, original per-segment text, untouched model text, timestamps and
+history. Term `translation_suggestions[].review` similarly retains original,
+model, normalized/raw user text, action/status/done and history; movie-config
+validation checks this optional extension while accepting older entries. A
+transcript-local term snapshot also lives under `processing.translation_review.terms`.
+Accept/reject shortcuts preserve the draft they replace in their audit events.
+
+Term save applies a literal boundary-checked rule to the phrase's existing
+`review.user_corrected_text`, falling back to model correction/recorded text only
+when no user version exists. Each change is stored in `user_corrected_history`;
+latest per-term match evidence is in `term_integration`. Longer matching forms
+contain shorter forms as one occurrence. Multiple distinct occurrences, absent
+matches and conflicting overlaps are not guessed. Quote and punctuation handling
+uses escaped literals, not executable regex or recursive replacement. The previous
+user term is included when editing the same term again. Transcript segment text
+is unchanged until an explicit phrase save. Term saves do not complete a phrase
+or implicitly stage a currently typed phrase draft.
+
+Terms context shows source, recorded, raw model and stacked user sentence versions.
+Sentence review preloads the stacked candidate when term review is pending and
+uses the same themed button as its neighbors, with an inherited blue color style for Save current & mark done when a
+user-corrected version exists. The model-accept shortcut and model transfer
+continue to use raw model text, preserving a deliberate distinction from the
+user-corrected candidate. Both term editors expose the five matching actions.
+On Windows, the conditional blue style replaces only the native outer button
+painter with a stretchable blue image element: Vista otherwise ignores background
+colors. Normal focus/padding/label layout and the ordinary TButton style remain
+unchanged. Hover/pressed/disabled backgrounds have matching blue variants.
+
+All columns in the phrase, global-term and inline-term Treeviews have clickable
+headers. Sorting moves existing item IDs rather than recreating rows, preserving
+selection/drafts. Tables keep independent column/direction states and reapply them
+after rebuilding/filtering/saving. Time uses the raw numeric start rather than the
+formatted display; phrase counts use integers. Other columns use casefolded text.
+
+Existing assessments require an explicit add-missing/recreate/cancel decision.
+The terminal menu lists Cancel last and treats Enter/EOF as cancellation;
+noninteractive invocations require `--existing-assessments`. Add-missing matches
+semantic unit content/IDs/timings independently of newly assigned request IDs,
+retains old results/review decisions, and batches only missing work with context
+from the complete timeline. Retained provenance references previous runs. The
+shared `saved_assessment_items` helper recovers omitted good results from validated
+request/result artifacts and follows retained references with a memoized lookup;
+speech review uses the same helper. Recreate clears only assessment history on
+publication and bypasses cached outcomes, preserving source text, manual review
+decisions and movie terminology. Neither path deletes raw attempt artifacts.
+
 ## Development setup
 
 Use the virtual environment and editable installation described in the user guide.
@@ -229,6 +476,15 @@ Configured decimal values remain unchanged in JSON and in the configuration dial
 `merge_detection_overlap` creates detached detection settings with `int(round(value))`
 for pixel units; percentage units retain decimal precision. Both candidate filters
 and Auto merge use these resolved detection settings.
+Before noninteractive automatic merging, `visual_merge_timing.partition_merge_timing`
+finds spatially connected, simultaneously visible inputs and partitions them at
+constituent visibility boundaries. Original tracks remain hidden as history;
+independent fragments reference `merge_timing_source`, while their source records
+`merge_timing_partitions`. Unreviewed fragments use their own sample geometry for
+adjacency; reviewed/manual geometry is retained. Only equal-lifetime inputs are
+automatically combined, preserving standalone tails and gaps. Splitting a merge
+restores only its scoped fragments. Rerun replacement remaps partition references
+alongside ordinary merge IDs. Explicit manual merging retains its selected timing.
 Fresh translation is queued automatically after merging only when the JSON
 declares distinct source and target languages and the per-JSON boolean
 `processing.visual_review.auto_translate_after_merge` is true (default true).
@@ -510,8 +766,13 @@ explicit CLI arguments, command-owned input JSON metadata, optional partial
 `--project-config PATH`, then global configuration. `--config-precedence` accepts
 all four source names exactly once, separated by hyphens or commas. Missing values
 fall through per setting. A selected global config is overlaid on packaged config;
-project config is then layered against it according to the requested order. Input
-metadata defaults live only under `processing.command_defaults.<command>` unless a
+project config is then layered against it according to the requested order.
+When no explicit project path is supplied, CLI bootstrap resolves
+`config.project_default` from the global configuration only (default
+`media/config.json`, relative to cwd). An existing file is passed through the same
+project configuration path as an explicit selection; a missing file is ignored.
+`null` disables discovery. Project configuration cannot redirect this selection.
+Input metadata defaults live only under `processing.command_defaults.<command>` unless a
 command has an established, explicitly mapped metadata contract.
 
 The same file contains all public CLI defaults under `defaults.<command>`.
@@ -646,12 +907,12 @@ there is no blanket entity decoding or implicit whitespace normalization.
 Ordinary and multilingual translation checkpoints retain raw model responses.
 Cleanup runs once at export, so changing only cleanup rules can reuse the original
 inference checkpoint. Exported segments contain `translation_model_text` (original
-model response) and cleaned `text`; source/timing and embedded originals are untouched.
+model response) only when it differs from cleaned `text`; source/timing and embedded originals are untouched.
 `processing.translation_cleanup` records the effective rules. This processing-only
 configuration is separate from model identity; it does not invalidate raw caches.
 Visual caches similarly retain raw strings, with cleanup applied when assigning
 model-generated `translated_text`; copied targets/remembered user text are exempt.
-Visual tracks and review retranslation provenance retain `translation_model_text`.
+Visual tracks and review retranslation provenance retain `translation_model_text` only when it differs from the final translation.
 Speech-review Apply propagates the raw response in the sentence-correction audit
 and, for an entire translated segment, in that segment's backup field. Even an
 unchanged cleaned sentence can receive a new raw backup without rebuilding its SRT.
@@ -879,8 +1140,8 @@ Remembered whole-text translations override inference/cache results. `_examples`
 contains inactive examples and never contributes vocabulary or translations.
 Existing schema 1.0 pronunciation maps remain accepted. `prepare-speech` discovers
 the shared file when no map is selected; run also discovers it when pronunciation
-dictionaries exist and preparation is enabled. Standalone synthesis still requires
-an explicit map flag to rebuild prepared speech text.
+dictionaries exist and preparation is enabled. Standalone synthesis also discovers the movie dictionary unless disabled with
+`--pronunciation-map false`; missing discovered files are optional.
 
 `pronunciation.py` loads documentary UTF-8 JSON with schema_version `1.0` and
 `languages: {normalized_language: {original_word_or_phrase: pronunciation}}`.
@@ -889,13 +1150,12 @@ fields, and selects the exact resolved synthesis language. Empty dictionaries
 are allowed; absent requested languages are errors. Keys and values must be
 nonempty strings, and keys cannot have surrounding whitespace. Paths resolve
 against cwd. CLI `--pronunciation-map` belongs to defaults.synthesize and run
-inherits it via RUN_DEFAULT_SOURCES. Standalone synthesize requires an explicit
---pronunciation-map flag to apply a map; its configured map default is retained
-for pipeline inheritance. validate-config validates configured maps under both
+inherits it via RUN_DEFAULT_SOURCES. Standalone synthesis honors an explicit/configured path, otherwise discovers the
+movie dictionary if present; `--pronunciation-map false` disables discovery. validate-config validates configured maps under both
 defaults.synthesize and defaults.prepare-speech; pipeline preflight validates
 the selected map before media/dependency setup, even with validate-config skipped.
 
-prepare-speech (or standalone synthesis with an explicit map) applies documentary entries before adapter normalization,
+prepare-speech (or standalone synthesis with a loaded map) applies documentary entries before adapter normalization,
 with Unicode word boundaries, longest match first at each input position and
 one nonrecursive regex pass. Documentary matches are case-sensitive. CLI/backend
 pronunciation_overrides > documentary entries > model-profile entries; precedence
@@ -1301,7 +1561,40 @@ true. Reject sequential timing when enabled. Before writing a passage into AAC,
 generate/reuse its base-speed clip and calculate overlap with the next source
 start from its own source start, excluding inherited playback delay. If overlap is
 positive, retry at
-`min(2.0, current_speed * (1 + overlap_seconds / current_clip_duration))`.
+`candidate = current_speed * current_clip_duration / source_window_duration`,
+then apply the selected model's `dynamic_speed_increase` correction once to that
+**total candidate**, and cap the result at `--speedup-max` (default 2.0).
+Validate a finite limit in [0.5, 2.0], at least the requested speed when
+auto-speedup is enabled. `defaults.synthesize.speedup-max` is inherited by run
+via RUN_DEFAULT_SOURCES; do not duplicate it under defaults.run. Stop retries
+at the configured limit and record it as `auto_speedup_settings.maximum_speed`.
+The limit is not part of clip identity; actual generated speed remains in the key. No hardcoded margin is added.
+
+Each model may declare:
+```json
+"dynamic_speed_increase": {
+  "fixed_factor": {"enabled": true, "value": 1.01},
+  "lookup_table": {"enabled": false, "value": {}}
+}
+```
+
+The methods are mutually exclusive; an absent section or both disabled means
+no correction. Fixed factors must be finite numbers >=1. Lookup values are
+positive finite numbers keyed by unique positive finite numeric strings. The
+lookup table must be nonempty when enabled. Parse/sort keys numerically and
+interpolate linearly; outside the table (including above its maximum), or when
+the interpolated value is <=1, use factor 1. Never re-lookup the corrected speed.
+Kokoro enables the measured 1.00–1.46 lookup table; Silero enables fixed 1.01.
+Piper models have no correction by default. `validate-config` and synthesis
+validate settings without loading inference libraries.
+
+The report records the resolved settings under
+`auto_speedup_settings.dynamic_speed_increase`, the formula, and the speed cap.
+Each retry records `method`, `uncorrected_total_speed`, `lookup_value` (null
+outside the table), `correction_factor`, `corrected_total_speed`, `speed`, and
+`speed_capped`. Correction configuration is excluded from clip identity;
+actual selected speed remains part of each clip key.
+
 By default apply the formula once using requested base speed and original clip
 duration. --retry-speedup [true|false] defaults false and requires --auto-speedup;
 only when enabled allow up to three adjustments, with subsequent attempts using
@@ -1318,7 +1611,12 @@ keys. On restart, replay selection using cached base/variant clips. Store select
 speed, initial duration, retry candidates, own source-timeline overlap, inherited
 delay, inherited overlap (actual overlap minus own overlap), actual-timeline overlap and
 stop reason per passage. The top-level speed stays the requested base speed.
-The final overlap summary is calculated from selected clip durations. Residual
+The final overlap summary is calculated from selected clip durations. Its
+recommended speed starts with `requested_speed * (1 + overlap_fraction)` and
+applies the same model correction once to the total estimate. Store the
+calculation under `overlap_diagnostics.suggested_speed_correction`; retain the
+uncapped corrected estimate in `suggested_speed` so warnings can explain values
+above 2.0 instead of suggesting unsupported commands. Residual
 overruns still shift later speech and retain the usual warning behavior. Warning
 threshold is independent of whether auto-speedup retries a passage.
 
@@ -2047,8 +2345,15 @@ discovers these boolean fields from the CLI; `run` shows it on its visual-text p
 and inherits the standalone visual default through `RUN_DEFAULT_SOURCES`.
 Explicit run overrides also reach text-enabled mux; otherwise mux retains its own
 configured policy. Render reports store `hide_text_for_review`. Review previews
-follow the inclusive default. Disabled regions, pending/missing translations and
-already-target-language tracks retain their original pixels in either mode.
+follow the inclusive default. Disabled regions and pending/missing translations
+retain their original pixels in either mode. Enabled already-target-language
+tracks retain their original pixels unless covered by the completed overlay layout
+or its source erasures. Covered tracks join rendering with their saved target text;
+layout restarts and checks the remaining originals again until no more are covered.
+Preview and export use the same per-frame selection, including motion and erasure
+geometry in the layout cache. `overlap_layouts` records drawn placements and
+`preserved_ids` for untouched originals. The existing bounded layout and minimum
+font-size fallback still apply to crowded frames.
 Explicit `reviewed: true` accepts the operator's corrections. Moving text,
 complex backgrounds, low estimated contrast and angled source lettering are
 informational notes that do not block rendering.
@@ -2078,7 +2383,13 @@ detection count; correcting fragmented OCR therefore restores normal font sizing
 Original OCR lines and `line_count` metadata remain intact.
 `_manual_ocr_request` is an immutable request ID processed by
 `ManualOCR` in `ReviewSaveQueue` before translation and dictionary assessment.
-It decodes original video pixels (never annotated/resized review JPEGs), applies
+The frame-image context menu offers `Load original frame`, decoding off Tk's
+thread with the recorded video stream, timestamp and time origin. Missing video
+errors include the recorded path. Successful loads are retained in the session's
+transient `original_frames` map; they bypass saved JPEGs in previews and manual
+OCR, without changing files or JSON. Navigation/session checks discard stale UI
+results. Without an explicit load, manual OCR uses the normal saved-picture/video
+fallback policy and rescales saved pictures to source coordinates. It applies
 the selected quarter-turn to the crop, and reuses the recorded local OCR adapter,
 model and options. Zero degrees leaves ordinary horizontal text upright. Manual
 OCR groups detections with at least half-height vertical overlap into reading
@@ -2086,6 +2397,13 @@ rows, joins each row left to right with spaces, and separates rows with newlines
 Every row member must overlap every other member to avoid chaining distinct rows.
 It retains individual detection polygons; manual `line_count` counts reading rows.
 Complete request results are reused across queued snapshots.
+After recognition, manual OCR uses `select_source_language` with the document's
+primary/secondary languages and recorded dictionary thresholds (current config
+fills missing thresholds). Language and `language_evidence` are cached with the
+OCR result before translation and dictionary assessment. Primary-only documents
+do not load word frequencies; ambiguous evidence retains the primary language.
+Pending explicit language selections survive result merging. Text already in
+the target language passes through review translation without model setup.
 Successful text queues the normal translation request; empty/error results keep
 the editable region. Result merging checks the request ID and preserves later
 edits, inclusion decisions and deletions. Undo supports both adding and removing
@@ -2301,7 +2619,7 @@ Similar-frame parent groups
 ---------------------------
 `visual_harmonization.harmonize_document` now runs after automatic spatial OCR
 merging and before family grouping. It is independent of inference and media.
-Thresholds live in top-level `text-harmonization`, with CLI overrides on
+Harmonization and gap-fill thresholds live separately in top-level `text-harmonization`, with CLI overrides on
 `translate-video-text` and `harmonize-video-text`. The latter preserves its input,
 writes a complete `.harmonized.json` visual artifact and rebuilds families.
 
@@ -2318,12 +2636,22 @@ translation text. Original digit sequences must match exactly before punctuation
 removal, so `20.5` cannot accidentally become equivalent to `205`.
 Matches are anchored to the first element to prevent cumulative spatial
 or spelling drift, and assigned exclusively in timestamp/distance/ID order.
-Consecutive detections must satisfy both sample and seconds bounds; only bracketed
-gaps are filled. Known cuts and protected/numerically different intervening regions
+Consecutive detections must satisfy the harmonization sample and seconds bounds;
+only bracketed gaps are filled. Gap-fill independently checks its own sample and
+seconds bounds, then records every inferred sampled frame on the root as an
+`inserted_observations` entry. Known cuts and protected/numerically different intervening regions
 stop bridging. Concurrent labels remain separate. Explicit review/history, manual
 regions, hidden intervals and incompatible translations are protected. Automatic
 spatial merges carry `automatic_merge`, distinguishing their merge-only history
 from manual merges; only contiguous automatic merge spans are eligible.
+Untouched fragments created by automatic merge-timing partitioning are also eligible
+when their single display span matches their full interval. Reviewed or manually
+changed fragments remain protected.
+When a harmonized full label spans automatic fragments contained more than 95%
+inside its nearby observed box, suppress those fragments over the overlapping
+interval before they can form redundant groups. Use the observed enclosing box
+before median stabilization; preserve language, rotation, digit and review guards.
+Store original/applied states and containment reasons in the group for reversal.
 
 Each root retains its ID, text and raw observations, uses coordinate medians as its
 fixed bbox/polygon, and extends to the last member's end. Its `harmonization`
@@ -2341,6 +2669,18 @@ candidate reuses the same root ID. Raw
 `frame_ocr` remains unchanged. `family_frames` replaces only harmonized geometry
 and suppressed membership for grouping; `TextMotion` excludes stable roots from
 interpolation so rendering cannot reintroduce jitter.
+
+Harmonization and gap-fill each have independent sampled-frame and seconds limits,
+stored as `harmonization_lookahead_frames/seconds` and `gap_fill_lookahead_frames/seconds`
+under `text-harmonization`. Each frame limit defaults to 999999; the harmonization
+seconds limit defaults to 10 and gap-fill to 3. Both seconds comparisons include
+0.01 seconds for timestamp rounding.
+For every joined pair, gap-fill adds `inserted_observations` to the root for every
+`frame_ocr` sample strictly between their observed timestamps when both gap-fill
+limits pass. Each record carries the stable root bbox/text and `inserted: true`.
+These inferred records drive frame membership while original OCR observations and
+the raw `frame_ocr` summaries remain unchanged. The gap-fill records are included
+in the harmonization group's applied state so undo/recalculation can remove them.
 
 Actual groups require at least two distinct member elements; observation count
 alone is insufficient. A lone track with varying sampled bboxes instead gets a
@@ -2384,18 +2724,158 @@ a shared tint to its visible members, preserving status tags; dictionary cell
 refreshes retain this highlight. Detection settings carry through from candidate
 analysis to manual application.
 
-After OCR, `visual_frame_similarity.group_similar_frames` compares each eligible
-sample to later frames in a lookahead window using `similar_rectangle_frames` only.
-It checks at least the configured number of following samples, extending beyond
-the time window when needed. Defaults are 60 seconds, 60 samples, 3% normalized
-corner difference, 20% rectangle-count tolerance and the second matching sample
-as parent. The group is stored in `processing.visual_review.similar_frame_groups`
-and copied to translated JSON. `group-similar-frames` rebuilds these groups on an
-existing JSON with command-line overrides. `translate-video-text --regroup`
-dispatches to the same runner before video, language, dependency or model setup.
-It accepts both OCR and translated visual JSON, defaults to in-place publication
-with tri-state overwrite approval, and supports a separate `--output` JSON.
-Only `similar_frame_groups` is replaced; content and review decisions are retained.
+Frame families and similar-text grouping serve different purposes:
+
+Family comparison filters out disabled tracks and tracks hidden at the sampled
+timestamp before counting or pairing rectangles. A frame with no included visible
+rectangles is treated as empty; raw OCR frame summaries remain unchanged.
+
+Consecutive sampled frames without text rectangles form one family in either
+builder, without a lookahead time limit. A frame with text or an unselected frame
+ends the run; families contain at least two frames and use the configured parent position.
+
+| Rule | Frame-family creation | Automatic text harmonization | Text → similar texts review |
+| --- | --- | --- | --- |
+| Unit | Entire sampled frame | Repeated detections of one stationary label | Independent individual text elements |
+| Default position tolerance | Below 3% | At most 3%, configured separately | Below 3% when position checking is enabled |
+| Text check | Required for each paired rectangle; at most 10% difference | Required; at most 10% difference | Enabled by default; at most 3% difference plus 20% length tolerance |
+| Search reference | Previous matching frame in dynamic mode; first frame in static mode | First text element, preventing accumulated position/spelling drift | Each selected reference compared independently with candidates |
+| Time limits | Dynamic: 60 seconds from the starting frame; static: 60 seconds, extended if needed to compare 60 following samples | Each next detection must be within 10.01 seconds by default (10 seconds plus rounding tolerance) and the optional sampled-frame cap, default 999999 | No time limit or early stop at an intervening mismatch |
+| Result | Disjoint parent/child frame families | One root text element with stable geometry and redundant detections suppressed | User-selected copying of reference text/review decisions |
+
+For family creation, normalize horizontal coordinates by frame width and vertical
+coordinates by frame height, then average the absolute corner-coordinate differences.
+A rectangle pair counts only if **both** this position test and its text-distance
+test pass. Pairings are one-to-one: a destination box cannot satisfy two source
+boxes. Rectangle counts may differ by at most 20% of the reference count, and
+**more than 80% of reference boxes** must have valid position-and-text matches.
+Exactly 4/5 is insufficient; 5/6 qualifies. The count tolerance controls both count
+difference and the required coverage (`coverage > 100 - tolerance`); zero tolerance
+requires a perfect 100% match. The independent family text threshold defaults to
+10%; **100% disables the text check**, retaining position/count/coverage checks.
+
+Family text distance is Levenshtein character edits divided by the average of the
+two text lengths, expressed as a percentage. Comparison uses trimmed, original
+sampled OCR where available, falling back to stored source text. Harmonized roots
+use their consolidated source wording. Case and internal punctuation/whitespace
+remain significant; family building does not change the text. Both static and
+dynamic family builders use the same paired-box rule. Dynamic stops at the first
+failing frame and never extends its time window; static can skip failing frames.
+A family needs at least two members. The second member becomes the parent by
+default (configurable); all other members, including the first, become children.
+
+Automatic text harmonization uses a separate text comparison: NFC normalization,
+letters/numbers and collapsed word spaces, with punctuation removed and case
+retained; Levenshtein edits are divided by the longer normalized text length.
+Original digit sequences must match exactly, as must language and rotation.
+Existing translations must agree when both are present. It does not join
+simultaneous labels or cross known scene cuts/protected conflicting regions.
+Reviewed/manual/protected edits are preserved. It retains the first element's
+wording, uses median observed box coordinates, and fills only short gaps bounded
+by actual detections. The interval between matching detections defaults to 10 seconds,
+with 0.01 seconds added for timestamp rounding. The optional frame limit defaults to
+999999, so it is effectively inactive unless set lower.
+Its 3% position default is independent of family/review position settings and remains
+adjustable through `--text-position-percent`.
+
+The review-window **Text → similar texts** search is separate from automatic
+harmonization. It can compare rectangle position, text, or both using And/Or;
+**Source text** compares original OCR, **Final text** compares corrected source
+with OCR fallback, and **Translation** compares target text. Include already
+accepted and Hide children control candidate visibility. Every candidate is
+checked independently; dynamic frame-family settings do not restrict this search.
+
+`visual_frame_similarity.group_similar_frames` supplies aligned `rectangle_texts`
+to `similar_rectangle_frames(..., text_threshold=...)`. Text constraints filter
+edges before the one-to-one assignment; this avoids accepting a positional pairing
+and then comparing unrelated frame-level text. Other rectangle-only review/copy
+comparisons retain their existing behavior when the optional threshold is absent.
+The resolved threshold is recorded as `text_percent` in each family's `settings`.
+`video-translation.similar_frame_text_percent` supplies the compiled/config default
+10; `--family-text-threshold` overrides it for OCR and regrouping, and the regroup
+dialog exposes the same value. Harmonization-triggered rebuilding, inserted frames
+and rerun OCR also use the resolved family threshold. Harmonization position uses
+its separate `text-harmonization.position_percent` key (default 3), with saved
+per-document settings and `--text-position-percent` overrides retained.
+
+`group-similar-frames` and `translate-video-text --regroup` rebuild families from
+existing OCR/translated JSON before media, dependencies or model setup. They support
+in-place tri-state overwrite protection or a separate output. Text, translations
+and review decisions are retained; family metadata records the matching settings.
+
+Releasing children records frame-name → parent-frame-name links under
+`processing.visual_review.former_parents`, in the same undoable publication.
+`visual_parent_unlink.prepare_unlink_parent_text` subtracts released frame windows
+from former-parent tracks' `display_spans`, without family propagation. It rejects
+selections containing current children, preserves unrelated intervals and tracks,
+and snaps sub-millisecond sample-boundary gaps to avoid residual text flashes.
+Releasing does not change text content or review decisions.
+Image element menus use native-video coordinates after accounting for preview
+scaling and padding. `visual_extension.prepare_extension` adds selected sample
+windows to one track's `display_spans` and removes local hiding in those windows;
+it never copies other regions or propagates family decisions. Extension mode
+freezes the source session/element while target selection changes.
+Completed manual OCR merges only recognition and translation result fields into
+the current track. It preserves current merge membership, geometry, display
+windows and review decisions, so older worker results cannot resurrect merged
+constituents. A new merge does not inherit a constituent's pending OCR request.
+Splitting queues only missing translations on restored, nonempty direct constituents
+in the split transaction, retaining existing request IDs and user translations.
+Already-target-language constituents receive literal passthrough. The ordinary
+ordered CPU review translation queue executes these requests.
+
+OCR inclusion defaults to `[a-zA-Z]` at the `single` stage. CLI options
+`--ocr-include` and `--ocr-include-stage single|merged` are recorded as
+`processing.ocr_include` (string or null) and `processing.ocr_include_stage`.
+`false`, an empty CLI value, and false/null configuration values disable the regex.
+The single stage tests raw detections before merges, while the merged stage tests
+all final visible blocks, including unmerged text, after automatic merging.
+Minimum OCR length remains separate. Nonmatching text is retained in JSON with
+`automatic_discard.reason=ocr-include-no-match`, its pattern and character count.
+Per-JSON threshold controls update the recorded pattern/stage, reassessing automatic
+decisions without reopening explicit review decisions or rerunning inference.
+Rebuilding merge structure for a changed stage requires OCR rerun. Manual-box OCR
+uses the saved settings, retains empty/error placeholders for editing, and does not
+override explicit inclusion decisions. Configuration mirroring round-trips both settings.
+
+Image left-click hit testing shares the native-coordinate element menu resolver.
+It selects visible table rows without lifting filters and explains a filtered-out
+target. A scoped image-selection context retains the clicked sample for shared text.
+Previous/next frame navigation uses the full chronological inventory and sets the
+existing selected-frame filter, remaining navigable when a sample has no elements.
+Containing-element frame navigation includes raw timing, recorded observations and
+review references regardless of rejection/local hiding; display-only navigation
+continues to use effective motion/visibility spans.
+
+Preview playback speed (0.5–2.0) is saved under `video_preview.playback_speed`.
+The source-time clock scales by speed; streaming PyAV `atempo` preserves pitch and
+stereo at a constant output rate. Changing speed restarts at the current source
+position without loading the whole preview into memory.
+
+`visual_insert_frames` locates an unused native video frame near each consecutive
+selected pair's midpoint. Added `f-######` samples retain exact source PTS/time bases
+for clean decoding despite millisecond JSON timestamps. Only additions are OCRed;
+existing endpoint edits survive, and shared text loses only the inserted windows.
+`group_similar_frames(frame_names=...)` regroups selected endpoints plus additions,
+preserving outside families and promoting outside members where needed. The rerun
+worker supplies cancellation, stale-result protection, saving, and one-step undo
+of both the new inventory and timing/family changes.
+
+`visual_rerun.recognize_frames` supplies exact selected samples to `analyze_video`
+with the saved CPU adapter definition, local model manifest/options, rotation,
+retry, language and minimum-length settings. Sparse gaps reset temporal matching;
+merging, text harmonization and frame grouping reuse the CLI routines on this
+selected-only document. `replace_frames` removes selected windows, promotes an
+unselected family member when necessary, allocates fresh IDs, clips new tracks to
+selected windows, replaces raw frame OCR evidence and queues translations. Shared
+tracks retain their outside spans and gain hidden windows to prevent motion from
+reintroducing removed text. New frame/track `rerun_ocr` markers make previews decode
+clean original frames instead of stale annotated JPEGs. Temporary crops/caches are
+discarded. No model download or package installation is authorized by this action.
+The modal worker waits for prior saves, publishes through the ordered save queue,
+rejects stale-document results, and supports cancellation before publication. One
+`__visual_review_rerun__` undo snapshot restores tracks, raw frame evidence and
+family metadata together while retaining current view choices.
 Both entry points expose builder, lookahead, minimum samples (static only), parent
 position, rectangle position and count thresholds. `--parent-position` aliases
 `--similar-frame-parent-position` on `translate-video-text`; the same overrides
@@ -2484,11 +2964,52 @@ background preparation, rebase retries, and synchronous application. Transfer
 history records the chosen pairing settings. Raw OCR and target timing survive;
 position-only pairing can transfer exclusion to differently recognized text.
 
+`visual_video_preview.VideoPreviewDialog` plays the original source inside a Tk
+popup from Review frames. Selection defaults use ±3 seconds for one frame and
+`visual_timeline.frame_window` boundaries for multiple frames; nonadjacent
+selections produce a continuous range with a notice. PyAV seeks using the recorded
+video stream and `source.time_origin`. An independent audio decoder trims/pads
+original mono/stereo audio on that same timeline, feeding a sounddevice stream.
+Video follows the audio device clock (monotonic time for silent videos). Decoding
+and playback stay off Tk, with a one-picture mailbox and generation-tagged status
+events. Stop/replay/close cancel old work; a single executor serializes requests
+and workers release media/audio handles. Playback dependencies and install consent
+reuse the configured `speech-review` dependency registry.
+Text controls persist independently under
+`processing.visual_review.video_preview` (`with_text`, `force_text`, `language`)
+through the ordered review save queue, without adding undo entries; family undo
+preserves the latest preview choices. Each Play freezes a detached document and
+preference snapshot. `VideoTextRenderer` uses a windowless `FinalTextPreview`
+compositor, precomputes `TextMotion` timelines and samples current frame colors
+before overlays at native resolution. It never reruns OCR or translation. With
+text defaults true and force defaults false; same-language OCR tracks are omitted
+unless forced, including overriding the compositor's already-target preservation
+rule. The language inventory includes source/secondary/target metadata and track
+languages, also for untranslated JSON. Missing translations remain unrendered.
+Preview transport publishes timestamped images. Pause cancels the active
+generation and aborts queued audio, retaining the displayed frame's timestamp;
+Resume opens synchronized video/audio decoders at that position. Step controls
+use validated `processing.interval` (fallback 1 second), clamp to the entered
+range, and preserve playing versus paused state. Paused/stopped seeks use a
+video-only still decoder, including the final in-range picture at the end
+boundary. Generation tags suppress stale pictures/status after rapid controls.
+
 In Review frames, right-clicking a selected row preserves the existing
 multi-selection. The rejection menu label switches between this frame and
 selected frames, and the existing reject path deduplicates all selected frame
-track IDs into one immediate, undoable batch without a rejection confirmation.
-The main review's frame rejection follows the same rule. The frame browser's
+track IDs into one undoable batch. Before global rejection, `visual_rejection`
+simulates normal parent propagation on a detached, non-persisted session and
+checks enabled occurrences using the complete frame inventory, effective
+`display_spans` and `hidden_spans`. Additional frames outside the requested scope
+trigger a scrollable three-choice warning. Hide instead merges only scoped
+sample windows into `hidden_spans`, validates/recalculates frame text lengths,
+and publishes one batch through `commit_frame_transfer(propagate=False)`.
+Source/target wording, enabled state and unselected child tracks are retained.
+The main review's frame rejection follows the same rule. Individual, bulk,
+Delete and reject-before-similarity actions use each text's displayed context
+frame or the active selected-frames scope. Inclusion exclusions saved on navigation
+also use the guard. Cancel preserves decisions; local hides preserve editor drafts.
+The frame browser's
 Undo last save button, immediately left of Close, invokes the shared session undo.
 Original batch snapshots take precedence over propagation snapshots for tracks
 included explicitly and also reached through parent-to-child propagation.
@@ -2604,8 +3125,22 @@ their source rendering fields, including the source's sampling choice.
 Metadata and original child track snapshots share one undo entry and publication.
 Only touched tracks are detached, even with synchronous saves, so failures restore
 both grouping and track attributes. Propagation reuses a track index across children.
-Failed saves
-keep the selection mode available for retry. **Set as parent within family**
+The GUI always dispatches declaration through `declare_frame_children_async`,
+including when dictionary review/background saves were initially disabled.
+`prepare_frame_children` and `prepare_similar_frame_groups` operate on an immutable
+snapshot in a worker: family expansion, matching, propagation, validation and undo
+preparation all happen there. The Tk poller checks snapshot identity and rebuilds
+against the latest snapshot when edits or completed translations arrive meanwhile.
+`commit_family_update` only swaps the prepared document, queues persistence and
+appends its undo entry on Tk; the synchronous session API remains available for
+non-GUI callers. Pending declarations share close/switch guards with frame transfers.
+An activity indicator covers preparation, and duplicate declarations are disabled.
+Preparation or queue-submission failures keep the selection available for retry;
+later disk failures use the normal retained-edit save recovery controls.
+If the user types during preparation, completion retains the editors and defers
+the full text-table refresh until those edits are saved or a normal refresh occurs.
+Widget changes still happen on Tk, including the final list refresh.
+**Set as parent within family**
 continues to promote a child within its existing family.
 
 Explicit main-review frame navigation passes the resolved context frame to
@@ -2725,3 +3260,95 @@ under `overlap_layouts` in the render report (start time, per-axis pass counts,
 placements/scales, fallback reasons and remaining overlap ID pairs). Review notes
 surface original-position fallbacks and residual overlaps. The legacy
 `BLOCK_OVERLAPPING_TEXT` blocker remains disabled by default.
+
+
+### External Codex translation adapter
+
+`backends/codex.py` implements the existing translation adapter contract using the same executable resolution as assessment. Its explicit `external: true` translation manifest permits an empty file list and bypasses downloads; runtime `adapter` avoids local CUDA setup. Transcript checkpoint signatures tolerate an absent external model directory and retain backend/model/options identity. Calls run in an isolated temporary directory with project instructions disabled, a read-only sandbox and a timeout. The final response file contains plain numbered lines, validated for exact ID coverage, uniqueness and nonempty values before accepting any batch. Reordered lines are mapped by ID. Input whitespace is flattened so embedded source newlines cannot create new protocol rows. `max_input_tokens` uses a conservative byte count rather than a tokenizer. Document context is explicit in backend options. Narration batches prepend the previous source unit as numbered item 1 and discard its returned translation; resume restores that source context. The last new item is retained and becomes context for the following batch. Review places neighboring source sentences in the same numbered sequence and returns only the edited sentence. No separate Before/After fields or JSON batch metadata are sent. Terminology is snapshotted per engine from movie translation_extension and approved translation_suggestions, scoped to the language pair. Relevant whole words/phrases are matched case-insensitively after NFC/whitespace normalization and included as source >>> target lines; automatic/rejected suggestions are excluded. Conflicting approved terms fail explicitly. Transcript checkpoint signatures and visual cache identities include terminology. Visual block metadata selects the concise label prompt. JSON remains the application's storage format, not the model response format.
+
+Validation uses simulated CLI responses; live Codex translation quality and account availability require a separate sample review.
+
+
+`parallel_translation.translate_blocks` partitions remaining source units into contiguous blocks differing by at most one element. Each thread uses its own shallow adapter instance (immutable terminology shared; contexts and previous sentence independent). Worker journals use TranslationCheckpoint with local IDs and a signature including the block plan; publication merges by global index through the canonical sequential checkpoint. Journals retain completed later blocks if an earlier block fails. Parallel retries require the same partition/settings. Only the main thread publishes final JSON/SRT. Visual block journals are removed once the raw visual cache is durably flushed. `--translation-threads` defaults to 1, inherits from translate into run, and currently supports parallel Codex execution only.
+
+
+The terminology panel (`terminology_ui.py`) is embedded in pronunciation review.
+Dictionary edits use the shared language-config atomic updater. Cleanup edits write
+only `translation-cleanup` in the chosen application configuration, preserve unrelated
+keys and reject external-file changes. Literal and regex lists retain their order;
+preview and save use the same `TranslationCleanup` validator as inference.
+
+Cleanup rule objects accept optional `language` (one normalized language code).
+Omitted, null or empty values apply to all output languages. All translation export
+and review callers pass the target language to `TranslationCleanup`; scoped rules
+are skipped when the target is unknown. Rule ordering and raw checkpoints are unchanged.
+The terminology dropdown enumerates source/target declarations and explicit pairs
+from registered translation models without loading model weights.
+
+Visual translation filters `enabled=false` or `review_status=rejected` tracks before grouping and engine queue construction, unless `translate_rejected` is true. Both the group routing and direct group fast path enforce this rule. Literal target-language copies require no inference. Existing normalized-text deduplication remains per source/target pair and precedes batch/worker partitioning; cached results and shared terminology are then applied to eligible copies. `defaults.translate-video-text.translate-rejected` defaults false and is inherited by run.
+
+Standalone map resolution uses `resolve_pronunciation_map`: explicit/configured
+path > conventional movie language config if present > none. The reserved CLI
+path value `false` (also JSON false in synthesize/run defaults) disables discovery.
+Pipeline synthesis passes an internal false sentinel because prepare-speech owns
+map application; skipped preparation continues to use saved synthesis_text.
+
+Speech preparation now shares `TranslationCleanup` with translation. `prepare-speech`,
+speech review previews and synthesis apply the selected language-filtered rules
+before pronunciation replacement and engine normalization. Synthesis changes passage
+copies only. When cleanup changes an input passage, its configuration is included
+in the existing cache identity (`speech_cleanup`), without a cache version change;
+unchanged inputs keep their previous identities. Rules may be reapplied to previously
+cleaned translation/prepared text, including non-idempotent user rules.
+
+Visual review workspace persistence lives in `visual_review_workspace.py`.
+`processing.visual_review.workspace` (version 1) records text filters/search
+options/sort/scopes/selection and the open state, geometry, filters/scopes and
+selection of Review frames. Closing waits for edits/transfers, commits an immutable
+processing snapshot through the existing save queue, then waits again before
+shutdown. Restore runs after startup dictionary assessment and rebuilds lists
+before selecting surviving IDs and revealing the first selected row. Workspace
+changes do not enter the text-decision undo stack; transient edit/copy dialogs
+are not reopened.
+
+Synthesis timing reports include `window_overrun_diagnostics`: individual source
+windows (next passage start minus current source start; final passage uses its
+source end), initial/final synthesized durations, overruns, and initial/final
+mean and median proportional speed factors (`synthesized duration / window`).
+Statistics include only overrunning passages at the corresponding phase; zero
+windows have null factors and are counted separately. Cached clips are included;
+inherited delays, inserted silence and padding are excluded. The console prints
+these statistics after successful publication. Synthesis always writes a timing
+JSON, so no additional warnings log is needed for these diagnostics.
+
+Local CPU Kokoro/am_liam experiment (2026-11-01), default pauses, requested speed
+1.0, target window 80% of initial duration:
+
+| Sentences | Initial seconds | Window seconds | Old speed / seconds | Corrected speed / seconds |
+| --- | --- | --- | --- | --- |
+| 1 | 5.28867 | 4.23093 | 1.26 / 4.60729 | 1.2625 / 4.60729 |
+| 2 | 10.78400 | 8.62720 | 1.26 / 9.34329 | 1.2625 / 9.33333 |
+
+Text: "This sentence is meant to test the formula to increase the voice
+synthetizaion speed automatically." The two-sentence case repeats that sentence.
+Old calculation: `(1 + (duration-window)/duration)*1.05`.
+Correct proportional calculation: `(duration/window)*1.01`.
+Neither fits the target window. Engine duration scaling is not exactly reciprocal;
+this experiment does not isolate fixed pauses from model duration effects.
+These measurements preceded the model-specific correction implementation above;
+the old hardcoded 1.05 margin has since been replaced.
+
+
+### Optional mux pause noise
+
+`white_noise.py` decodes AAC narration and adds uniform white noise only to blocks below 1e-5 peak amplitude (approximately -100 dBFS). A five-minute float32 sample is generated in memory and reused for each pause, without looping within a pause. The detector retains its sample position across frames and resets on non-silent blocks (nominally 10 ms). The temporary AAC/M4A and copied timing metadata are cleaned up on success or failure; the original narration stays intact. Noise uses linear peak amplitude, with omission and a bare CLI flag both selecting the resolved `defaults.mux.white-noise` value (packaged default 0.00001). Explicit 0 disables noise. Re-encoding is required when enabled; Bluetooth behavior and audibility require device listening tests.
+
+
+Synthesis `window_overrun_diagnostics.recommendations` records the mean/median
+of individually model-corrected total speeds for final overruns, using each
+passage's selected speed (requested speed is the baseline for percentage changes).
+Zero-length windows are excluded from speed estimates. Per-passage corrections
+are stored in `final_speed_recommendation`. For aligned output, emit a structured
+`SYNTHESIS_SPEED_RECOMMENDATION` independently of `overlap-threshold`; the stage
+warning collector persists it in the JSON and consolidated warnings log, and
+repeats it in the final console summary. No additional TTS inference is needed.

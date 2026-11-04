@@ -244,6 +244,57 @@ class PronunciationReviewWindowTests(unittest.TestCase):
 
 
 class ReviewSaveNavigationTests(unittest.TestCase):
+    def test_explicit_save_then_save_close_survive_reopening(self):
+        from video_audio_translator.pronunciation_review import PronunciationReviewWindow
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            folder = Path(directory)
+            transcript, config = folder / 'film.ru.json', folder / 'language.json'
+            transcript.write_text(json.dumps({'schema_version': '1.0', 'language': 'ru',
+                'source': {'path': str(folder / 'film.mp4')}, 'segments': [
+                    {'id': 's1', 'start': 0, 'end': 2, 'text': 'Alpha Beta'}]}))
+            candidates = update_pronunciation_candidates(transcript, config)
+            for candidate in candidates:
+                candidate.update(pronunciation='произношение', transliteration_status='manual')
+            window = PronunciationReviewWindow.__new__(PronunciationReviewWindow)
+            window.candidates, window.editor_index = candidates, 0
+            window.commit_editor_without_refresh, window.refresh, window.destroy = Mock(), Mock(), Mock()
+            window.tree = Mock()
+            window.tree.get_children.return_value = ('0', '1')
+            def select():
+                window.editor_index = int(window.tree.selection_set.call_args.args[0])
+            window.select_candidate = select
+            def persist():
+                save_pronunciation_candidates(config, 'ru', candidates)
+                return True
+            window.persist_changes = persist
+            self.assertTrue(window.save())
+            self.assertTrue(candidates[0]['accepted'])
+            self.assertFalse(candidates[1].get('accepted', False))
+            window.save_and_close()
+            window.destroy.assert_called_once()
+            for _ in range(2):
+                reopened = update_pronunciation_candidates(transcript, config)
+                self.assertTrue(all(item.get('accepted') for item in reopened))
+                self.assertTrue(all(window.candidate_status(item) == 'accepted' for item in reopened))
+
+    def test_local_sentence_corrections_preserve_acceptance_on_reopen(self):
+        import copy
+        from video_audio_translator.pronunciation import merge_candidate_review
+        from video_audio_translator.sentence_edits import apply_local_edit
+        fresh = {'word': 'Alpha', 'first_start': 0, 'contexts': [
+            {'segment_id': 's1', 'start': 0, 'end': 2, 'target_sentence': 'Alpha here',
+             'source_sentence': 'Alpha dort', 'character_start': 0, 'character_end': 5}]}
+        previous = copy.deepcopy(fresh)
+        apply_local_edit([previous], 'target_sentence', 'Alpha here', 'Alpha corrected')
+        previous['accepted'] = True
+        self.assertTrue(merge_candidate_review(fresh, previous)['accepted'])
+        propagated = copy.deepcopy(fresh)
+        propagated['contexts'][0]['target_sentence'] = 'Alpha corrected'
+        self.assertTrue(merge_candidate_review(propagated, previous)['accepted'])
+        changed = copy.deepcopy(propagated)
+        changed['contexts'].append({**changed['contexts'][0], 'segment_id': 's2', 'start': 3})
+        self.assertFalse(merge_candidate_review(changed, previous)['accepted'])
+
     def test_close_prompt_defaults_to_save_and_supports_save_discard_and_cancel(self):
         from video_audio_translator.pronunciation_review import PronunciationReviewWindow
 

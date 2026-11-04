@@ -16,6 +16,7 @@ def regroup_defaults(document, config):
               "parent_position": settings["similar_frame_parent_position"],
               "position_percent": settings["similar_frame_position_percent"],
               "count_percent": settings["similar_frame_count_percent"],
+              "text_percent": settings["similar_frame_text_percent"],
               "range_from": 0.0, "range_to": None}
     review = document.get("processing", {}).get("visual_review", {})
     groups = review.get("similar_frame_groups", [])
@@ -32,6 +33,7 @@ def parse_regroup_fields(fields):
               "parent_position": int(fields["parent_position"]),
               "position_percent": float(fields["position_percent"].replace(",", ".")),
               "count_percent": float(fields["count_percent"].replace(",", ".")),
+              "text_percent": float(fields.get("text_percent", "10").replace(",", ".")),
               "range_from": time_argument(fields["range_from"].strip() or "0"),
               "range_to": time_argument(fields["range_to"]) if fields["range_to"].strip() else None}
     requested_range(SimpleNamespace(**values))
@@ -57,6 +59,7 @@ class RegroupDialog:
                   ("minimum_frames", "Minimum following frames (static only)"),
                   ("position_percent", "Position tolerance (%)"),
                   ("count_percent", "Count tolerance (%)"),
+                  ("text_percent", "Paired-box text difference (%; 100 ignores text)"),
                   ("range_from", "Start time (inclusive)"),
                   ("range_to", "End time (exclusive; blank = end)"))
         for row, (key, label) in enumerate(fields):
@@ -78,14 +81,14 @@ class RegroupDialog:
             "Static compares against the first frame and may extend its lookahead to reach the minimum. "
             "Dynamic compares consecutive frames until a mismatch or the lookahead limit. "
             "Parent position applies to both methods.")).grid(
-                row=8, column=0, columnspan=2, sticky="w", padx=12, pady=10)
+                row=9, column=0, columnspan=2, sticky="w", padx=12, pady=10)
         self.status = tk.StringVar(value="Changes are saved to this JSON and can be undone.")
         ttk.Label(self.window, textvariable=self.status, wraplength=510).grid(
-            row=9, column=0, columnspan=2, sticky="w", padx=12)
+            row=10, column=0, columnspan=2, sticky="w", padx=12)
         self.progress = ttk.Progressbar(self.window, mode="indeterminate")
-        self.progress.grid(row=10, column=0, columnspan=2, sticky="ew", padx=12, pady=8)
+        self.progress.grid(row=11, column=0, columnspan=2, sticky="ew", padx=12, pady=8)
         buttons = ttk.Frame(self.window, padding=12)
-        buttons.grid(row=11, column=0, columnspan=2, sticky="ew")
+        buttons.grid(row=12, column=0, columnspan=2, sticky="ew")
         self.apply_button = ttk.Button(buttons, text="Regroup / save", command=self.apply)
         self.apply_button.pack(side="right")
         self.cancel_button = ttk.Button(buttons, text="Cancel", command=self.close)

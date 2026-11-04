@@ -208,6 +208,12 @@ class ReviewWindowLayoutTests(unittest.TestCase):
                 return str(self.pages[self.selected if isinstance(self.selected, int) else 0])
             def get_children(self):
                 return tuple(self.children)
+            def move(self, iid, parent, position):
+                items = list(self.children.items())
+                value = self.children[iid]
+                items = [(key, item) for key, item in items if key != iid]
+                items.insert(position, (iid, value))
+                self.children = dict(items)
             def insert(self, parent, position, *, iid=None, values=None):
                 if iid is not None:
                     self.children[iid] = values
@@ -253,6 +259,10 @@ class ReviewWindowLayoutTests(unittest.TestCase):
                 self.assertEqual(set(window.trees), {'word', 'number'})
                 self.assertEqual(window.trees['word'].get_children(), ())
                 self.assertEqual(len(window.trees['number'].get_children()), 2)
+                # Translation terminology is now the initial tab; explicitly
+                # enter the numbers tab before exercising synthesis controls.
+                window.notebook.select(2)
+                window.switch_tab()
                 self.assertIs(window.tree, window.trees['number'])
                 self.assertFalse(window.preview_activity.visible)
                 window.set_preview_busy(True)
@@ -275,7 +285,7 @@ class ReviewWindowLayoutTests(unittest.TestCase):
                 window.unchecked_only.set(True)
                 window.filter_candidates()
                 self.assertEqual(len(window.tree.get_children()), 1)
-                window.notebook.select(0)
+                window.notebook.select(1)
                 window.switch_tab()
                 self.assertIs(window.tree, window.trees['word'])
                 self.assertFalse(window.number_buttons.visible)

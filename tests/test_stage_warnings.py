@@ -148,15 +148,15 @@ class StageWarningTests(unittest.TestCase):
             'segments': [{'id': 's1', 'start': 0, 'end': 2, 'text': 'NASA.'}]}), encoding='utf-8')
         config = self.root / 'language-config.json'
         args = build_parser(use_config_defaults=False).parse_args([
-            'prevent-sync-problems', '--input', str(source), '--pronunciation-map', str(config), '--use-gui=false'])
+            'dictionary', '--input', str(source), '--pronunciation-map', str(config), '--use-gui=false'])
         from contextlib import redirect_stdout
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             run_prevent_sync_problems(args)
-            first = file_warnings(source)['prevent-sync-problems']
+            first = file_warnings(source)['dictionary']
             run_prevent_sync_problems(args)
-            self.assertEqual(file_warnings(source)['prevent-sync-problems'], first)
+            self.assertEqual(file_warnings(source)['dictionary'], first)
             candidates = load_language_config(config)['pronunciation_candidates']
             candidates[0]['accepted'] = True
             save_pronunciation_candidates(config, 'ru', candidates)
             run_prevent_sync_problems(args)
-        self.assertEqual(file_warnings(source)['prevent-sync-problems'], [])
+        self.assertEqual(file_warnings(source)['dictionary'], [])

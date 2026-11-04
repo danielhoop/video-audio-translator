@@ -34,9 +34,9 @@ class CurrentFrameLengthsTests(unittest.TestCase):
                   {'text': 'ignored', 'translated_text': 'ignored', 'enabled': False}]
         self.assertEqual(current_frame_lengths(tracks), {'source_text_length': 11, 'translation_text_length': 3})
         tracks[0]['translation_outdated'] = True
-        self.assertEqual(current_frame_lengths(tracks)['translation_text_length'], 1)
+        self.assertEqual(current_frame_lengths(tracks)['translation_text_length'], 3)
         tracks[1]['_translation_request'] = 'pending'
-        self.assertEqual(current_frame_lengths(tracks)['translation_text_length'], 0)
+        self.assertEqual(current_frame_lengths(tracks)['translation_text_length'], 1)
 
     def test_edit_updates_current_lengths_without_changing_raw_similarity_evidence(self):
         data = framed_document()
@@ -89,15 +89,17 @@ class ActivityDesktopTests(unittest.TestCase):
             with patch('video_audio_translator.visual_retranslation.translate_again', return_value=('Fresh sun', {})), \
                     patch('tkinter.messagebox.askyesno') as confirm:
                 window.retranslate()
-                window.session.save_queue.executor.submit(lambda: None).result(timeout=10)
-                self.poll_now(window)
+                window._retranslation_future.result(timeout=10)
+                self.finish_retranslation(window)
                 confirm.assert_not_called()
             self.assertEqual(window.translation_editor.get('1.0', 'end-1c'), 'Fresh sun')
-            self.assertEqual(window._editor_values[1], 'Fresh sun')
-            self.assertFalse(window.dirty())
+            self.assertEqual(window._editor_values[1], 'Sun')
+            self.assertTrue(window.dirty())
+            self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['tracks'][0]['translated_text'], 'Sun')
+            window.decide('accepted', advance=False)
             self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['tracks'][0]['translated_text'], 'Fresh sun')
         finally:
-            window.session.save_queue.shutdown()
+            window._retranslation_executor.shutdown()
 
     def test_translate_again_manual_edit_confirmation_and_session_reset(self):
         window = ReviewWindow(self.root, self.path)
@@ -121,8 +123,8 @@ class ActivityDesktopTests(unittest.TestCase):
             with patch('video_audio_translator.visual_retranslation.translate_again', return_value=('Fresh sun', {})), \
                     patch('tkinter.messagebox.askyesno', return_value=True) as confirm:
                 window.retranslate()
-                window.session.save_queue.executor.submit(lambda: None).result(timeout=10)
-                self.poll_now(window)
+                window._retranslation_future.result(timeout=10)
+                self.finish_retranslation(window)
                 confirm.assert_called_once()
             self.assertEqual(window.translation_editor.get('1.0', 'end-1c'), 'Fresh sun')
             window.translation_editor.insert('end', ' another edit')
@@ -133,7 +135,7 @@ class ActivityDesktopTests(unittest.TestCase):
             window.show_current()
             self.assertFalse(window._translation_manually_edited)
         finally:
-            window.session.save_queue.shutdown()
+            window._retranslation_executor.shutdown()
 
     def test_translation_completion_preserves_source_and_new_manual_target_edits(self):
         window = ReviewWindow(self.root, self.path)
@@ -149,17 +151,17 @@ class ActivityDesktopTests(unittest.TestCase):
                 self.assertTrue(entered.wait(5))
                 window.editor.insert('end', ' source edit')
                 release.set()
-                window.session.save_queue.executor.submit(lambda: None).result(timeout=10)
-                self.poll_now(window)
-            self.assertEqual(window.translation_editor.get('1.0', 'end-1c'), 'Fresh sun')
+                window._retranslation_future.result(timeout=10)
+                self.finish_retranslation(window)
+            self.assertEqual(window.translation_editor.get('1.0', 'end-1c'), 'Sun')
             self.assertEqual(window.editor.get('1.0', 'end-1c'), 'S0nne source edit')
             window.translation_editor.insert('end', ' manual target edit')
             window.session.track(window.identifier)['translated_text'] = 'Later result'
             window.sync_translation_editor()
-            self.assertEqual(window.translation_editor.get('1.0', 'end-1c'), 'Fresh sun manual target edit')
+            self.assertEqual(window.translation_editor.get('1.0', 'end-1c'), 'Sun manual target edit')
         finally:
             release.set()
-            window.session.save_queue.shutdown()
+            window._retranslation_executor.shutdown()
 
     def setUp(self):
         import tkinter as tk
@@ -173,6 +175,17 @@ class ActivityDesktopTests(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.path = Path(self.folder.name) / 'review.en.json'
         self.path.write_text(json.dumps(framed_document()), encoding='utf-8')
+
+    def finish_retranslation(self, window):
+        if window._translation_job is not None:
+            self.root.after_cancel(window._translation_job)
+        window.poll_retranslation()
+
+    def commit_pending(self, window):
+        self.assertTrue(window.save_edits_before_navigation())
+        window.session.save_queue.executor.submit(lambda: None).result(timeout=10)
+        self.poll_now(window)
+        window.refresh_list(preferred=window.identifier, force=True)
 
     def poll_now(self, window):
         if window._save_poll is not None:
@@ -220,7 +233,8 @@ class ActivityDesktopTests(unittest.TestCase):
         try:
             window.editor.delete('1.0', 'end')
             window.editor.insert('1.0', 'Sonne')
-            with patch('video_audio_translator.visual_retranslation.translate_again', side_effect=translate):
+            with patch('video_audio_translator.visual_retranslation.translate_again', side_effect=translate), \
+                    patch('tkinter.messagebox.askyesno', return_value=True):
                 window.accept()
                 self.assertTrue(entered.wait(5))
                 self.poll_now(window)
@@ -279,6 +293,8 @@ class ActivityDesktopTests(unittest.TestCase):
         self.assertIn('minimum 3', window.metadata.cget('text'))
         self.assertIn('Initially discarded', window.metadata.cget('text'))
         window.included_box.invoke()
+        self.assertFalse(window.session.track('text-000002')['enabled'])
+        self.commit_pending(window)
         self.assertTrue(window.session.track('text-000002')['enabled'])
         self.assertEqual(window.tree.set('text-000002', 'short'), 'Yes')
         self.assertEqual(window.tree.set('text-000002', 'included'), 'Yes')
@@ -287,6 +303,7 @@ class ActivityDesktopTests(unittest.TestCase):
         self.assertTrue(saved['enabled'])
         self.assertEqual(saved['raw_text'], '8')
         window.included_box.invoke()
+        self.commit_pending(window)
         self.assertFalse(window.session.track('text-000002')['enabled'])
         self.assertEqual(window.tree.set('text-000002', 'included'), 'No')
 
@@ -303,5 +320,6 @@ class ActivityDesktopTests(unittest.TestCase):
         window.included_box.invoke()
         self.assertEqual(window.editor.get('1.0', 'end-1c'), 'Unsaved wording')
         self.assertTrue(window.dirty())
-        self.assertEqual(window.tree.set('text-000001', 'included'), 'No')
+        self.assertEqual(window._pending_inclusion, ('text-000001', False))
+        self.assertEqual(window.tree.set('text-000001', 'included'), 'Yes')
         self.assertEqual(window.session.track('text-000001')['text'], 'S0nne')

@@ -17,6 +17,51 @@ from video_audio_translator.visual_merge_text import LocalMergeDictionary
 
 
 class LanguageConfigTests(unittest.TestCase):
+    def proposal(self, target='world'):
+        return {"source_language": "de", "target_language": "en", "source_text": "Welt", "target_text": target,
+                "wrong_translations": ['planet'], "assessment_ids": ['a1']}
+
+    def test_automatic_terms_are_used_but_manual_memory_wins(self):
+        from video_audio_translator.language_config import save_translation_suggestions
+        save_translation_suggestions(self.path, [self.proposal()], 'run1')
+        self.assertEqual(remembered_translation(self.document, 'Welt', 'de', 'en'), 'world')
+        remember_translation(self.path, 'de', 'en', 'Welt', 'Earth')
+        self.assertEqual(remembered_translation(self.document, 'Welt', 'de', 'en'), 'Earth')
+
+    def test_automatic_visual_label_bypasses_inference(self):
+        from video_audio_translator.language_config import save_translation_suggestions
+        from video_audio_translator.visual_retranslation import translate_again
+        save_translation_suggestions(self.path, [self.proposal()], 'run1')
+        self.document['target_language'] = 'en'
+        with patch('video_audio_translator.visual_retranslation.translation_recipe', side_effect=AssertionError('inference')):
+            text, metadata = translate_again(self.document, 'Welt', 'de')
+        self.assertEqual(text, 'world')
+        self.assertTrue(metadata['remembered'])
+
+    def test_duplicate_terms_keep_rejection_and_conflicts_remain_inactive(self):
+        from video_audio_translator.language_config import save_translation_suggestions
+        save_translation_suggestions(self.path, [self.proposal(), self.proposal()], 'run1')
+        config = load_language_config(self.path)
+        self.assertEqual(len(config['translation_suggestions']), 1)
+        config['translation_suggestions'][0]['status'] = 'rejected'
+        self.path.write_text(json.dumps(config), encoding='utf-8')
+        save_translation_suggestions(self.path, [self.proposal()], 'run2')
+        self.assertIsNone(remembered_translation(self.document, 'Welt', 'de', 'en'))
+        config = load_language_config(self.path)
+        self.assertEqual(config['translation_suggestions'][0]['status'], 'rejected')
+        config['translation_suggestions'][0]['status'] = 'automatic'
+        self.path.write_text(json.dumps(config), encoding='utf-8')
+        save_translation_suggestions(self.path, [self.proposal('Earth')], 'run3')
+        self.assertIsNone(remembered_translation(self.document, 'Welt', 'de', 'en'))
+
+    def test_terms_in_longer_visual_text_are_conditional_and_nonrecursive(self):
+        from video_audio_translator.language_config import save_translation_suggestions, apply_translation_suggestions
+        save_translation_suggestions(self.path, [self.proposal()], 'run1')
+        text, evidence = apply_translation_suggestions(self.document, 'Die Welt ist schön', 'The planet is beautiful', 'de', 'en')
+        self.assertEqual(text, 'The world is beautiful')
+        self.assertEqual(evidence[0]['suggestions'][0]['status'], 'automatic')
+        self.assertEqual(apply_translation_suggestions(self.document, 'Mars', 'The planet is beautiful', 'de', 'en')[0], 'The planet is beautiful')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

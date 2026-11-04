@@ -11,10 +11,30 @@ from PIL import Image
 
 from video_audio_translator.visual_review import FrameReviewWindow
 from video_audio_translator.visual_review_frames import load_frame_thumbnail, review_frame_path
-from video_audio_translator.visual_transfer_ui import frame_image
+from video_audio_translator.visual_transfer_ui import frame_image, original_frame_image
 
 
 class FrameThumbnailTests(unittest.TestCase):
+    def test_explicit_original_load_bypasses_saved_picture_and_uses_source_timeline(self):
+        document = {"source": {"path": "video.mp4", "video_stream": 1, "time_origin": 10}}
+        frame = {"name": "sample.jpg", "image": "sample.jpg", "timestamp": 2}
+        stream = SimpleNamespace(time_base=.5)
+        container = MagicMock()
+        container.__enter__.return_value = container
+        container.streams.video = [None, stream]
+        before, selected = Mock(pts=23, time_base=.5), Mock(pts=24, time_base=.5)
+        selected.to_image.return_value = Image.new("RGB", (500, 200), "blue")
+        container.decode.return_value = [before, selected]
+        with patch.object(Path, "is_file", return_value=True), \
+             patch("PIL.Image.open") as disk_open, \
+             patch.dict("sys.modules", {"av": SimpleNamespace(open=Mock(return_value=container))}):
+            image = original_frame_image(document, frame)
+        self.assertEqual(image.getpixel((0, 0)), (0, 0, 255))
+        disk_open.assert_not_called()
+        before.to_image.assert_not_called()
+        container.seek.assert_called_once_with(24, stream=stream, backward=True)
+        container.decode.assert_called_once_with(stream)
+
     def test_recorded_policy_controls_disk_or_video_loading(self):
         for mode in ("all", "parent", "none", None):
             with self.subTest(mode=mode):

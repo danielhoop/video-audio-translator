@@ -70,7 +70,7 @@ def discover(selection: Path, *, limit=12000, cancelled=None):
 
     for folder, directories, files in os.walk(root, followlinks=False, onerror=onerror):
         directories[:] = sorted(name for name in directories if name not in EXCLUDED
-                                 and not name.endswith(".clips") and not Path(folder, name).is_symlink())
+                                 and not name.endswith((".clips", ".assessment")) and not Path(folder, name).is_symlink())
         for name in sorted(files):
             if cancelled is not None and cancelled.is_set():
                 return Inventory(tuple(candidates), visited, True, errors)
@@ -92,6 +92,8 @@ def suggestions(inventory, role, selection, *, anchor=None, language=""):
              "speech-text": {"translated", "transcript"}, "any-transcript": {"transcript", "translated"},
              "visual": {"visual", "visual-translated"}, "visual-translated": {"visual-translated"},
              "visual-or-media": {"media", "visual", "visual-translated"}}
+    kinds["translation-assessment"] = {"translated", "transcript", "visual", "visual-translated"}
+    kinds["assessment-target"] = {"translated", "visual-translated"}
     selection = Path(selection)
     anchor = Path(anchor) if anchor else selection
 

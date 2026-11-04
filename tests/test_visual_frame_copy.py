@@ -47,15 +47,14 @@ class FrameCopyTests(unittest.TestCase):
         self.folder.cleanup()
 
     def enter_mode(self):
-        self.browser.frame_menu.invoke(2)
-        self.assertEqual(self.browser.frame_menu.entrycget(2, 'label'), 'Frame -> selected frame(s)')
+        self.browser.frame_menu.invoke('Copy -> selected')
         self.assertEqual(self.browser.copy_notice.winfo_manager(), 'grid')
         self.assertEqual(self.browser.copy_notice.cget('foreground'), 'black')
         self.assertEqual(self.browser.copy_font.actual('weight'), 'bold')
         self.assertIn('Copy mode: select frames and click "Copy to selected frames."',
                       self.browser.copy_notice.cget('text'))
-        buttons = self.browser.transfer_button.master.pack_slaves()
-        self.assertEqual(buttons.index(self.browser.copy_button), buttons.index(self.browser.transfer_button) + 1)
+        buttons = self.browser.copy_button.master.pack_slaves()
+        self.assertEqual(buttons.index(self.browser.cancel_copy_button), buttons.index(self.browser.copy_button) + 1)
 
     def test_copy_selected_only_translations_layout_and_undo(self):
         self.assertFalse(self.browser.copy_button.winfo_manager())
@@ -68,8 +67,8 @@ class FrameCopyTests(unittest.TestCase):
         tracks = self.owner.session.document['tracks']
         self.assertEqual(tracks[2]['text'], 'Alpha')
         self.assertEqual(tracks[2]['translated_text'], 'English Alpha')
-        self.assertEqual(tracks[2]['bbox'], tracks[0]['bbox'])
-        self.assertFalse(tracks[3]['enabled'])
+        self.assertEqual(tracks[2]['bbox'], self.data['tracks'][2]['bbox'])
+        self.assertEqual(tracks[3], self.data['tracks'][3])
         self.assertEqual(tracks[:2], self.data['tracks'][:2])
         self.assertEqual(tracks[4:], self.data['tracks'][4:])
         self.assertEqual(len(self.owner.session.undo_stack), 1)
@@ -77,7 +76,7 @@ class FrameCopyTests(unittest.TestCase):
         self.assertFalse(self.browser.copy_button.winfo_manager())
         self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['tracks'], tracks)
         self.owner.undo()
-        self.assertEqual(self.owner.session.document, self.data)
+        self.assertEqual(self.owner.session.document["tracks"], self.data["tracks"])
 
     def test_cancel_and_source_only_selection_do_not_modify_document(self):
         self.enter_mode()
@@ -90,12 +89,8 @@ class FrameCopyTests(unittest.TestCase):
         self.assertFalse(self.browser.copy_notice.winfo_manager())
         self.assertEqual(self.owner.session.undo_stack, [])
 
-    def test_bottom_button_enters_copy_mode_and_follows_info_icon(self):
-        button = self.browser.selected_transfer_button
-        self.assertEqual(button.cget('text'), 'Frame -> selected frame(s)')
-        buttons = button.master.pack_slaves()
-        self.assertEqual(buttons[buttons.index(button) - 1].cget('text'), 'ⓘ')
-        button.invoke()
+    def test_selected_copy_menu_enters_mode_and_shows_controls(self):
+        self.browser.frame_menu.invoke('Copy -> selected')
         self.assertIsNotNone(self.browser.copy_source)
         self.assertEqual(self.browser.copy_button.cget('text'), 'Copy to selected frames')
         self.assertEqual(self.browser.copy_notice.winfo_manager(), 'grid')
@@ -134,7 +129,7 @@ class FrameCopyTests(unittest.TestCase):
         self.assertIsNotNone(self.browser.copy_source)
         self.assertEqual(self.browser.tree.selection(), self.names[1:])
         self.assertEqual(str(self.browser.copy_button.cget('state')), 'normal')
-        self.assertEqual(self.owner.session.document, self.data)
+        self.assertEqual(self.owner.session.document['tracks'], self.data['tracks'])
 
     def test_background_copy_to_multiple_selected_frames(self):
         self.owner.ensure_save_worker()
@@ -149,5 +144,5 @@ class FrameCopyTests(unittest.TestCase):
         self.assertFalse(self.browser._copy_busy)
         self.owner.session.save_queue.executor.submit(lambda: None).result(timeout=10)
         saved = json.loads(self.path.read_text(encoding='utf-8'))
-        self.assertEqual([track['text'] for track in saved['tracks']], ['Alpha', 'Beta'] * 3)
+        self.assertEqual([track['text'] for track in saved['tracks']], ['Alpha', 'Beta', 'Alpha', 'before C', 'Alpha', 'before C'])
         self.assertEqual(len(self.owner.session.undo_stack), 1)

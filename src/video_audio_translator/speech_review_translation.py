@@ -64,6 +64,8 @@ class SentenceTranslator:
             progress("Loading the translation model…")
             self.engine = gpu_call(setup, adapter, setup.model_path, options,
                                    target_prefix=target_prefix, device=setup.device)
+            if hasattr(self.engine, "set_document"):
+                self.engine.set_document(document)
             self.identity = identity
         if stopped.is_set():
             return None
@@ -86,7 +88,8 @@ class SentenceTranslator:
             context_used = False
         if not isinstance(result, str) or not result.strip():
             raise ValueError("The translation engine returned no text.")
-        return {'text': cleanup.apply(result.strip()), 'translation_model_text': result.strip(),
+        return {'text': cleanup.apply(result.strip(), target),
+                **({'translation_model_text': result.strip()} if cleanup.apply(result.strip(), target) != result.strip() else {}),
                 'translation_cleanup': cleanup.configuration, 'source': text, 'before': before, 'after': after,
                 'context_used': context_used, 'backend': setup.backend}
 

@@ -206,14 +206,14 @@ class ManualTests(unittest.TestCase):
         from video_audio_translator.visual_manual import add_region
         data = self.session.document
         first, _, identifier = add_region(data, 'blank.jpg', [10, 10, 80, 40])
-        self.assertEqual(identifier, 'mn-00001')
+        self.assertEqual(identifier, 'mn-000001')
         _, _, second = add_region(first, 'blank.jpg', [100, 10, 180, 40])
-        self.assertEqual(second, 'mn-00002')
+        self.assertEqual(second, 'mn-000002')
         existing = [{'id': 'manual-legacy'}, {'id': 'm-00100'},
                     {'id': 'mn-00000'}, {'id': 'mn-00042', 'merge_hidden': True}]
-        self.assertEqual(next_numbered_id(existing, 'mn'), 'mn-00043')
-        self.assertEqual(next_numbered_id(existing, 'm'), 'm-00101')
-        self.assertEqual(next_numbered_id([{'id': 'm-00000'}], 'm'), 'm-00001')
+        self.assertEqual(next_numbered_id(existing, 'mn'), 'mn-000043')
+        self.assertEqual(next_numbered_id(existing, 'm'), 'm-000101')
+        self.assertEqual(next_numbered_id([{'id': 'm-00042'}, {'id': 'me-000004'}], 'me'), 'me-000005')
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -228,7 +228,7 @@ class ManualTests(unittest.TestCase):
 
     def test_empty_frame_creation_clamps_reverse_drag_persists_and_delete_undo(self):
         identifier = self.session.add_text_region("blank.jpg", [600, 80, 450, 10], 270, "Single frame")
-        self.assertEqual(identifier, 'mn-00001')
+        self.assertEqual(identifier, 'mn-000001')
         validate_visual(self.session.document)
         track = self.session.track(identifier)
         self.assertEqual(track["bbox"], [450, 10, 500, 80])
@@ -306,6 +306,78 @@ class ManualTests(unittest.TestCase):
             self.assertFalse(track.get("_translation_request"))
             self.assertTrue(track["review_reasons"])
 
+    def test_manual_language_selection_precedes_translation_and_reuses_request(self):
+        from video_audio_translator.visual_review_translation import ReviewTranslations
+        working, _, identifier = add_region(self.session.document, "blank.jpg", [10, 10, 90, 40])
+        working.update(secondary_source_language="en", target_language="fr", stage="translated")
+        worker = ManualOCR()
+        text = "The English text"
+        frequency = lambda word, language: 6 if language == "en" else 0
+        with patch.object(worker, "recognize", return_value=dict(text=text, raw_text=text, confidence=.95)) as recognize, \
+             patch("wordfreq.zipf_frequency", side_effect=frequency) as detect, \
+             patch("video_audio_translator.visual_retranslation.translate_again", return_value=("Texte anglais", {})) as translate:
+            result = worker.apply(working)
+            worker.apply(working)
+            translated, errors = ReviewTranslations().apply(result)
+        self.assertEqual(recognize.call_count, 1)
+        self.assertEqual(detect.call_count, 6)  # Three words, two candidate languages, once per request.
+        track = next(t for t in translated["tracks"] if t["id"] == identifier)
+        self.assertEqual(track["language"], "en")
+        self.assertEqual(track["language_evidence"]["selected"], "en")
+        self.assertEqual(translate.call_args.args[2], "en")
+        self.assertEqual(errors, [])
+        self.session.document = working
+        self.session.merge_dictionary_results(translated)
+        self.assertEqual(self.session.track(identifier)["language"], "en")
+        self.assertEqual(self.session.track(identifier)["translated_text"], "Texte anglais")
+
+    def test_manual_language_uses_recorded_thresholds_and_primary_fallback(self):
+        worker = ManualOCR()
+        data = dict(self.session.document, secondary_source_language="en")
+        for text, frequency in (("Die Sonne", lambda word, lang: 6 if lang == "de" else 0),
+                                ("Quasar", lambda word, lang: 4),
+                                ("2000", lambda word, lang: 0)):
+            with self.subTest(text=text), patch("wordfreq.zipf_frequency", side_effect=frequency):
+                result = worker.select_language(data, {"text": text})
+                self.assertEqual(result["language"], "de")
+        data["processing"] = dict(data["processing"], settings={"secondary_language_min_margin": 3})
+        with patch("wordfreq.zipf_frequency", side_effect=lambda word, lang: 4 if lang == "en" else 2):
+            result = worker.select_language(data, {"text": "English text"})
+        self.assertEqual(result["language"], "de")
+        with patch("wordfreq.zipf_frequency", side_effect=AssertionError("Primary-only needs no dictionary")):
+            result = worker.select_language(self.session.document, {"text": "Some text"})
+        self.assertEqual(result["language_evidence"]["method"], "primary-only")
+
+    def test_detected_target_language_passes_through_without_translation_model(self):
+        from video_audio_translator.visual_review_translation import ReviewTranslations
+        working, _, identifier = add_region(self.session.document, "blank.jpg", [10, 10, 90, 40])
+        working.update(secondary_source_language="en", target_language="en", stage="translated")
+        text = "This English text is already in the target language."
+        with patch.object(ManualOCR, "recognize", return_value={"text": text}), \
+             patch("wordfreq.zipf_frequency", side_effect=lambda word, lang: 6 if lang == "en" else 0), \
+             patch("video_audio_translator.visual_retranslation.translation_recipe", side_effect=AssertionError("No model needed")):
+            saved, errors = ReviewTranslations().apply(ManualOCR().apply(working))
+        self.assertEqual(errors, [])
+        self.assertEqual(saved["tracks"][-1]["language"], "en")
+        self.assertEqual(saved["tracks"][-1]["translated_text"], text)
+
+    def test_pending_manual_language_choice_survives_detection_and_old_snapshot(self):
+        working, _, identifier = add_region(self.session.document, "blank.jpg", [10, 10, 90, 40])
+        working.update(secondary_source_language="en", target_language="fr", stage="translated")
+        worker = ManualOCR()
+        with patch.object(worker, "recognize", return_value={"text": "Die Sonne"}), \
+             patch("wordfreq.zipf_frequency", side_effect=lambda word, lang: 6 if lang == "de" else 0):
+            saved = worker.apply(working)
+            chosen = copy.deepcopy(working)
+            chosen["tracks"][-1]["language"] = "en"
+            newer = worker.apply(chosen)
+        self.assertEqual(newer["tracks"][-1]["language"], "en")
+        self.assertEqual(newer["tracks"][-1]["language_evidence"]["selected"], "en")
+        self.session.document = chosen
+        self.session.merge_dictionary_results(saved)
+        self.assertEqual(self.session.track(identifier)["language"], "en")
+        self.assertTrue(self.session.track(identifier).get("_translation_request"))
+
     def test_manual_ocr_reads_word_boxes_in_rows_for_each_rotation(self):
         from PIL import Image
 
@@ -360,7 +432,79 @@ class ManualTests(unittest.TestCase):
             result = ManualOCR().recognize(working, track)
         self.assertEqual(sizes, [(40, 100)])
         self.assertEqual(bounds(result["lines"][0]["polygon"]), [100, 20, 200, 60])
-        self.assertEqual(frame.call_args.args[0].document["processing"]["ocr_save_review_frames"], "none")
+        self.assertIs(frame.call_args.args[0].document, working)
+
+    def original_frame_tool(self):
+        from video_audio_translator.visual_manual_ui import AddTextTool
+        tool = AddTextTool.__new__(AddTextTool)
+        tool.owner = SimpleNamespace(session=self.session, status=Mock())
+        tool.frame_name = Mock(return_value="blank.jpg")
+        tool.canvas = Mock()
+        tool.cancel = Mock()
+        tool.on_loaded = Mock()
+        tool.loading = False
+        callbacks = []
+        tool.canvas.after.side_effect = lambda delay, callback: callbacks.append(callback)
+        return tool, callbacks
+
+    def finish_original_frame(self, tool, callbacks):
+        deadline = time.monotonic() + 5
+        while tool.loading and time.monotonic() < deadline:
+            if callbacks:
+                callbacks.pop(0)()
+            time.sleep(.001)
+        self.assertFalse(tool.loading)
+
+    def test_load_original_frame_displays_clean_image_and_manual_ocr_uses_it(self):
+        from PIL import Image
+        from video_audio_translator.visual_review_save import ReviewSaveQueue
+        tool, callbacks = self.original_frame_tool()
+        image = Image.new("RGB", (500, 200), "green")
+        with patch("video_audio_translator.visual_transfer_ui.original_frame_image", return_value=image) as decode:
+            tool.load_original()
+            self.finish_original_frame(tool, callbacks)
+        self.assertEqual(decode.call_args.args[1]["timestamp"], 2)
+        tool.on_loaded.assert_called_once_with(image)
+        working, _, identifier = add_region(self.session.document, "blank.jpg", [100, 20, 200, 60], 90)
+        working["processing"]["ocr_identity"] = {"model": {"name": "recorded", "model": {}},
+            "files": [{"path": str(self.path.parent/"model.bin")}], "options": {}}
+        class OCR:
+            dependencies = {}
+            def __init__(self, path, options): pass
+            @staticmethod
+            def validate_model(path): pass
+            def recognize(backend, crop):
+                self.assertEqual(crop.size, (40, 100))
+                self.assertEqual(crop.getpixel((10, 10)), (0, 128, 0))
+                return []
+        saver = ReviewSaveQueue(self.session)
+        self.addCleanup(saver.shutdown)
+        with patch("video_audio_translator.backend_registry.backend_class", return_value=OCR), \
+             patch("video_audio_translator.visual_transfer_ui.original_frame_image", side_effect=AssertionError("Must reuse loaded pixels")):
+            saver.manual_ocr.recognize(working, next(t for t in working["tracks"] if t["id"] == identifier))
+        self.assertNotIn("original_frames", working)
+
+    def test_missing_original_video_reports_path_and_preserves_current_image(self):
+        tool, callbacks = self.original_frame_tool()
+        missing = self.path.parent / "missing-video.mp4"
+        self.session.document["source"]["path"] = str(missing)
+        with patch("tkinter.messagebox.showerror") as errors:
+            tool.load_original()
+            self.finish_original_frame(tool, callbacks)
+        self.assertIn(str(missing), errors.call_args.args[1])
+        self.assertIn("could not be found", errors.call_args.args[1])
+        tool.on_loaded.assert_not_called()
+        self.assertEqual(self.session.original_frames, {})
+
+    def test_original_frame_completion_does_not_replace_a_different_selected_frame(self):
+        from PIL import Image
+        tool, callbacks = self.original_frame_tool()
+        with patch("video_audio_translator.visual_transfer_ui.original_frame_image", return_value=Image.new("RGB", (500, 200))):
+            tool.load_original()
+            tool.frame_name.return_value = "another.jpg"
+            self.finish_original_frame(tool, callbacks)
+        tool.on_loaded.assert_not_called()
+        self.assertEqual(self.session.original_frames, {})
 
     def test_enlarged_frame_popup_has_add_text_and_maps_drag_to_video_pixels(self):
         import tkinter as tk
@@ -381,6 +525,7 @@ class ManualTests(unittest.TestCase):
         canvas = next(widget for widget in popup.winfo_children() if isinstance(widget, tk.Canvas))
         tool = canvas.add_text_tool
         self.assertEqual(tool.menu.entrycget(0, "label"), "Add text")
+        self.assertEqual(tool.menu.entrycget(1, "label"), "Load original frame")
         tool.activate()
         x0, y0, x1, y1 = canvas.bbox(tool.image_item)
         tool.press(SimpleNamespace(x=x0+(x1-x0)*.1, y=y0+(y1-y0)*.1))

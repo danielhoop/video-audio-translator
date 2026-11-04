@@ -1,4 +1,9 @@
 import unittest
+from importlib.util import find_spec
+
+# Research scripts are local-only (/experiments/ is intentionally ignored).
+if find_spec('experiments') is None:
+    raise unittest.SkipTest('Optional local separator research scripts are not installed')
 
 from experiments.separator_translation import mark_sentences, analyze_output, summarize
 

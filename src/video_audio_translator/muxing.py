@@ -17,6 +17,8 @@ from .visual_progress import VideoProgress
 
 def video_output_path(video: Path, audio_folder: Path, language: str,
                       output: Path | None = None, source=None) -> Path:
+    if output is not None and output.expanduser().is_dir():
+        audio_folder, output = output.expanduser().resolve(), None
     if output is not None:
         output = output.expanduser().resolve()
         if not output.suffix:
@@ -151,13 +153,31 @@ def run_mux(args) -> int:
     output_path = video_output_path(video_path, audio_path.parent, language, args.output)
     from .time_range import has_range
 
-    if has_range(args) and (args.output is None or getattr(args, "default_output", False)):
+    if has_range(args) and (args.output is None or args.output.expanduser().is_dir() or getattr(args, "default_output", False)):
         from .artifact_naming import requested_source
         from .media import media_duration
 
         original = getattr(args, "original_video_path", video_path)
         source = requested_source(args, original, media_duration(original, video=True))
-        output_path = video_output_path(original, audio_path.parent, language, source=source)
+        output_path = video_output_path(original, audio_path.parent, language, args.output if args.output is not None and args.output.expanduser().is_dir() else None, source=source)
+    from .white_noise import noise_volume, noisy_narration
+    volume = noise_volume(getattr(args, "white_noise", 0.0))
+    if volume:
+        import argparse
+        args.overwrite = check_video_output(output_path, [video_path, audio_path], args.overwrite)
+        selected = argparse.Namespace(**vars(args))
+        selected.output = output_path
+        selected.audio_stream = replacement_track(args, video_path, audio_path)
+        selected.white_noise = 0.0
+        print(f"Preparing narration with pause noise at volume {volume:g} (five-minute pause limit).",
+              file=sys.stderr, flush=True)
+        with noisy_narration(audio_path, volume) as prepared:
+            selected.audio = prepared
+            status = run_mux(selected)
+        args.result_video = selected.result_video
+        if hasattr(selected, "result_render_report"):
+            args.result_render_report = selected.result_render_report
+        return status
     if getattr(args, "with_text", None) is not None:
         from .text_mux import run_text_mux
 

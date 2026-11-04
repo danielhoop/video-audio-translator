@@ -63,7 +63,7 @@ class FrameActionTests(unittest.TestCase):
         self.owner.hide_similar.set(True)
         self.owner.search.set("old query")
         self.browser.frame_menu.invoke("View all text elements in frame")
-        self.assertFalse(self.browser.window.winfo_exists())
+        self.assertTrue(self.browser.window.winfo_exists())
         self.assertEqual(self.owner.selected_frames_filter, frozenset((name(2), name(4))))
         self.assertEqual(set(self.owner.tree.get_children()), {"text-2", "text-4"})
         self.assertTrue(self.owner.search_regex.get())
@@ -125,7 +125,7 @@ class FrameActionTests(unittest.TestCase):
                 self.browser.tree.event_generate("<ButtonRelease-1>", x=x+20,
                                                  y=y+height//2, time=stamp+10)
         self.root.update()
-        self.assertFalse(self.browser.window.winfo_exists())
+        self.assertTrue(self.browser.window.winfo_exists())
         self.assertEqual(self.owner.selected_frames_filter, frozenset([name(4)]))
         self.assertEqual(set(self.owner.tree.get_children()), {"text-4"})
 

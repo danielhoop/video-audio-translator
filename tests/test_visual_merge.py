@@ -16,6 +16,61 @@ from video_audio_translator.visual_transfer import frames_for_transfer
 
 
 class MergeTests(unittest.TestCase):
+    def test_split_translates_missing_text_and_preserves_existing_user_translation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "visual.json"
+            data = fixture()
+            data.update(stage="translated", target_language="en")
+            data["tracks"][0]["translated_text"] = "User's own translation"
+            merged, _, identifier = merge_regions(data, ["s1", "s2"])
+            path.write_text(json.dumps(merged), encoding="utf-8")
+            session = ReviewSession(path)
+            session.enable_background_saves()
+            with patch("video_audio_translator.visual_retranslation.translate_again", return_value=("Beta translated", {})) as translate:
+                session.split_element(identifier)
+                session.save_queue.executor.shutdown(wait=True)
+            self.assertIsNone(session.save_queue.error)
+            translate.assert_called_once()
+            self.assertEqual(translate.call_args.args[1], "Beta")
+            restored = ReviewSession(path)
+            self.assertEqual(restored.track("s1")["translated_text"], "User's own translation")
+            self.assertEqual(restored.track("s2")["translated_text"], "Beta translated")
+
+    def test_split_copies_already_target_language_without_inference(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "visual.json"
+            data = fixture()
+            data.update(stage="translated", target_language="en", secondary_source_language="en")
+            data["tracks"][0]["translated_text"] = "Existing translation"
+            data["tracks"][1].update(text="Sun", language="en")
+            merged, _, identifier = merge_regions(data, ["s1", "s2"])
+            path.write_text(json.dumps(merged), encoding="utf-8")
+            session = ReviewSession(path)
+            session.split_element(identifier)
+            self.assertEqual(session.track("s2")["translated_text"], "Sun")
+            self.assertNotIn("_translation_request", session.track("s2"))
+
+    def test_late_manual_ocr_cannot_resurrect_a_merged_constituent(self):
+        from video_audio_translator.visual_timeline import display_spans
+        data = fixture()
+        data["tracks"][0].update(text="", raw_text="", manual_created=True, _manual_ocr_request="pending-ocr")
+        completed = copy.deepcopy(data)
+        completed["tracks"][0].update(text="Alpha", raw_text="Alpha", last_manual_ocr_request="pending-ocr")
+        completed["tracks"][0].pop("_manual_ocr_request")
+        working, _, identifier = merge_regions(data, ["s1", "s2"], word_checker=lambda *args: False)
+        session = ReviewSession.__new__(ReviewSession)
+        session.document = working
+        merged_before = copy.deepcopy(session.track(identifier))
+        self.assertNotIn("_manual_ocr_request", merged_before)
+        session.merge_dictionary_results(completed)
+        constituent = session.track("s1")
+        self.assertEqual(constituent["text"], "Alpha")
+        self.assertTrue(constituent["merge_hidden"])
+        self.assertEqual(constituent["merged_into"], identifier)
+        self.assertFalse(display_spans(constituent))
+        self.assertEqual(session.track(identifier), merged_before)
+        self.assertNotIn("s1", [item for frame in frame_index(session.document) for item in frame["track_ids"]])
+
     def test_merging_pending_or_mixed_review_states_produces_valid_status(self):
         from video_audio_translator.video_translation import validate_visual
         cases = ((False, False, True, True, None), (True, False, True, True, None),
@@ -100,10 +155,10 @@ class MergeTests(unittest.TestCase):
 
     def test_numbered_ids_start_at_one_and_include_hidden_merges_in_maximum(self):
         merged, _, first = merge_regions(fixture(), ['s1', 's2'])
-        self.assertEqual(first, 'm-00001')
+        self.assertEqual(first, 'me-000001')
         split, _, _ = split_region(merged, first)
         merged, _, second = merge_regions(split, ['t1', 't2'])
-        self.assertEqual(second, 'm-00002')
+        self.assertEqual(second, 'me-000002')
         reactivated, _, reused = merge_regions(merged, ['s2', 's1'])
         self.assertEqual(reused, first)
         self.assertEqual(len(reactivated['tracks']), 6)
@@ -112,7 +167,7 @@ class MergeTests(unittest.TestCase):
         hidden.update(id='m-00042', merged_from=['s1', 's2'], merge_hidden=True)
         data['tracks'].append(hidden)
         _, _, third = merge_regions(data, ['t1', 't2'])
-        self.assertEqual(third, 'm-00043')
+        self.assertEqual(third, 'me-000043')
 
     def test_overlap_units_minimums_and_negative_maximum_gaps(self):
         data = fixture()
@@ -218,20 +273,39 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(remerged['tracks'][-1]['text'], 'Edited merge')
         self.assertFalse(remerged['tracks'][-1]['merge_hidden'])
 
-    def test_nested_merges_split_one_level_at_a_time_and_keep_timeline_gaps(self):
+    def test_merging_a_merge_restores_originals_and_keeps_timeline_gaps(self):
         data = fixture()
         data['source']['duration'] = 5
         data['tracks'][2].update(start=3, end=4)
         merged, _, first = merge_regions(data, ['s1', 's2'])
-        nested, _, second = merge_regions(merged, [first, 't1'])
+        next(t for t in merged['tracks'] if t['id'] == first)['text'] = 'Do not reuse this merged text'
+        snapshot = copy.deepcopy(merged)
+        nested, previous, second = merge_regions(merged, [first, 't1'])
         track = nested['tracks'][-1]
+        self.assertEqual(set(track['merged_from']), {'s1', 's2', 't1'})
+        self.assertNotIn('Do not reuse', track['text'])
+        self.assertEqual(merged, snapshot)
+        for original in merged['tracks']:
+            self.assertEqual(previous.get(original['id'], original), original)
         self.assertEqual(track['display_spans'], [{'start': 0, 'end': 1}, {'start': 3, 'end': 4}])
         self.assertFalse(active_at(track, 2))
         split, _, _ = split_region(nested, second)
-        self.assertFalse(next(t for t in split['tracks'] if t['id'] == first)['merge_hidden'])
-        self.assertTrue(split['tracks'][0]['merge_hidden'])
-        split, _, _ = split_region(split, first)
+        self.assertTrue(next(t for t in split['tracks'] if t['id'] == first)['merge_hidden'])
         self.assertFalse(split['tracks'][0]['merge_hidden'])
+        self.assertFalse(split['tracks'][1]['merge_hidden'])
+
+    def test_merging_two_merges_uses_all_originals(self):
+        data, _, first = merge_regions(fixture(), ['s1', 's2'])
+        data, _, second = merge_regions(data, ['t1', 't2'])
+        snapshot = copy.deepcopy(data)
+        result, previous, identifier = merge_regions(data, [first, second])
+        track = next(t for t in result['tracks'] if t['id'] == identifier)
+        self.assertEqual(set(track['merged_from']), {'s1', 's2', 't1', 't2'})
+        for old in snapshot['tracks']:
+            self.assertEqual(previous.get(old['id'], old), old)
+        split, _, originals = split_region(result, identifier)
+        self.assertEqual(set(originals), {'s1', 's2', 't1', 't2'})
+        self.assertTrue(all(not t.get('merge_hidden') for t in split['tracks'] if t['id'] in originals))
 
     def test_candidates_require_both_axes_and_simultaneous_display(self):
         data = fixture()
@@ -291,7 +365,7 @@ class MergeTests(unittest.TestCase):
                 self.assertTrue(request_snapshot['tracks'][-1].get('_translation_request'))
                 session.save_queue.executor.shutdown(wait=True)
                 self.assertIsNone(session.save_queue.error)
-                translate.assert_called_once()
+                self.assertEqual(translate.call_count, 3)  # Merge plus both untranslated restored originals.
             reopened = ReviewSession(path)
             self.assertTrue(reopened.track(identifier)['merge_hidden'])
             self.assertFalse(reopened.track('s1')['merge_hidden'])

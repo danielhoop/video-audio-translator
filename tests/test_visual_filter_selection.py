@@ -82,6 +82,7 @@ class FilterSelectionTests(unittest.TestCase):
         self.assertEqual(self.owner.identifier, "text-5")
         self.choose_frame(6)
         self.browser.search.set("Visible")
+        self.browser.refresh()  # Search input is debounced in the GUI.
         self.assertEqual(self.browser.tree.focus(), name(5))
 
     def test_no_predecessor_falls_forward_and_empty_result_clears_selection(self):
@@ -98,6 +99,7 @@ class FilterSelectionTests(unittest.TestCase):
         self.assertIsNone(self.owner.identifier)
         self.assertEqual(self.owner.tree.selection(), ())
         self.browser.search.set("No match anywhere")
+        self.browser.refresh()
         self.assertEqual(self.browser.tree.selection(), ())
 
     def test_visible_selection_is_kept_when_filter_changes(self):

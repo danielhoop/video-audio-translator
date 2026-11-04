@@ -75,3 +75,29 @@ This follow-up does not claim that the full project suite is clean.
 All test writes used disposable data. User review JSONs were read only, and no
 existing GUI session was controlled or restarted. Reopen the review GUI to load
 the updated implementation.
+
+## Asynchronous declaration correction — 28 October 2026
+
+The performance changes above optimized family work but did not move the GUI's
+Declare children handler off Tk. Its previous direct call to
+`session.declare_frame_children` still performed grouping, propagation and
+validation on the GUI thread before queuing disk saving.
+
+Declaration now always prepares an immutable transaction in a worker, rebasing
+when the current document changes before completion. Tk applies the prepared
+document and undo entry and queues saving. Closing/loading waits for preparation
+and saving; newer unsaved editor contents are kept, with a full table refresh
+deferred until safe. Preparation errors leave the selection available for retry.
+The synchronous session API remains usable outside the GUI.
+
+An event-loop measurement on a temporary copy of the current 37,263,003-byte JSON
+and its 57-child family recorded a 0.064-second handler dispatch. Timer callbacks
+continued while preparation ran. The longest gap was 0.348 seconds, including
+completion/widget refresh; this test excluded disk publication and is not a claim
+that all remaining UI pauses were eliminated. Tk widget updates still run on Tk.
+
+Focused tests exercise worker/Tk thread identity, event-loop heartbeats while
+preparation is blocked, stale-snapshot rebase, one-batch undo, preparation/commit
+failure recovery, unsaved editor preservation, close/load waiting and closing the
+frame browser while a declaration is in progress. Existing family window tests
+now wait for asynchronous completion rather than assuming immediate publication.

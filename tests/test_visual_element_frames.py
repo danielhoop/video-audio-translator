@@ -7,7 +7,7 @@ from pathlib import Path
 
 from test_visual_family_selection import family_document, name
 from video_audio_translator.visual_review import ReviewWindow, frame_index
-from video_audio_translator.visual_review_frames import frames_showing_element
+from video_audio_translator.visual_review_frames import frames_showing_element, frames_containing_element
 
 
 def sample_document():
@@ -21,6 +21,22 @@ def sample_document():
 
 
 class ElementFrameTests(unittest.TestCase):
+    def test_containing_includes_rejected_hidden_and_excluded_display_windows(self):
+        data = sample_document()
+        track = data['tracks'][0]
+        self.assertEqual(frames_containing_element(data, frame_index(data), 'text-1'),
+                         {name(1), name(2), name(3), name(4)})
+        track.update(enabled=False, display_spans=[{'start': 0, 'end': 1}])
+        self.assertEqual(frames_showing_element(data, frame_index(data), 'text-1'), set())
+        self.assertEqual(frames_containing_element(data, frame_index(data), 'text-1'),
+                         {name(1), name(2), name(3), name(4)})
+        # Completed movie OCR retains its independent inventory even when all
+        # tracks in a sample later become dormant constituents.
+        data['frame_ocr'] = {'frames': [dict(id=Path(frame['name']).stem, image=frame['name'], timestamp=frame['timestamp'])
+                                       for frame in frame_index(data)]}
+        track['merge_hidden'] = True
+        self.assertEqual(frames_containing_element(data, frame_index(data), 'text-1'),
+                         {name(1), name(2), name(3), name(4)})
     def test_unobserved_visible_samples_are_included_and_hidden_samples_are_excluded(self):
         data = sample_document()
         self.assertEqual(frames_showing_element(data, frame_index(data), 'text-1'),
@@ -57,6 +73,9 @@ class ElementFrameTests(unittest.TestCase):
             owner.session.decide('text-1', 'rejected')
             browser.refresh()
             self.assertEqual(browser.tree.get_children(), ())
+            owner.menu.invoke('Show frames containing element')
+            self.assertEqual(set(browser.tree.get_children()), {name(1), name(2), name(3), name(4)})
+            self.assertTrue(browser.element_filter_include_hidden)
             browser.clear_element_filter()
             self.assertIsNone(browser.element_filter)
             self.assertTrue(browser.tree.get_children())

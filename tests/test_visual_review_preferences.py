@@ -216,10 +216,14 @@ class ViewPreferenceWindowTests(unittest.TestCase):
         self.assertEqual([button.winfo_rootx() for button in actions],
                          sorted(button.winfo_rootx() for button in actions))
         group = owner.action_group
-        self.assertEqual(group.scrollbar.winfo_manager(), "")
-        self.assertAlmostEqual(owner.accept_button.winfo_rootx() + owner.accept_button.winfo_width(),
-                               group.winfo_rootx() + group.winfo_width(), delta=1)
-        self.assertAlmostEqual(previous.winfo_rootx(), owner.review_actions.winfo_rootx(), delta=1)
+        self.assertEqual(group.scrollbar.winfo_manager(), "grid" if group.canvas.xview()[1] - group.canvas.xview()[0] < 1 else "")
+        # Extra actions may overflow even at this window width (font/DPI dependent).
+        if group.scrollbar.winfo_manager():
+            self.assertGreater(group.content.winfo_width(), group.canvas.winfo_width())
+        else:
+            self.assertAlmostEqual(owner.accept_button.winfo_rootx() + owner.accept_button.winfo_width(),
+                                   group.winfo_rootx() + group.winfo_width(), delta=1)
+        self.assertAlmostEqual(owner.previous_frame_button.winfo_rootx(), owner.review_actions.winfo_rootx(), delta=1)
         # Smaller panes scroll only this container; no vertical action stacking.
         self.root.geometry("960x680")
         self.root.update()

@@ -191,8 +191,9 @@ class SelectedCopyModeTests(unittest.TestCase):
         session = self.owner.session
         before = copy.deepcopy(session.document)
         labels = [self.browser.frame_menu.entrycget(index, "label")
-                  for index in range(5)]
-        self.assertEqual(labels[3:5], ["Copy -> selected", "Copy 1:1 -> family"])
+                  for index in range(self.browser.frame_menu.index("end") + 1)
+                  if self.browser.frame_menu.type(index) != "separator"]
+        self.assertEqual(labels[labels.index("Copy -> selected") + 1], "Copy 1:1 -> family")
         self.browser.frame_menu.invoke("Copy 1:1 -> family")
         self.assertTrue(session.track("s1")["copy_backup"])
         displayed = {frame["name"]: frame["track_ids"] for frame in frames_for_transfer(session.document)}
@@ -243,7 +244,7 @@ class SelectedCopyModeTests(unittest.TestCase):
         self.browser.copy_to_selected_frames()
         self.assertTrue(all(track.get("done") for track in session.document["tracks"]))
         self.assertFalse(any(needs_review(track) for track in session.document["tracks"]))
-        self.assertTrue(all(self.owner.track_tag(track) == "okay" for track in session.document["tracks"]))
+        self.assertTrue(all(self.owner.track_tag(track) == ("okay" if track.get("enabled", True) else "excluded") for track in session.document["tracks"]))
         self.assertFalse(session.track("s2")["enabled"])
         self.assertFalse(session.track("extra")["enabled"])
         self.assertEqual(session.track("s1")["text"], before["tracks"][0]["text"])

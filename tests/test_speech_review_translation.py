@@ -35,7 +35,7 @@ class SentenceTranslatorTests(unittest.TestCase):
             self.assertEqual(dependencies.call_args.args[0].device, 'cpu')
             self.assertEqual(dependencies.call_count, 1)
             self.assertEqual(result['text'], 'Перевод.')
-            self.assertEqual(result['translation_model_text'], 'Перевод.')
+            self.assertNotIn('translation_model_text', result)
             self.assertFalse(result['context_used'])
             engine.translate_batch.assert_called_with(['Ein Satz.'])
             engine.translate_with_context = Mock(return_value='С контекстом.')

@@ -18,14 +18,26 @@ from video_audio_translator.gui_process import CommandProcess
 
 
 class CommandTests(unittest.TestCase):
+    def test_assessment_and_review_use_json_suggestions_and_validate_languages(self):
+        assessment = parsers()['assess-translation']
+        inputs = {action.dest: action for action in actions(assessment)}
+        self.assertEqual(path_role('assess-translation', inputs['input']), 'assessment-target')
+        self.assertEqual(path_role('assess-translation', inputs['source_input']), 'translation-assessment')
+        self.assertEqual(path_role('review-translation', next(action for action in actions(parsers()['review-translation'])
+                                                           if action.dest == 'input')), 'translated')
+        with self.assertRaisesRegex(ValueError, 'both comparison languages'):
+            validate_arguments(['assess-translation', '--input=film.en.json'])
+        namespace = validate_arguments(['assess-translation', '--input=film.en.json', '--source-language=de', '--target-language=en', '--omit-good'])
+        self.assertTrue(namespace.omit_good)
+
     def test_prevention_input_uses_translated_json_role_and_json_file_picker(self):
         from unittest.mock import Mock
         from video_audio_translator.gui import CommandForm
-        parser = parsers()['prevent-sync-problems']
+        parser = parsers()['dictionary']
         action = next(action for action in actions(parser) if action.dest == 'input')
-        self.assertEqual(path_role('prevent-sync-problems', action), 'translated')
+        self.assertEqual(path_role('dictionary', action), 'translated')
         form = CommandForm.__new__(CommandForm)
-        form.command, form.cwd, form.window = 'prevent-sync-problems', Path.cwd(), Mock()
+        form.command, form.cwd, form.window = 'dictionary', Path.cwd(), Mock()
         form.variables, form.auto_inputs = {'input': Mock()}, {}
         with patch('tkinter.filedialog.askopenfilename', return_value='film.ru.json') as browse:
             form.browse(action)
@@ -179,8 +191,8 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(len(inventory.candidates), 6)
             self.assertEqual(suggestions(inventory, "transcript", media)[0].path, original)
             self.assertEqual(suggestions(inventory, "speech-text", media, language="en")[0].path, translated)
-            prevention_input = next(action for action in actions(parsers()['prevent-sync-problems']) if action.dest == 'input')
-            self.assertEqual([item.path for item in suggestions(inventory, path_role('prevent-sync-problems', prevention_input), media)], [translated])
+            prevention_input = next(action for action in actions(parsers()['dictionary']) if action.dest == 'input')
+            self.assertEqual([item.path for item in suggestions(inventory, path_role('dictionary', prevention_input), media)], [translated])
             self.assertEqual(suggestions(inventory, "visual-translated", media)[0].path, visual)
             self.assertIsNone(classify(generated / "movie.en.voices.json"))
 
@@ -332,6 +344,28 @@ class SettingsTests(unittest.TestCase):
 
 
 class TkSmokeTests(unittest.TestCase):
+    def test_output_context_copy_survives_popup_return(self):
+        import tkinter as tk
+        from video_audio_translator.gui import OutputWindow
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        output = OutputWindow.__new__(OutputWindow)
+        output.window = root
+        output.text = tk.Text(root, exportselection=False)
+        output.text.insert("1.0", "first line\nselected output\nlast line")
+        output.text.configure(state="disabled")
+        output.text.tag_add("sel", "2.0", "2.end")
+        with patch.object(tk.Menu, "tk_popup"):
+            output.copy_menu(SimpleNamespace(x_root=0, y_root=0))
+        self.assertTrue(output._copy_menu.winfo_exists())
+        output._copy_menu.invoke(0)
+        self.assertEqual(root.clipboard_get(), "selected output")
+        with patch.object(tk.Menu, "tk_popup"):
+            output.copy_menu(SimpleNamespace(x_root=0, y_root=0))
+        output._copy_menu.invoke(1)
+        self.assertEqual(root.clipboard_get(), output.text.get("1.0", "end-1c"))
+
     def test_scrolling_over_dropdowns_does_not_change_command(self):
         import tkinter as tk
         from video_audio_translator.gui import Launcher

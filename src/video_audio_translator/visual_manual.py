@@ -74,8 +74,10 @@ def _reading_rows(lines):
 
 
 class ManualOCR:
-    def __init__(self, config_path=None):
+    def __init__(self, config_path=None, *, review_directory=Path("."), original_frames=None):
         self.config_path = config_path
+        self.review_directory = review_directory
+        self.original_frames = original_frames if original_frames is not None else {}
         self.completed = {}
         self.engines = {}
 
@@ -99,12 +101,14 @@ class ManualOCR:
             ensure_packages(adapter.dependencies, False)
             adapter.validate_model(path)
             self.engines[key] = adapter(path, options)
-        # Always decode source pixels: review JPEGs can be resized and annotated.
-        processing = dict(document.get("processing", {}), ocr_save_review_frames="none")
-        session = SimpleNamespace(document=dict(document, processing=processing), review_directory=Path("."))
+        # Explicitly loaded originals take precedence over stored review pictures.
+        session = SimpleNamespace(document=document, review_directory=self.review_directory,
+                                  original_frames=self.original_frames)
         image = frame_image(session, track["review_frame"])
         if image.size != (document["source"]["width"], document["source"]["height"]):
-            raise ValueError("Source frame dimensions differ from the visual JSON.")
+            from PIL import Image
+            image = image.resize((document["source"]["width"], document["source"]["height"]),
+                                 Image.Resampling.LANCZOS)
         crop = image.crop(tuple(track["bbox"]))
         crop_width, crop_height = crop.size
         if track["rotation"]:
@@ -131,7 +135,29 @@ class ManualOCR:
                     line_count=max(1, len(rows)), lines=lines,
                     style=estimate_background(image, track["polygon"], settings))
 
+    def select_language(self, document, result):
+        from .backend_registry import read_config
+        from .visual_text import select_source_language, settings_from_config
+
+        primary = document["source_language"]
+        secondary = document.get("secondary_source_language")
+        settings = settings_from_config(read_config(self.config_path))
+        recorded = document.get("processing", {}).get("settings", {})
+        # Use the thresholds recorded by the original OCR run when available.
+        keys = ("dictionary_min_zipf", "secondary_language_min_margin", "secondary_language_min_coverage")
+        settings = settings_from_config({"video-translation": {
+            **settings, **{key: recorded[key] for key in keys if key in recorded}}})
+        if secondary:
+            from wordfreq import zipf_frequency
+        else:
+            zipf_frequency = None  # Primary-only selection needs no dictionary.
+        language, evidence = select_source_language(result["text"], primary, secondary, settings, zipf_frequency)
+        return dict(result, language=language, language_evidence=evidence)
+
     def apply(self, document, progress=None):
+        from .visual_text import ocr_include_argument, ocr_include_pattern, ocr_include_stage, DEFAULT_OCR_INCLUDE, text_character_count
+        include = ocr_include_pattern(ocr_include_argument(document.get("processing", {}).get("ocr_include", DEFAULT_OCR_INCLUDE)))
+        stage = ocr_include_stage(document.get("processing", {}).get("ocr_include_stage", "single"))
         tracks = []
         for original in document["tracks"]:
             request = original.get("_manual_ocr_request")
@@ -147,21 +173,42 @@ class ManualOCR:
                 if progress:
                     progress(f"Reading manually added text {original['id']}…")
                 try:
-                    self.completed[request] = (self.recognize(document, original), None)
+                    result = self.recognize(document, original)
+                    if result.get("text", "").strip():
+                        if progress:
+                            progress(f"Detecting language for manually added text {original['id']}…")
+                        result = self.select_language(document, result)
+                    self.completed[request] = (result, None)
                 except Exception as error:
                     self.completed[request] = ({}, str(error))
                 if len(self.completed) > 1000:
                     self.completed.pop(next(iter(self.completed)))
             result, error = self.completed[request]
             track = dict(original, **result)
+            # A language selected by the user while OCR was pending wins.
+            if original.get("language", document["source_language"]) != document["source_language"]:
+                track["language"] = original["language"]
+                if "language_evidence" in track:
+                    track["language_evidence"] = dict(track["language_evidence"], selected=track["language"],
+                                                      reason="manual-selection")
             track.pop("_manual_ocr_request", None)
             track["last_manual_ocr_request"] = request
             track["review_reasons"] = (["manual-ocr-error"] if error else
                                        ["manual-text-required"] if not track["text"] else [])
             if error:
                 track["manual_ocr_error"] = error
+            if (stage == "single" and not error and track["text"].strip() and include is not None
+                    and include.search(result.get("raw_text") or result.get("text") or "") is None and not original.get("reviewed")):
+                track.update(enabled=False, reviewed=True, review_status="rejected", review_reasons=[],
+                    automatic_discard={"reason": "ocr-include-no-match", "pattern": include.pattern,
+                        "minimum_characters": document.get("processing", {}).get("ocr_min_length", 3),
+                        "character_count": text_character_count(track["text"])})
             if track["text"] and track.get("enabled", True) and document.get("target_language"):
                 track["_translation_request"] = request
                 track["translation_status"] = "needs-translation"
             tracks.append(track)
-        return dict(document, tracks=tracks)
+        result = dict(document, tracks=tracks)
+        if stage == "merged":
+            from .visual_ocr_include import reassess_ocr_include
+            result = reassess_ocr_include(result, final_only=True)
+        return result

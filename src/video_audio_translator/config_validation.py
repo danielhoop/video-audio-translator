@@ -52,6 +52,9 @@ def validate_defaults(config: dict) -> None:
                     if action.option_strings and action.option_strings[0] == "--" + key)
 
     for command, timing in (("synthesize", "timing"), ("run", "synthesis-timing")):
+        if (effective(command, "auto-speedup") and
+                float(effective(command, "speedup-max")) < float(effective(command, "speed"))):
+            raise ValueError(f"defaults.{command}.speedup-max must be at least speed when auto-speedup is enabled.")
         if effective(command, "retry-speedup") and not effective(command, "auto-speedup"):
             raise ValueError(f"defaults.{command}.retry-speedup requires auto-speedup.")
         if effective(command, "auto-speedup") and effective(command, timing) != "aligned":
@@ -68,11 +71,11 @@ def validate_defaults(config: dict) -> None:
             raise ValueError(f"defaults.{command}: {error}") from error
     if secondary is not None and normalize_language(secondary) == normalize_language(effective("translate-video-text","source-language")):
         raise ValueError("defaults.translate-video-text.secondary-source-language must differ from source-language.")
-    from .pronunciation import load_pronunciation_map
+    from .pronunciation import load_pronunciation_map, pronunciation_map_disabled
 
     for command in ("synthesize", "prepare-speech"):
         path = effective(command, "pronunciation-map")
-        if path is not None:
+        if path is not None and not (command == 'synthesize' and pronunciation_map_disabled(path)):
             load_pronunciation_map(Path(path))
 
 
@@ -218,6 +221,10 @@ def run_config_validation(config_path: Path | None = None) -> int:
                 finite_values(item, f"{location}[{index}]")
 
     check("JSON values", finite_values, config)
+    def validate_project_default():
+        from .backend_registry import resolve_project_config
+        resolve_project_config(config_path)
+    check("config.project_default", validate_project_default)
     from .translation_cleanup import TranslationCleanup
     check('translation-cleanup', TranslationCleanup, config.get('translation-cleanup', {}))
     registry = config.get("backends", {})
@@ -245,6 +252,8 @@ def run_config_validation(config_path: Path | None = None) -> int:
     check("synthesis defaults", validate_routing, config)
     check("diarize", validate_diarization, config, config_path)
     check("defaults", validate_defaults, config)
+    from .translation_assessment import validate_config as validate_assessment
+    check("translation-assessment", validate_assessment, config)
     from .config_mirror import validate_transliteration_maps
     check("transliteration_maps", validate_transliteration_maps, config.get("transliteration_maps", []))
     from .number_harmonization import validate_settings as validate_number_settings

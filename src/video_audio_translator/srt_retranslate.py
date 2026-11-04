@@ -1,5 +1,7 @@
 """Refresh dependent translations after subtitle corrections, before publication."""
 
+from .interaction import read_input
+
 import copy
 import json
 import threading
@@ -82,7 +84,10 @@ def refresh(before, after, translation, mapping, translate):
             context = list(new_source.values())
             value = translate(text, ' '.join(item['text'] for item in context[max(0, position-2):position]),
                               ' '.join(item['text'] for item in context[following:following+2]))
-            unit.update(text=value['text'], translation_model_text=value['translation_model_text'])
+            unit.update(text=value['text'])
+            unit.pop('translation_model_text', None)
+            if value.get('translation_model_text') != value['text'] and 'translation_model_text' in value:
+                unit['translation_model_text'] = value['translation_model_text']
             for field in ('synthesis_text', 'subtitle_cues', 'metrics', 'translation_outdated'):
                 unit.pop(field, None)
             unit['words'] = []
@@ -128,7 +133,7 @@ def plan_retranslations(args, path, before, after, mapping):
     def consent(message):
         if not interactive():
             return False
-        return input(message + '\nAllow setup? [y,N] ').strip().lower() in ('y', 'yes')
+        return read_input(message + '\nAllow setup? [y,N] ').strip().lower() in ('y', 'yes')
     try:
         for parent, child, document in jobs:
             previous, current, links = states[parent]

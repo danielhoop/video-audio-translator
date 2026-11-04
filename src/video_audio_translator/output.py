@@ -1,5 +1,7 @@
 """Serialize the canonical transcript and VLC-compatible subtitles."""
 
+from .interaction import read_input
+
 import json
 import copy
 import math
@@ -57,6 +59,14 @@ def default_transcription_output(input_path: Path, language: str, source=None) -
     return input_path.parent / f"{input_path.stem}_generated" / f"{artifact_stem(input_path.stem, language, 'transcript', source)}.json"
 
 
+def output_in_directory(output: Path | None, default: Path) -> Path:
+    """Use the conventional filename when an existing directory is selected."""
+    if output is None:
+        return default
+    output = output.expanduser().resolve()
+    return output / default.name if output.is_dir() else output
+
+
 def output_paths(output: Path) -> tuple[Path, Path]:
     base_name = re.sub(r"\.(json|srt)$", "", output.name, flags=re.IGNORECASE)
     return (
@@ -87,7 +97,7 @@ def confirm_overwrite(paths, overwrite: bool | None) -> bool | None:
     print(f"\nThe following output files already exist:\n{listing}\n", file=sys.stderr, flush=True)
     print("Replace these files? [y,N] ", end="", file=sys.stderr, flush=True)
     try:
-        answer = input().strip().lower()
+        answer = read_input().strip().lower()
     except EOFError:
         answer = ""
     if answer not in ("y", "yes"):

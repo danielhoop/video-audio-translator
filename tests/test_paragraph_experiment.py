@@ -1,6 +1,11 @@
 """Pure boundary/mapping tests; no model imports or downloads."""
 
 import unittest
+from importlib.util import find_spec
+
+# Research scripts are local-only (/experiments/ is intentionally ignored).
+if find_spec('experiments') is None:
+    raise unittest.SkipTest('Optional local paragraph research scripts are not installed')
 
 from experiments.paragraph_translation import CASES, mapping_diagnostic, naive_sentences, sentences, project_to_intervals
 
