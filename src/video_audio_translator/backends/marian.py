@@ -40,7 +40,18 @@ class MarianBackend:
         if config.get("model_type") != "marian":
             raise ValueError("This backend requires a Marian translation model, not a Whisper or LLM model.")
 
+    @classmethod
+    def validate_options(cls, options: dict) -> None:
+        settings = {name: spec.default for name, spec in cls.options.items()}
+        settings.update(options)
+        for key in ("num_beams", "max_new_tokens", "max_input_tokens"):
+            if settings[key] <= 0:
+                raise ValueError(f"{key} must be greater than zero.")
+        if settings["no_repeat_ngram_size"] < 0:
+            raise ValueError("no_repeat_ngram_size must be nonnegative.")
+
     def __init__(self, path: Path, options: dict, target_prefix: str = "", device: str = "cpu"):
+        self.validate_options(options)
         if device == "cuda":
             from ..runtime_setup import prepare_torch_cuda
 
@@ -53,11 +64,6 @@ class MarianBackend:
         self.target_prefix = target_prefix
         self.settings = {name: spec.default for name, spec in self.options.items()}
         self.settings.update(options)
-        for key in ("num_beams", "max_new_tokens", "max_input_tokens"):
-            if self.settings[key] <= 0:
-                raise ValueError(f"{key} must be greater than zero.")
-        if self.settings["no_repeat_ngram_size"] < 0:
-            raise ValueError("no_repeat_ngram_size must be nonnegative.")
         self.tokenizer = MarianTokenizer.from_pretrained(str(path), local_files_only=True)
         language_codes = getattr(self.tokenizer, "supported_language_codes", [])
         if language_codes and target_prefix.strip() not in language_codes:

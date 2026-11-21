@@ -181,6 +181,15 @@ class TranscriptionCheckpoint(_CheckpointJournal):
         self._pending_info = info
 
     def add_segment(self, segment: dict) -> None:
+        try:
+            self._add_segment(segment)
+        except ValueError:
+            print(f"Transcription segment diagnostic (resume offset: {self.start_seconds!r} seconds):",
+                  file=sys.stderr, flush=True)
+            print(repr(segment), file=sys.stderr, flush=True)
+            raise
+
+    def _add_segment(self, segment: dict) -> None:
         if self._replacing:
             previous = self._pending[-1] if self._pending else (self.segments[self.keep - 1] if self.keep else None)
             validate_segment(segment, previous, self.keep + len(self._pending))

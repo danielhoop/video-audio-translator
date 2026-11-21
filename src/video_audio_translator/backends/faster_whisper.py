@@ -130,11 +130,11 @@ class FasterWhisperBackend:
             if segment.text.strip():
                 result.append({
                     "id": f"segment-{len(result) + 1:06d}",
-                    "start": segment.start + start_seconds, "end": segment.end + start_seconds,
+                    "start": float(segment.start + start_seconds), "end": float(segment.end + start_seconds),
                     "text": segment.text.strip(), "speaker_id": 0,
                     "words": [
-                        {"start": word.start + start_seconds, "end": word.end + start_seconds,
-                         "text": word.word, "probability": word.probability}
+                        {"start": float(word.start + start_seconds), "end": float(word.end + start_seconds),
+                         "text": word.word, "probability": float(word.probability)}
                         for word in (segment.words or [])
                     ],
                     "metrics": {

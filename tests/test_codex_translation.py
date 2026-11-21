@@ -8,6 +8,24 @@ from video_audio_translator.backend_registry import backend_class
 from video_audio_translator.models import model_config, ensure_model
 
 class CodexTranslationTests(unittest.TestCase):
+    def test_pipeline_preflight_validates_adapter_and_threads_before_model_setup(self):
+        from video_audio_translator.pipeline_preflight import check_translation_plan
+        args = SimpleNamespace(backend='codex', config_path=None, backend_option=[],
+                               model_path=None, translation_threads=1)
+        with patch('video_audio_translator.backends.codex.executable_command', side_effect=AssertionError('started')):
+            with self.assertRaisesRegex(ValueError, 'translation-backend-option.*context'):
+                check_translation_plan(args, 'auto', 'ru')
+            args.backend_option = ['context=none']
+            check_translation_plan(args, 'auto', 'ru')
+        args.backend = 'marian'
+        args.backend_option = ['num_beams=0']
+        with self.assertRaises(ValueError):
+            check_translation_plan(args, 'auto', 'ru')
+        args.backend_option = []
+        args.translation_threads = 2
+        with self.assertRaisesRegex(ValueError, 'requires the codex'):
+            check_translation_plan(args, 'auto', 'ru')
+
     def test_protocol(self):
         self.assertEqual(parse_numbered_response('2: Nice weather.\n1: The first sentence!',2), ['The first sentence!','Nice weather.'])
         for raw in ['1: ok','1: ok\n1: duplicate','1: ok\n3: extra','Here you go\n1: ok\n2: yes','1: \n2: yes']:

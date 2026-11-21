@@ -344,6 +344,8 @@ def run_pipeline(args, parser) -> int:
         visual_translation.backend = visual.translation_backend
         visual_translation.config_path = args.config_path
         visual_translation.model_path = visual.translation_model_path
+        visual_translation.backend_option = visual.translation_backend_option
+        visual_translation.translation_threads = visual.translation_threads
         check_translation_plan(visual_translation, language, target, None)
 
     if "translate-video-text" in enabled:

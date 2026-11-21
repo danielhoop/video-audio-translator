@@ -45,21 +45,27 @@ class CodexBackend:
     def validate_model(cls, path):
         pass  # External CLI: no local model weights.
 
-    def __init__(self, path, options, target_prefix="", device="cpu"):
-        self.settings = {key: spec.default for key, spec in self.options.items()}
-        self.settings.update(options)
-        context = self.settings.get('context')
+    @classmethod
+    def validate_options(cls, options):
+        settings = {key: spec.default for key, spec in cls.options.items()}
+        settings.update(options)
+        context = settings.get('context')
         if context is None:
             raise ValueError('Codex translation requires documentary context. Supply --backend-option "context=..."; '
                              'to send no context to the model, set --backend-option context=none (or context="").')
         if not isinstance(context, str):
             raise ValueError('Codex context must be text, an empty string, or none.')
-        if context.strip().casefold() == 'none':
-            self.settings['context'] = ''
-        if self.settings['text_kind'] not in ('speech', 'visual'):
+        if settings['text_kind'] not in ('speech', 'visual'):
             raise ValueError('text_kind must be speech or visual.')
-        if self.settings['effort'] not in ('low', 'medium', 'high', 'xhigh', 'max'):
+        if settings['effort'] not in ('low', 'medium', 'high', 'xhigh', 'max'):
             raise ValueError('Invalid Codex reasoning effort.')
+
+    def __init__(self, path, options, target_prefix="", device="cpu"):
+        self.validate_options(options)
+        self.settings = {key: spec.default for key, spec in self.options.items()}
+        self.settings.update(options)
+        if self.settings['context'].strip().casefold() == 'none':
+            self.settings['context'] = ''
         self.command = executable_command(self.settings['executable'])
         self.target_prefix = target_prefix
         self.model = self.configuration['model']

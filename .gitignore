@@ -27,7 +27,11 @@
 /transcripts/
 /.venv/
 /.tmp*/
+/.review-tmp/
+/.local-test-runner/
+/web/src/video_audio_translator_web/.orchestrator-tmp/
 __pycache__/
+node_modules/
 *.py[cod]
 *.egg-info/
 /build/
@@ -35,3 +39,4 @@ __pycache__/
 /experiments/
 /tmp*/
 /tools/
+.orchestrator-history/

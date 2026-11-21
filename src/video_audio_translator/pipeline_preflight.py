@@ -11,7 +11,15 @@ from .options import parse_options
 def check_translation_plan(args, source: str, target: str, document: dict | None = None, *,
                            allow_passthrough: bool = False) -> None:
     adapter = backend_class("translate", args.backend, args.config_path)
-    parse_options(args.backend_option, adapter.options)
+    options = parse_options(args.backend_option, adapter.options)
+    validator = getattr(adapter, "validate_options", None)
+    if validator is not None:
+        try:
+            validator(options)
+        except ValueError as error:
+            raise ValueError(str(error).replace("--backend-option", "--translation-backend-option")) from error
+    from .parallel_translation import validate_threads
+    validate_threads(args, adapter.name)
     if document is None and source == "auto":
         definition = backend_definition("translate", args.backend, args.config_path)
         check_translation_language(definition.get("model", {}), None, target)
