@@ -659,7 +659,10 @@ def validate_visual(document, media=None, source_language=None, target_language=
         manual = track.get("manual_created") is True
         if "manual_created" in track and type(track["manual_created"]) is not bool:
             raise ValueError("Visual manual_created must be boolean.")
-        if not isinstance(track.get("text"), str) or (not track["text"].strip() and not manual):
+        pending_merge = (bool(track.get("_manual_ocr_request")) and bool(track.get("merged_from"))
+                         and isinstance(track.get("_merge_ocr_fallback"), str)
+                         and bool(track["_merge_ocr_fallback"].strip()))
+        if not isinstance(track.get("text"), str) or (not track["text"].strip() and not manual and not pending_merge):
             raise ValueError("Visual tracks require nonempty source text.")
         if normalize_language(track.get("language",primary)) not in (primary,secondary):
             raise ValueError("Visual track language must match the declared primary or secondary language.")
@@ -741,8 +744,16 @@ def translation_plans(args, document=None):
 
 
 def translate_rejected_track(args, track):
-    return (getattr(args, 'translate_rejected', False) or
-            (track.get('enabled', True) and track.get('review_status') != 'rejected'))
+    return (not track.get('merge_hidden') and (getattr(args, 'translate_rejected', False) or
+            (track.get('enabled', True) and track.get('review_status') != 'rejected')))
+
+
+def visual_batch_size(units, configured, backend):
+    """Use larger Codex batches for short labels, bounded by an estimated text budget."""
+    if backend != 'codex' or not units:
+        return configured
+    average = sum(len(unit[2]) + 8 for unit in units) / len(units)
+    return max(configured, min(32, int(1200 / max(1, average))))
 
 
 def translate_tracks(args, document, path, model, model_path):
@@ -755,6 +766,10 @@ def translate_tracks(args, document, path, model, model_path):
     passed = 0
     for track in result["tracks"]:
         if track.get("copy_backup"):
+            continue
+        if track.get("merge_hidden"):
+            track.pop("translated_text", None)
+            track["translation_status"] = "skipped-merge-hidden"
             continue
         # A previously translated document is a reusable source, including its
         # rejected/unclear tracks. Never carry their old target text into a new render.
@@ -919,15 +934,16 @@ def _translate_track_group(args, document, path, model, model_path):
                               initial_percent=initial_percent), file=sys.stderr, flush=True)
         from .parallel_translation import validate_threads, translate_blocks, remove_block_journals
         threads = validate_threads(args, adapter.name)
+        batch_size = visual_batch_size(units, args.batch_size, adapter.name)
         parallel_values, block_journals = None, []
         if threads > 1:
             parallel_values, block_journals = translate_blocks(backend,
                 [{'source_text': unit[2]} for unit in units], threads=threads,
-                batch_size=args.batch_size, checkpoint_path=path.with_suffix('.translation-cache.jsonl'),
+                batch_size=batch_size, checkpoint_path=path.with_suffix('.translation-cache.jsonl'),
                 signature=identity, resume=args.resume, visual=True,
                 progress_label=progress_label, progress_started=progress_started)
-        for offset in range(0, len(units), args.batch_size):
-            batch = units[offset:offset+args.batch_size]
+        for offset in range(0, len(units), batch_size):
+            batch = units[offset:offset+batch_size]
             set_translation_contexts(backend, [split_context(unit[0]) for unit in batch])
             values = ([parallel_values[offset+i] for i in range(len(batch))] if parallel_values is not None else
                       gpu_call(setup, backend.translate_batch, [u[2] for u in batch]))
@@ -1202,6 +1218,8 @@ def run_video_translation(args):
             from .visual_harmonization import harmonize_document, settings_for
             print("Harmonizing text boxes...", file=sys.stderr, flush=True)
             document = harmonize_document(document, **settings_for(args, config))
+        from .visual_containment import hide_regions_inside_merges
+        document = hide_regions_inside_merges(document)
         from .visual_frame_text import update_frame_text_lengths
         document = update_frame_text_lengths(document)
         from .visual_frame_similarity import group_similar_frames
@@ -1224,6 +1242,8 @@ def run_video_translation(args):
             save_parent_review_frames(document, media, ocr_path.with_suffix(".review"))
         save_json(ocr_path, attach_warnings(document), args.overwrite)
         args.result_ocr_json = ocr_path
+        if getattr(args, "pipeline_artifact_complete", None):
+            args.pipeline_artifact_complete("ocr", (ocr_path, translated_path, output))
         print(f"Wrote OCR tracks: {ocr_path}")
     if "translate" in stages:
         args.active_command, args.active_device = "translate", args.translation_device
@@ -1237,6 +1257,8 @@ def run_video_translation(args):
         document = update_frame_text_lengths(document)
         save_json(translated_path, attach_warnings(document), args.overwrite)
         args.result_translation_json = translated_path
+        if getattr(args, "pipeline_artifact_complete", None):
+            args.pipeline_artifact_complete("translate", (ocr_path, translated_path, output))
         # Translation journals are recovery files, not user-facing artifacts.
         # Keep them if inference or publication fails; remove them only after
         # the translated document has been published successfully.
@@ -1250,6 +1272,8 @@ def run_video_translation(args):
         from .visual_render import render_video
         render_video(args, media, output, document, settings)
         args.result_video = output
+        if getattr(args, "pipeline_artifact_complete", None):
+            args.pipeline_artifact_complete("render", (ocr_path, translated_path, output))
         print(f"Wrote translated video: {output}")
     return 0
 

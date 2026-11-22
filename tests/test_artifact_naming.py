@@ -129,9 +129,11 @@ class NamingTests(unittest.TestCase):
                 def translate(stage, parser):
                     self.assertEqual(stage.input, transcript)
                     self.assertEqual(stage.output.name, "documentary.en.translation.100,123-120.json")
+                    stage.result_json = stage.output
                     return 0
 
                 with patch("video_audio_translator.pipeline.ensure_dependencies"), \
+                     patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                      patch("video_audio_translator.cli.run", side_effect=translate) as execute, \
                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     run_pipeline(args, parser)

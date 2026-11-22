@@ -15,7 +15,9 @@ def partition_merge_timing(document):
     is therefore available independently in each shorter neighboring label,
     rather than extending the whole first merge into the next label's window.
     """
-    tracks = [track for track in document["tracks"] if track.get("enabled", True)
+    from .visual_merge import contained_merge_candidates
+    contained = contained_merge_candidates(document)
+    tracks = [track for track in document["tracks"] if (track.get("enabled", True) or track['id'] in contained)
               and not track.get("merge_hidden") and not track.get("copy_backup")]
     spans = [tuple(display_spans(track)) for track in tracks]
     boxes = [list(dict.fromkeys([tuple(track["bbox"]), *[

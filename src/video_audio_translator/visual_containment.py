@@ -3,6 +3,44 @@
 import copy
 
 
+def hide_regions_inside_merges(document):
+    """Hide contained OCR duplicates only while an included merge is visible."""
+    from .visual_timeline import display_spans, merge_spans, stored_spans, subtract_spans
+    from .visual_frame_text import update_frame_text_lengths
+
+    merges = [t for t in document['tracks'] if t.get('merged_from') and t.get('enabled', True)
+              and display_spans(t)]
+    updated = []
+    changed = False
+    for original in document['tracks']:
+        spans = display_spans(original)
+        if not original.get('enabled', True) or not spans or original.get('merged_from'):
+            updated.append(original)
+            continue
+        box = original['bbox']
+        hidden = []
+        for merged in merges:
+            outer = merged['bbox']
+            if not (outer[0] <= box[0] < box[2] <= outer[2]
+                    and outer[1] <= box[1] < box[3] <= outer[3]):
+                continue
+            hidden.extend((max(a, c), min(b, d)) for a, b in spans
+                          for c, d in display_spans(merged) if max(a, c) < min(b, d))
+        # Explicit local showing takes precedence over automatic containment.
+        shown = [(r['start'], r['end']) for r in original.get('review_history', [])
+                 if r.get('action') == 'show-in-frame' and 'start' in r and 'end' in r]
+        hidden = subtract_spans(merge_spans(hidden), shown)
+        if not hidden:
+            updated.append(original)
+            continue
+        track = copy.deepcopy(original)
+        existing = [(s['start'], s['end']) for s in track.get('hidden_spans', [])]
+        track['hidden_spans'] = stored_spans(merge_spans([*existing, *hidden]))
+        updated.append(track)
+        changed = True
+    return update_frame_text_lengths(dict(document, tracks=updated)) if changed else document
+
+
 def exclude_contained_regions(document):
     from .visual_review import frame_index
     from .visual_timeline import display_spans, merge_spans, stored_spans, hidden_at

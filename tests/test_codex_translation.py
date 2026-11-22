@@ -8,6 +8,27 @@ from video_audio_translator.backend_registry import backend_class
 from video_audio_translator.models import model_config, ensure_model
 
 class CodexTranslationTests(unittest.TestCase):
+    def test_invalid_response_retries_and_does_not_suggest_cpu(self):
+        from video_audio_translator.gpu_errors import gpu_call, cpu_fallback_option
+        model = model_config('translate', source_language='de', target_language='en', backend='codex')
+        adapter = backend_class('translate', 'codex', model=model)
+        with patch('video_audio_translator.backends.codex.executable_command', return_value=['codex']):
+            engine = adapter(Path('missing'), {'context': 'none'})
+        responses = iter(['not numbered', '1: Weather'])
+        def run(command, **kwargs):
+            if 'previous response' in kwargs['input']:
+                self.assertIn('Validation error: Codex must return only nonempty numbered translation lines', kwargs['input'])
+                self.assertIn('Include every ID exactly once.', kwargs['input'])
+            Path(command[command.index('--output-last-message') + 1]).write_text(next(responses), encoding='utf-8')
+            return SimpleNamespace(returncode=0)
+        with patch('video_audio_translator.backends.codex.subprocess.run', side_effect=run):
+            self.assertEqual(engine.translate_batch(['Wetter']), ['Weather'])
+        args = SimpleNamespace(command='translate', device='cuda')
+        with patch('video_audio_translator.backends.codex.subprocess.run', side_effect=lambda *a, **k: SimpleNamespace(returncode=0)):
+            with self.assertRaises(ValueError) as caught:
+                gpu_call(args, engine.translate_batch, ['Wetter'])
+        self.assertIsNone(cpu_fallback_option(args, caught.exception))
+
     def test_pipeline_preflight_validates_adapter_and_threads_before_model_setup(self):
         from video_audio_translator.pipeline_preflight import check_translation_plan
         args = SimpleNamespace(backend='codex', config_path=None, backend_option=[],

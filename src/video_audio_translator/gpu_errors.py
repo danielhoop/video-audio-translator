@@ -13,13 +13,15 @@ def gpu_call(args, function, *positional, operation=None, **keywords):
     except OperationCancelled:
         raise
     except Exception as error:
-        if device == "cuda" and not hasattr(error, "gpu_operation"):
+        if device == "cuda" and not getattr(error, "gpu_not_applicable", False) and not hasattr(error, "gpu_operation"):
             error.gpu_operation = operation
             error.gpu_device = device
         raise
 
 
 def cpu_fallback_option(args, error) -> str | None:
+    if getattr(error, "gpu_not_applicable", False):
+        return None
     operation = getattr(error, "gpu_operation", getattr(args, "active_command", args.command))
     device = getattr(error, "gpu_device", getattr(args, "active_device", getattr(args, "device", None)))
     message = str(error).lower()

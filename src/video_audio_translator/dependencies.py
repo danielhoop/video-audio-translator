@@ -143,7 +143,9 @@ def ensure_dependencies(args) -> None:
         remaining = missing_packages(packages)
         if remaining:
             raise DependencyError("Packages remain unavailable after installation: " + ", ".join(remaining))
-    if args.command in ("mux", "list-audio-tracks"):
+    # Visual OCR, translation and rendering prepare their own runtimes with
+    # their respective device settings; the visual namespace has no --device.
+    if args.command in ("mux", "list-audio-tracks", "translate-video-text"):
         return
     if args.command == "diarize":
         from .diarization import prepare_diarization

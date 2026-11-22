@@ -3,6 +3,8 @@
 import copy
 from datetime import datetime, timezone
 
+_dialog_position = None
+
 
 def affected_frames(document, identifiers, selected_frames):
     """Include real parent propagation without mutating or saving the document."""
@@ -118,19 +120,25 @@ def choose_rejection(parent, items, *, text_elements=False):
     buttons.grid(row=3, column=0, columnspan=2, sticky="ew")
 
     def choose(action):
+        global _dialog_position
+        _dialog_position = (dialog.winfo_rootx(), dialog.winfo_rooty())
         result["action"] = action
         dialog.destroy()
 
     for label, action in (("Hide instead", "hide"), ("Reject everywhere", "reject"), ("Cancel", "cancel")):
         button = ttk.Button(buttons, text=label, command=lambda action=action: choose(action))
         button.pack(side="left", padx=(0, 8))
-        if action == "cancel":
+        if action == "reject":
             button.focus_set()
+    dialog.bind("<Return>", lambda event: choose("reject"))
     dialog.bind("<Escape>", lambda event: choose("cancel"))
     dialog.protocol("WM_DELETE_WINDOW", lambda: choose("cancel"))
     dialog.update_idletasks()
-    dialog.geometry(f"{min(dialog.winfo_reqwidth(), parent.winfo_screenwidth()-80)}x"
-                    f"{min(dialog.winfo_reqheight(), parent.winfo_screenheight()-120)}")
+    size = (f"{min(dialog.winfo_reqwidth(), parent.winfo_screenwidth()-80)}x"
+            f"{min(dialog.winfo_reqheight(), parent.winfo_screenheight()-120)}")
+    if _dialog_position is not None:
+        size += f"{_dialog_position[0]:+d}{_dialog_position[1]:+d}"
+    dialog.geometry(size)
     dialog.grab_set()
     parent.wait_window(dialog)
     return result["action"]

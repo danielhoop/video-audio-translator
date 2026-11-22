@@ -364,7 +364,9 @@ def family_frames(document, frames):
 
 def prepare_harmonization(document, settings, config):
     """Harmonize first, then rebuild families from the resulting geometry."""
-    return rebuild_families(harmonize_document(document, recalculate=True, **settings), config)
+    from .visual_containment import hide_regions_inside_merges
+    return hide_regions_inside_merges(rebuild_families(
+        harmonize_document(document, recalculate=True, **settings), config))
 
 
 def rebuild_families(document, config):

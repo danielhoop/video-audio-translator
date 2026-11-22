@@ -536,7 +536,12 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--overwrite", nargs="?", const=True, default=None, type=boolean_argument, metavar="true|false")
     pipeline.add_argument("--verbose", action="store_true")
     add_dependency_arguments(pipeline)
+    from .shutdown import shutdown_delay
     for child in commands.choices.values():
+        if not any(action.dest == "shutdown_on_success" for action in child._actions):
+            child.add_argument("--shutdown-on-success", nargs="?", const=300, default=None,
+                               type=shutdown_delay, metavar="true|false|SECONDS",
+                               help="Schedule shutdown after success; bare/true waits 300 seconds, false disables, or specify seconds.")
         if child.prog.split()[-1] in ("run", "transcribe", "translate", "synthesize", "mux", "translate-video-text", "group-similar-frames"):
             add_range_arguments(child)
         for action in child._actions:
@@ -928,6 +933,10 @@ def _main_impl(invocation: list[str], global_config: Path | None) -> int:
 
             for name, entry in sorted(read_config(args.config_path).get("backends", {}).get(args.command, {}).items()):
                 print(f"{name}: {entry['adapter']}")
+            if args.shutdown_on_success is not None:
+                from .shutdown import schedule_shutdown
+                print(f"Scheduling system shutdown in {args.shutdown_on_success} seconds.", file=sys.stderr, flush=True)
+                schedule_shutdown(args.shutdown_on_success)
             return 0
 
         if args.command == "transcribe":
@@ -946,7 +955,12 @@ def _main_impl(invocation: list[str], global_config: Path | None) -> int:
             raise ValueError("prepare-speech requires --input PATH.")
         if args.command not in ("review-translation", "assess-translation", "mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "harmonize-video-text", "translate", "run", "prepare-speech", "dictionary", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
-        return run(args, parser)
+        status = run(args, parser)
+        if status == 0 and args.shutdown_on_success is not None:
+            from .shutdown import schedule_shutdown
+            print(f"Scheduling system shutdown in {args.shutdown_on_success} seconds.", file=sys.stderr, flush=True)
+            schedule_shutdown(args.shutdown_on_success)
+        return status
     except OperationCancelled as error:
         print(str(error), file=sys.stderr)
         return 1

@@ -16,24 +16,69 @@ def enclosing_box(tracks):
             max(p[0] for p in points), max(p[1] for p in points)]
 
 
+def contains_box(outer, inner):
+    return outer[0] <= inner[0] < inner[2] <= outer[2] and outer[1] <= inner[1] < inner[3] <= outer[3]
+
+
+def contained_merge_candidates(document):
+    """Include rejected inner regions when an included outer region overlaps in time."""
+    tracks = [t for t in document['tracks'] if not t.get('merge_hidden') and not t.get('copy_backup')]
+    events = sorted((time, kind, i) for i, t in enumerate(tracks) for a, b in display_spans(t)
+                    for time, kind in ((a, 1), (b, 0)))
+    active, candidates = set(), set()
+    for _, kind, i in events:
+        if not kind:
+            active.discard(i)
+            continue
+        for j in active:
+            for outer, inner in ((tracks[i], tracks[j]), (tracks[j], tracks[i])):
+                if outer.get('enabled', True) and contains_box(outer['bbox'], inner['bbox']):
+                    candidates.add(inner['id'])
+        active.add(i)
+    return candidates
+
+
+def nonredundant_merge_tracks(tracks, field):
+    """Do not repeat contained text already recognized by an enclosing region."""
+    result = []
+    for i, track in enumerate(tracks):
+        text = ' '.join((track.get(field) or '').split()).casefold()
+        duplicate = False
+        for j, other in enumerate(tracks):
+            if i == j or not contains_box(other['bbox'], track['bbox']):
+                continue
+            outer = ' '.join((other.get(field) or '').split()).casefold()
+            if other['bbox'] == track['bbox'] and outer == text and j > i:
+                continue
+            if text and (' ' + text + ' ') in (' ' + outer + ' '):
+                duplicate = True
+                break
+        if not duplicate:
+            result.append(track)
+    return result
+
+
 def next_merge_id(tracks):
     from .visual_ids import next_numbered_id
     return next_numbered_id(tracks, "me")
 
 
 def merge_reading_order(tracks):
-    """Read along the axis with less shared overlap, in source-image pixels.
+    """Group top coordinates within 5% of the row's first top, then read left to right."""
+    remaining = sorted(tracks, key=lambda track: (track["bbox"][1], track["bbox"][0], track["id"]))
+    ordered = []
+    while remaining:
+        top = remaining[0]["bbox"][1]
+        limit = top + abs(top) * 0.05
+        split = 1
+        while split < len(remaining) and remaining[split]["bbox"][1] <= limit:
+            split += 1
+        ordered.extend(sorted(remaining[:split], key=lambda track: (track["bbox"][0], track["bbox"][1], track["id"])))
+        remaining = remaining[split:]
+    return ordered
 
-    Negative overlap is a gap. Equal overlaps use top-to-bottom order, then
-    left-to-right; IDs break identical-position ties independently of selection.
-    """
-    overlap = [min(track["bbox"][axis + 2] for track in tracks)
-               - max(track["bbox"][axis] for track in tracks) for axis in (0, 1)]
-    axis = 1 if overlap[1] <= overlap[0] else 0
-    return sorted(tracks, key=lambda track: (track["bbox"][axis], track["bbox"][1-axis], track["id"]))
 
-
-def merge_regions(document, identifiers, *, word_checker=None):
+def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None):
     identifiers = list(dict.fromkeys(identifiers))
     if len(identifiers) < 2:
         raise ValueError("Select more than one element to merge.")
@@ -58,7 +103,8 @@ def merge_regions(document, identifiers, *, word_checker=None):
             return [leaf for child in children for leaf in originals(child)]
 
         expanded = [leaf for identifier in identifiers for leaf in originals(identifier)]
-        working, before, identifier = merge_regions(working, expanded, word_checker=word_checker)
+        working, before, identifier = merge_regions(working, expanded, word_checker=word_checker,
+                                                     reveal_span=reveal_span)
         for key, value in before.items():
             previous.setdefault(key, value)
         return working, previous, identifier
@@ -82,7 +128,7 @@ def merge_regions(document, identifiers, *, word_checker=None):
         prepared = {}
         boundaries = []
         for field in ("text", "translated_text"):
-            prepared[field], evidence = join_blocks(selected, field, source_language=document["source_language"],
+            prepared[field], evidence = join_blocks(nonredundant_merge_tracks(selected, field), field, source_language=document["source_language"],
                                                     target_language=document.get("target_language"),
                                                     settings=settings, word_checker=word_checker)
             boundaries.extend(evidence)
@@ -91,7 +137,7 @@ def merge_regions(document, identifiers, *, word_checker=None):
         for key in ("review_crop", "dictionary_review", "translation_dictionary_review", "automatic_discard",
                     "_translation_request", "_manual_ocr_request", "last_manual_ocr_request", "manual_ocr_error",
                     "last_review_translation_request", "review_translation_error",
-                    "pivot_source_missing", "merged_into", "copy_backup_state"):
+                    "pivot_source_missing", "merged_into", "copy_backup_state", "hidden_spans"):
             merged.pop(key, None)
         left, top, right, bottom = enclosing_box(selected)
         merged.update(id=identifier, merged_from=identifiers, text=prepared["text"],
@@ -130,6 +176,18 @@ def merge_regions(document, identifiers, *, word_checker=None):
         # Undo hides the newly created merge instead of deleting its history.
         previous[identifier] = dict(copy.deepcopy(merged), merge_hidden=True)
     merged["merge_hidden"] = False
+    if reveal_span is not None:
+        from .visual_timeline import subtract_spans
+        start, end = max(merged['start'], reveal_span[0]), min(merged['end'], reveal_span[1])
+        if start < end:
+            spans = merge_spans([*display_spans(merged), (start, end)])
+            hidden = subtract_spans([(s['start'], s['end']) for s in merged.get('hidden_spans', [])],
+                                    [(start, end)])
+            merged['display_spans'] = stored_spans(spans)
+            if hidden:
+                merged['hidden_spans'] = stored_spans(hidden)
+            else:
+                merged.pop('hidden_spans', None)
     merged.setdefault("review_history", []).append({"action": "merge-elements", "source_ids": identifiers,
                                                     "time": datetime.now(timezone.utc).isoformat()})
     replacements = {identifier: dict(copy.deepcopy(tracks[identifier]), merge_hidden=True,
@@ -177,6 +235,8 @@ def axis_overlap_matches(box, other_box, axis, setting):
 
 
 def rectangle_overlap_matches(box, other_box, settings):
+    if contains_box(box, other_box) or contains_box(other_box, box):
+        return True
     return all(axis_overlap_matches(box, other_box, axis, settings[axis])
                for axis in ("horizontal", "vertical"))
 

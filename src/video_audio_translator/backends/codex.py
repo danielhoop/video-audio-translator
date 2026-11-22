@@ -2,6 +2,7 @@
 import json
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -25,18 +26,27 @@ def cyrillic_target(language):
     return 'cyrl' in parts or parts[0] in {'ru', 'uk', 'be', 'bg', 'mk', 'sr', 'kk', 'ky', 'tg', 'mn'}
 
 
+class CodexTranslationError(ValueError):
+    """The external Codex command failed independently of the local GPU."""
+    gpu_not_applicable = True
+
+
+class CodexResponseError(CodexTranslationError):
+    """The external translation response did not follow its output protocol."""
+
+
 def parse_numbered_response(raw, count):
     values = {}
     for line in raw.strip().splitlines():
         match = re.fullmatch(r"([1-9][0-9]*):[ \t]*(\S.*)", line)
         if not match:
-            raise ValueError("Codex must return only nonempty numbered translation lines (1: text).")
+            raise CodexResponseError("Codex must return only nonempty numbered translation lines (1: text).")
         key = int(match[1])
         if key in values or not 1 <= key <= count:
-            raise ValueError("Codex returned duplicate or unexpected translation IDs.")
+            raise CodexResponseError("Codex returned duplicate or unexpected translation IDs.")
         values[key] = match[2].strip()
     if set(values) != set(range(1, count + 1)):
-        raise ValueError("Codex omitted translation IDs; the batch was not accepted.")
+        raise CodexResponseError("Codex omitted translation IDs; the batch was not accepted.")
     return [values[key] for key in range(1, count + 1)]
 
 
@@ -157,12 +167,32 @@ class CodexBackend:
                 '--sandbox', 'read-only', '--color', 'never', '--model', self.settings['model'],
                 '-c', 'project_doc_max_bytes=0', '-c', 'model_reasoning_effort='+json.dumps(self.settings['effort']),
                 '--output-last-message', str(output), '-']
-            try:
-                result = subprocess.run(command, input=prompt, cwd=tmp, text=True, encoding='utf-8',
-                                        capture_output=True, check=False, timeout=self.settings['timeout'])
-            except subprocess.TimeoutExpired as error:
-                raise ValueError('Codex translation timed out; rerun to resume completed batches.') from error
-            if result.returncode:
-                raise ValueError(f'Codex translation failed ({result.returncode}): {result.stderr[-4000:]}')
-            raw = output.read_text(encoding='utf-8-sig') if output.exists() else ''
-            return parse_numbered_response(raw, len(texts))
+            retry_error = None
+            for attempt in range(3):
+                output.unlink(missing_ok=True)
+                retry_prompt = prompt
+                if retry_error is not None:
+                    retry_prompt += (
+                        "\n\nYour previous response did not follow the required format. "
+                        "Return exactly one nonempty line for each input ID, in the form 1: translation. "
+                        "Include every ID exactly once. Do not add headings, commentary, Markdown, "
+                        "or line breaks within a translation.\n"
+                        f"Validation error: {retry_error}"
+                    )
+                try:
+                    result = subprocess.run(command, input=retry_prompt, cwd=tmp, text=True, encoding='utf-8',
+                                            capture_output=True, check=False, timeout=self.settings['timeout'])
+                except subprocess.TimeoutExpired as error:
+                    raise CodexTranslationError('Codex translation timed out; rerun to resume completed batches.') from error
+                if result.returncode:
+                    raise CodexTranslationError(f'Codex translation failed ({result.returncode}): {result.stderr[-4000:]}')
+                raw = output.read_text(encoding='utf-8-sig') if output.exists() else ''
+                try:
+                    return parse_numbered_response(raw, len(texts))
+                except CodexResponseError as error:
+                    retry_error = str(error)
+                    if attempt == 2:
+                        raise CodexResponseError(f'{error} Codex returned invalid output in all 3 attempts; '
+                                                 'rerun to resume completed batches.') from error
+                    print(f'Codex translation response invalid ({error}); retrying batch '
+                          f'({attempt + 2}/3).', file=sys.stderr, flush=True)

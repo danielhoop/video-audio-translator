@@ -219,7 +219,7 @@ class AutoMergeController:
             return
         try:
             owner.ensure_save_worker()
-            identifier = owner.session.merge_selected(identifiers)
+            identifier = owner.session.merge_selected(identifiers, frame_name=self.plan.frame)
         except Exception as error:
             messagebox.showerror("Could not merge elements", str(error), parent=owner.root)
             return

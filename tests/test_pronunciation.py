@@ -59,6 +59,9 @@ class PronunciationTests(unittest.TestCase):
         from video_audio_translator.backends.silero import SileroBackend
 
         mapping = read_config()["transliteration_maps"][0]["map"]
+        self.assertEqual(mapping["S"], "С")
+        self.assertEqual(mapping["s"], "с")
+        self.assertEqual(german_to_russian("Snapchat", mapping), "Снапхат")
         self.assertEqual(german_to_russian("Hubble", mapping), "Хуббле")
         self.assertEqual(german_to_russian("hubble", mapping), "хуббле")
         self.assertEqual(mapping["Z"], "Ц")
@@ -299,6 +302,7 @@ class PronunciationTests(unittest.TestCase):
                 return real_run(stage, parser)
 
             with patch("video_audio_translator.cli.run", side_effect=run), \
+                    patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                     patch("video_audio_translator.pipeline.ensure_dependencies") as dependencies:
                 run_pipeline(args, parser)
             self.assertEqual(calls, ["prepare-speech", "synthesize"])
@@ -309,6 +313,7 @@ class PronunciationTests(unittest.TestCase):
             calls.clear()
             args.skip.append("prepare-speech")
             with patch("video_audio_translator.cli.run", side_effect=run), \
+                    patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                     patch("video_audio_translator.pipeline.ensure_dependencies"):
                 run_pipeline(args, parser)
             self.assertEqual(calls, ["synthesize"])

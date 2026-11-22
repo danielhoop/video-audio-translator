@@ -100,6 +100,7 @@ class RangeTests(unittest.TestCase):
                 return 0
 
             with patch("video_audio_translator.cli.run", side_effect=mux), \
+                 patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                  patch("video_audio_translator.pipeline.ensure_dependencies"), \
                  patch("video_audio_translator.media.inspect_media", return_value={"has_video": True, "audio_tracks": [{}, {}]}), \
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -210,18 +211,23 @@ class RangeTests(unittest.TestCase):
                         self.assertEqual(stage.render_threads, 4)
                         self.assertFalse(stage.render_text_motion)
                         self.assertEqual(stage.hide_text_for_review, mode == "extract")
-                        self.assertEqual(stage.stop_after, "translate" if mode == "extract" else "render")
+                        self.assertEqual(stage.stop_after, "render" if mode == "extract-and-integrate" and skip_mux else "translate")
                         if mode == "extract-and-integrate":
                             stage.result_video = root / "visual.mp4"
                     elif stage.command == "mux":
                         self.assertEqual(stage.render_threads, 4)
                         self.assertFalse(stage.render_text_motion)
                         self.assertEqual(stage.hide_text_for_review, mode == "extract")
-                        self.assertEqual(stage.input, root / "visual.mp4" if mode == "extract-and-integrate" else media)
+                        self.assertEqual(stage.input, media)
+                        if mode == "extract-and-integrate":
+                            self.assertTrue(str(stage.with_text).endswith('.json'))
+                            self.assertIn('.visuals', stage.output.name)
+                            self.assertFalse(stage.default_output)
                         stage.result_video = stage.output
                     return 0
 
                 with patch("video_audio_translator.cli.run", side_effect=execute), \
+                     patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                      patch("video_audio_translator.pipeline.ensure_dependencies"), \
                      patch("video_audio_translator.media.inspect_media", return_value={"has_video": True, "audio_tracks": [{}]}), \
                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:

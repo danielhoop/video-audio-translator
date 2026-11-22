@@ -37,6 +37,8 @@ def translate_blocks(backend, units, *, threads, batch_size, checkpoint_path, si
         offset += size
     plan = {'signature': signature, 'ranges': ranges, 'start': start, 'visual': visual,
             'terminology': getattr(backend, 'terminology', ())}
+    if visual:
+        plan['batch_size'] = batch_size
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True, default=str).encode()).hexdigest()[:20]
     journals, completed, lock = [], start, Lock()
     started = time.monotonic() if progress_started is None else progress_started

@@ -90,6 +90,8 @@ def recognize_frames(document, names, config_path=None, progress=lambda message:
         fresh = auto_merge_document(fresh, args)
         if review.get("text_harmonization", {}).get("enabled", True):
             fresh = harmonize_document(fresh, **settings_for(config=config, document=document))
+        from .visual_containment import hide_regions_inside_merges
+        fresh = hide_regions_inside_merges(fresh)
         for track in fresh["tracks"]:
             track.pop("review_crop", None)
         progress("Identifying families among selected frames…")

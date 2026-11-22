@@ -6,6 +6,28 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
+def queue_merge_ocr(document, identifier, *, frame_document=None):
+    """Use rectangle OCR, retaining ordered text only as a fallback."""
+    from .visual_review import frame_index
+    from .visual_review_settings import auto_translate_after_merge
+
+    track = next(item for item in document['tracks'] if item['id'] == identifier)
+    children = set(track['merged_from'])
+    frame = next((frame for frame in frame_index(frame_document or document)
+                  if children.issubset(frame['track_ids'])), None)
+    if frame is None:
+        return
+    track['_merge_ocr_fallback'] = track['text']
+    track['_merge_ocr_translate'] = auto_translate_after_merge(document)
+    track['text'] = ''
+    track['review_frame'] = copy.deepcopy(frame)
+    track['_manual_ocr_request'] = uuid.uuid4().hex
+    track.pop('_translation_request', None)
+    if track.get('translated_text'):
+        track['translation_outdated'] = True
+    track['review_reasons'] = ['merge-ocr-pending']
+
+
 def add_region(document, frame_name, box, rotation=0, scope="Single frame"):
     from .visual_review import frame_index
     from .visual_frame_similarity import frame_family_map
@@ -184,7 +206,12 @@ class ManualOCR:
                 if len(self.completed) > 1000:
                     self.completed.pop(next(iter(self.completed)))
             result, error = self.completed[request]
+            if '_merge_ocr_fallback' in original and (error or not result.get('text', '').strip()):
+                result = dict(text=original['_merge_ocr_fallback'])
+                error = error or 'OCR returned no text; used ordered constituent text.'
             track = dict(original, **result)
+            track.pop('_merge_ocr_fallback', None)
+            translate_merge = track.pop('_merge_ocr_translate', True)
             # A language selected by the user while OCR was pending wins.
             if original.get("language", document["source_language"]) != document["source_language"]:
                 track["language"] = original["language"]
@@ -203,7 +230,7 @@ class ManualOCR:
                     automatic_discard={"reason": "ocr-include-no-match", "pattern": include.pattern,
                         "minimum_characters": document.get("processing", {}).get("ocr_min_length", 3),
                         "character_count": text_character_count(track["text"])})
-            if track["text"] and track.get("enabled", True) and document.get("target_language"):
+            if track["text"] and track.get("enabled", True) and document.get("target_language") and translate_merge:
                 track["_translation_request"] = request
                 track["translation_status"] = "needs-translation"
             tracks.append(track)

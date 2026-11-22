@@ -463,6 +463,7 @@ class PipelineWarningSummaryTests(unittest.TestCase):
                 return 0
             errors = io.StringIO()
             with patch('video_audio_translator.cli.run', side_effect=run), \
+                    patch('video_audio_translator.pipeline_state.PipelineState.record'), \
                     patch('video_audio_translator.pipeline.ensure_dependencies'), \
                     redirect_stdout(io.StringIO()), redirect_stderr(errors):
                 self.assertEqual(run_pipeline(args, parser), 0)

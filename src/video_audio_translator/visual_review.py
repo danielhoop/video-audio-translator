@@ -210,14 +210,24 @@ class ReviewSession:
         return list(dict.fromkeys(v for v in (self.document.get("source_language"),
                                              self.document.get("secondary_source_language")) if v))
 
-    def merge_selected(self, identifiers):
+    def merge_selected(self, identifiers, *, frame_name=None):
         from .visual_merge import merge_regions
         from .visual_merge_text import LocalMergeDictionary
         if not hasattr(self, "_merge_word_checker"):
             from .language_config import language_config_path
             config_path = self.save_queue.translations.config_path if self.save_queue else None
             self._merge_word_checker = LocalMergeDictionary(config_path, language_config_path(self.document))
-        working, previous, identifier = merge_regions(self.document, identifiers, word_checker=self._merge_word_checker)
+        from .visual_timeline import frame_window
+        frames = frame_index(self.document)
+        selected = set(identifiers)
+        frame = next((f for f in frames if f['name'] == frame_name), None) if frame_name else next(
+            (f for f in frames if selected.issubset(f['track_ids'])), None)
+        reveal_span = frame_window(self.document, frames, frame['name']) if frame else None
+        working, previous, identifier = merge_regions(self.document, identifiers,
+            word_checker=self._merge_word_checker, reveal_span=reveal_span)
+        from .visual_manual import queue_merge_ocr
+        if self.save_queue is not None:
+            queue_merge_ocr(working, identifier, frame_document=self.document)
         from .visual_merge_cli import final_inclusion
         working = final_inclusion(working)
         self.commit_frame_transfer(working, previous, propagate=False)
@@ -613,6 +623,8 @@ class ReviewSession:
                         else:
                             track.pop(key, None)
                     track.pop("_manual_ocr_request", None)
+                    track.pop('_merge_ocr_fallback', None)
+                    track.pop('_merge_ocr_translate', None)
                     history = current.get("review_history", [])
                     completed_history = [record for record in previous.get("review_history", [])
                                          if record.get("request") == ocr_request and record not in history]
@@ -704,6 +716,8 @@ class ReviewSession:
         track.pop("review_translation_error", None)
 
     def request_translation(self, identifier, source, language):
+        if self.track(identifier).get('_manual_ocr_request'):
+            return  # Recognition queues translation after reading the combined crop.
         if not source.strip() or language not in self.languages():
             raise ValueError("Enter nonempty source text and choose a declared source language.")
         previous = copy.deepcopy(self.track(identifier))
@@ -1002,12 +1016,35 @@ class ReviewSession:
             if propagate:
                 propagated = self.propagate_parent_edits(previous)
                 previous.update(propagated)
+            self.queue_revealed_translations(previous)
             self._commit()
         except BaseException:
             self.document = original
             raise
         self.undo_stack.append(list(previous.items()))
         return len(previous)
+
+    def queue_revealed_translations(self, previous):
+        """Translate newly visible text once, retaining existing target wording."""
+        from .visual_timeline import display_spans, subtract_spans
+        import uuid
+
+        target = self.document.get('target_language')
+        if not target:
+            return
+        for track in self.document['tracks']:
+            before = previous.get(track['id'])
+            if (not before or not track.get('enabled', True) or not track['text'].strip()
+                    or (track.get('translated_text') or '').strip()
+                    or track.get('_translation_request') or track.get('_manual_ocr_request')):
+                continue
+            if not subtract_spans(display_spans(track), display_spans(before)):
+                continue
+            if track.get('language', self.document['source_language']) == target:
+                track.update(translated_text=track['text'], translation_status='already-target-language')
+            else:
+                track['_translation_request'] = uuid.uuid4().hex
+                track['translation_status'] = 'needs-translation'
 
     def decide_editors(self, identifier, action, source, translation, language, auto_translate=False,
                        translation_edited=None, translation_provenance=None, preserve_rejection=False):
@@ -1216,6 +1253,9 @@ class ReviewSession:
         return crop, context
 
 
+_review_window_position = None
+
+
 class ReviewWindow:
     def __init__(self, root, path=None, review_directory=None, field=None, config_path=None, auto_install=False,
                  dictionary_check=False, async_saves=False, async_loading=False):
@@ -1253,7 +1293,10 @@ class ReviewWindow:
         self.sort_column, self.sort_reverse = "#0", False
         self._tooltip = None
         root.title("Video text review")
-        root.geometry(f"{min(1560, max(960, root.winfo_screenwidth()-80))}x{min(850, max(680, root.winfo_screenheight()-100))}")
+        geometry = f"{min(1560, max(960, root.winfo_screenwidth()-80))}x{min(850, max(680, root.winfo_screenheight()-100))}"
+        if _review_window_position is not None:
+            geometry += f"{_review_window_position[0]:+d}{_review_window_position[1]:+d}"
+        root.geometry(geometry)
         root.minsize(960, 680)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
@@ -1672,6 +1715,8 @@ class ReviewWindow:
         identifier = self.identifier
         hidden = bool(self.hidden_in_frame_var.get())
         try:
+            if not hidden:
+                self.ensure_save_worker()
             self.session.set_hidden_in_frame(self.identifier, name, hidden)
         except Exception as error:
             self.update_hidden_in_frame(name)
@@ -2110,7 +2155,10 @@ class ReviewWindow:
             return
         track = self.session.track(self.identifier)
         baseline = self._editor_values
-        if (track.get("manual_created") and track["text"] != baseline[0]
+        pending_ocr = bool(track.get('_manual_ocr_request'))
+        self.editor.configure(state='disabled' if pending_ocr else 'normal')
+        self.translation_editor.configure(state='disabled' if pending_ocr else 'normal')
+        if ((track.get("manual_created") or track.get('merged_from')) and track["text"] != baseline[0]
                 and self.editor.get("1.0", "end-1c") == baseline[0]):
             self.editor.delete("1.0", "end")
             self.editor.insert("1.0", track["text"])
@@ -2424,6 +2472,8 @@ class ReviewWindow:
             return
         # Each selected item uses its own context frame.
         try:
+            if not hidden:
+                self.ensure_save_worker()
             from .visual_rejection import prepare_hide
             working, previous = self.session.document, {}
             for identifier in identifiers:
@@ -2483,7 +2533,7 @@ class ReviewWindow:
             return
         try:
             self.ensure_save_worker()
-            identifier = self.session.merge_selected(identifiers)
+            identifier = self.session.merge_selected(identifiers, frame_name=self.selected_frame_name())
         except Exception as error:
             messagebox.showerror("Could not merge elements", str(error), parent=self.root)
             return
@@ -3534,6 +3584,8 @@ class ReviewWindow:
         if scope != getattr(self, "_translation_edit_scope", None):
             self._translation_manually_edited = False
             self._translation_edit_scope = scope
+        self.editor.configure(state="normal")
+        self.translation_editor.configure(state="normal")
         self.editor.delete("1.0", "end")
         self.translation_editor.delete("1.0", "end")
         translated = bool(self.session and self.session.document.get("stage") == "translated")
@@ -3590,6 +3642,9 @@ class ReviewWindow:
         self.editor.insert("1.0", track["text"])
         self.editor.edit_reset()
         self.translation_editor.insert("1.0", track.get("translated_text", ""))
+        if track.get('_manual_ocr_request'):
+            self.editor.configure(state="disabled")
+            self.translation_editor.configure(state="disabled")
         self.translation_editor.edit_reset()
         self.editor.edit_modified(False)
         self.translation_editor.edit_modified(False)
@@ -3992,6 +4047,7 @@ class ReviewWindow:
         self.after_pending_saves(self._finish_close)
 
     def _finish_close(self):
+        global _review_window_position
         if self._search_refresh_job is not None:
             self.root.after_cancel(self._search_refresh_job)
             self._search_refresh_job = None
@@ -4006,6 +4062,8 @@ class ReviewWindow:
                 session.save_queue.shutdown(wait=False)
         self._retranslation_executor.shutdown(wait=False, cancel_futures=True)
         self._closed = True
+        if self.root.state() == "normal":
+            _review_window_position = (self.root.winfo_rootx(), self.root.winfo_rooty())
         self.root.destroy()
 
     def cleanup_backups(self):
@@ -5226,6 +5284,8 @@ class FrameReviewWindow:
         if not selected or self._copy_busy or not self.owner.discard_allowed():
             return
         try:
+            if not hidden:
+                self.owner.ensure_save_worker()
             operation = self.session.hide_in_frames if hidden else self.session.unhide_in_frames
             count = operation(
                 [track["id"] for track in self.session.document["tracks"]], selected)

@@ -3088,8 +3088,8 @@ The following differences apply when combining the stages:
   is translated/synthesized as supplied; mux selects the requested media range.
 - **Visual text:** `--translate-visual-text no` is the default. `extract` saves
   OCR and translated visual JSON for review, using the pipeline target language.
-  `extract-and-integrate` also renders translated text into an intermediate
-  video, then muxes that video with the translated narration last. The selected
+  `extract-and-integrate` renders translated text and adds translated narration
+  to the final `.visuals.mp4` video in one pass. The selected
   time range is applied once. Other visual settings/paths inherit
   `defaults.translate-video-text`; the source language follows transcription.
   OCR runs on CPU. The visual translation device follows an explicit pipeline
@@ -3170,6 +3170,22 @@ The following differences apply when combining the stages:
   errors. Enabled later stages need completed artifacts from skipped stages;
   use the output-path options above to select them. Diarization is enabled with
   `--diarize` and runs within transcription, not as an independently skippable stage.
+- **Reusing transcription, translation and OCR:** when `--overwrite` is omitted or false,
+  `run` reuses a complete matching transcript, translation or OCR JSON and reports the skipped
+  step. Use `--overwrite true` to run those steps again. Other output conflicts
+  retain their normal overwrite behavior. Select custom paths through the relevant
+  output settings. A translation JSON can also point to a custom transcript;
+  explicit transcript paths take precedence. Ambiguous matching transcripts
+  require `--transcription-output`.
+  `run` maintains `<input-stem>_generated/<input-stem>.pipeline.json` with SHA-256
+  hashes of stage inputs, outputs and recorded settings. Matching records also
+  allow synthesis, visual translation/rendering and mux to be skipped. Changed
+  inputs, outputs or settings invalidate reuse; existing stale outputs retain
+  normal overwrite protection. Successful visual stages are recorded individually
+  so a later rendering failure preserves the completed OCR/translation records.
+  At an interactive pipeline overwrite prompt, enter `s` to reuse the complete
+  existing output for that step, `y` to replace it, or Enter to cancel. Skipping
+  explicitly accepts the existing artifact even if its recorded hashes differ.
 - **Shared controls:** `--resume` / `--no-resume` applies to transcription and
   translation checkpoints and synthesis clips (enabled by default).
   `--overwrite`, `--verbose`, `--auto-install`, and `--pause-on-error` apply across
@@ -3191,6 +3207,14 @@ python -m video_audio_translator run --input media/documentary.mp4 --target-lang
 ```
 
 This selects CPU for all enabled inference stages, including optional speaker detection.
+
+Any command also accepts `--shutdown-on-success` to schedule a system shutdown
+after it completes successfully. The bare flag or `--shutdown-on-success true`
+waits 300 seconds; `--shutdown-on-success false` disables it. Specify a
+nonnegative number of seconds to choose another delay, for example
+`--shutdown-on-success 0` for an immediate shutdown. For `run`, shutdown is
+scheduled after the entire pipeline succeeds. On Windows, cancel a pending
+shutdown with `shutdown /a`.
 
 To reuse a completed automatically detected transcript and stop after narration:
 

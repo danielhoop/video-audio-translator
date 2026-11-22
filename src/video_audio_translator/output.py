@@ -79,7 +79,7 @@ class OperationCancelled(Exception):
     """The user declined replacing an existing output."""
 
 
-def confirm_overwrite(paths, overwrite: bool | None) -> bool | None:
+def confirm_overwrite(paths, overwrite: bool | None, *, allow_skip: bool = False) -> bool | None | str:
     existing = [path for path in paths if path.exists()]
     if any(not path.is_file() for path in existing):
         raise ValueError("Output path is not a regular file: " +
@@ -95,18 +95,22 @@ def confirm_overwrite(paths, overwrite: bool | None) -> bool | None:
         raise ValueError(f"Output already exists:\n{listing}\n"
                          "Use --overwrite true to replace existing files, or choose another output path.")
     print(f"\nThe following output files already exist:\n{listing}\n", file=sys.stderr, flush=True)
-    print("Replace these files? [y,N] ", end="", file=sys.stderr, flush=True)
+    print("Replace these files? [y,N,s=skip] " if allow_skip else "Replace these files? [y,N] ", end="", file=sys.stderr, flush=True)
     try:
         answer = read_input().strip().lower()
     except EOFError:
         answer = ""
+    if allow_skip and answer in ("s", "skip"):
+        if not all(path.is_file() for path in paths):
+            raise ValueError("Cannot skip: the complete output set does not exist.")
+        return "skip"
     if answer not in ("y", "yes"):
         raise OperationCancelled("Cancelled. Existing output files were kept.")
     return True
 
 
 def check_outputs(paths: tuple[Path, ...], input_path: Path, model_path: Path | None,
-                  overwrite: bool | None) -> bool | None:
+                  overwrite: bool | None, *, allow_skip: bool = False) -> bool | None | str:
     for path in paths:
         if path == input_path or (model_path is not None and path.is_relative_to(model_path)):
             raise ValueError(f"Output must not replace the input or a model file: {path}")
@@ -115,7 +119,7 @@ def check_outputs(paths: tuple[Path, ...], input_path: Path, model_path: Path | 
             ancestor = ancestor.parent
         if not ancestor.is_dir():
             raise ValueError(f"Output parent is not a directory: {ancestor}")
-    return confirm_overwrite(paths, overwrite)
+    return confirm_overwrite(paths, overwrite, allow_skip=allow_skip)
 
 
 def timestamp(seconds: float) -> str:

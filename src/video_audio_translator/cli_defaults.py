@@ -50,6 +50,15 @@ def command_parsers(parser):
 
 
 def default_value(action, raw, key: str, command: str, config: dict):
+    if key == "shutdown-on-success":
+        from .shutdown import shutdown_delay
+        if raw is None or raw is False:
+            return None
+        if raw is True:
+            return 300
+        if type(raw) in (int, str):
+            return shutdown_delay(raw)
+        raise ValueError("Expected true, false, or a nonnegative number of seconds.")
     if key == "white-noise":
         from .white_noise import noise_volume
         return noise_volume(raw)

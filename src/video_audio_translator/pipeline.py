@@ -21,6 +21,72 @@ def require_artifact(path: Path, skipped: str, consumer: str, option: str) -> No
                          f"or omit --skip {skipped} to create it.")
 
 
+def matching_source_range(args, metadata: dict) -> bool:
+    from .time_range import requested_range, selected_range
+    start, end = requested_range(args)
+    saved = metadata.get("time_range")
+    if not saved:
+        return start == 0 and end is None
+    if not isinstance(saved, dict):
+        return False
+    full = metadata.get("media_duration_seconds")
+    if type(full) in (int, float) and math.isfinite(full) and full > start:
+        start, end = selected_range(args, full)
+    elif end is None:
+        return False
+    return (type(saved.get("start")) in (int, float) and type(saved.get("end")) in (int, float)
+            and abs(saved["start"] - start) <= 0.001 and abs(saved["end"] - end) <= 0.001)
+
+
+def reusable_transcript(path: Path, media: Path, args, source: str) -> bool:
+    from .translation import load_transcript
+    try:
+        if not path.is_file() or not path.with_suffix(".srt").is_file():
+            return False
+        document = load_transcript(path)
+        metadata = document.get("source") or {}
+        return ("original_transcription" not in document
+                and (document.get("processing") or {}).get("task") != "translate"
+                and bool(metadata.get("path"))
+                and Path(metadata["path"]).expanduser().resolve() == media
+                and metadata.get("audio_stream", 0) == args.audio_stream
+                and (source == "auto" or normalize_language(document["language"]) == source)
+                and matching_source_range(args, metadata))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def reusable_ocr(path: Path, media: Path, args, visual) -> bool:
+    from .video_translation import load_visual
+    if visual.source_language == "auto" or not path.is_file():
+        return False
+    try:
+        document = load_visual(path, media, visual.source_language)
+        return (document.get("stage") == "ocr"
+                and matching_source_range(args, document.get("source") or {})
+                and (visual.secondary_source_language is None or
+                     visual.secondary_source_language == document.get("secondary_source_language")))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def reusable_translation(path: Path, transcript: Path, target: str) -> bool:
+    from .translation import load_transcript
+    try:
+        if not path.is_file() or not path.with_suffix(".srt").is_file():
+            return False
+        translated = load_transcript(path)
+        source = load_transcript(transcript)
+        original = translated.get("original_transcription")
+        return (isinstance(original, dict)
+                and normalize_language(translated["language"]) == target
+                and normalize_language(translated.get("source_language")) == normalize_language(source["language"])
+                and original.get("segments") == source.get("segments")
+                and original.get("source") == source.get("source"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def run_pipeline(args, parser) -> int:
     from .stage_warnings import input_warnings, merge_warnings, finish_warnings
     accumulated_warnings = {}
@@ -109,6 +175,35 @@ def run_pipeline(args, parser) -> int:
     if source != "auto":
         source = normalize_language(source)
     input_path = args.input.expanduser().resolve()
+    from .pipeline_state import PipelineState, state_path
+    state = PipelineState(state_path(input_path))
+
+    def state_settings(stage):
+        import json
+        import hashlib
+        names = {
+            "transcribe": ("source_language", "transcription_backend", "transcription_model_path", "audio_stream", "vad", "initial_prompt", "compute_type", "transcription_backend_option", "diarize", "multilingual_source", "range_from", "range_to", "sequence_length"),
+            "translate": ("target_language", "translation_backend", "translation_model_path", "translation_backend_option", "batch_size"),
+            "synthesize": ("target_language", "synth_model", "synthesis_model_path", "voice", "speaker_voice", "speed", "auto_speedup", "retry_speedup", "speedup_max", "synthesis_timing", "synthesis_backend_option", "pronunciation_map", "max_segments"),
+            "ocr": ("source_language", "range_from", "range_to", "sequence_length"),
+            "visual-translate": ("target_language", "translation_backend", "translation_backend_option"),
+            "visual-render": ("target_language", "render_text_motion", "text_motion_distance_percent", "text_motion_max_position_percent", "hide_text_for_review"),
+            "mux": ("target_language", "audio_stream", "white_noise", "range_from", "range_to", "sequence_length"),
+        }[stage]
+        values = {name: getattr(args, name, None) for name in names}
+        values["configuration_sha256"] = hashlib.sha256(json.dumps(
+            read_config(args.config_path), sort_keys=True, default=str, allow_nan=False).encode("utf-8")).hexdigest()
+        if stage.startswith("visual-") or stage == "ocr":
+            prefixes = {"ocr": ("ocr_", "merge_", "harmonize_", "text_harmonization", "text_gap_fill", "family_", "similar_frame", "lookahead", "minimum_frames", "position_threshold", "count_threshold", "glossary"),
+                        "visual-translate": ("translation_", "target_language", "secondary_source_language", "translate_rejected"),
+                        "visual-render": ("render_", "text_motion", "text_background", "hide_text", "font", "target_language")}[stage]
+            values["visual_options"] = {key: value for key, value in vars(visual).items()
+                if key.startswith(prefixes)
+                and isinstance(value, (str, int, float, bool, type(None), Path, list, dict))}
+        return json.loads(json.dumps(values, default=str, allow_nan=False))
+
+    def reusable_record(key, inputs, outputs, settings):
+        return state.matches_or_adopt(key, inputs, outputs, settings)
 
     transcription = parser.parse_args(["transcribe"])
     translation = parser.parse_args(["translate"])
@@ -118,17 +213,22 @@ def run_pipeline(args, parser) -> int:
     stages = {"transcribe": transcription, "translate": translation, "dictionary": prevention,
               "prepare-speech": preparation,
               "synthesize": synthesis}
+    legacy_visual_reuse = False
     if visual_mode != "no":
         visual = parser.parse_args(["translate-video-text", "--input", str(input_path)])
         visual.target_language = target
         visual.source_language = source
-        visual.stop_after = "translate" if visual_mode == "extract" else "render"
+        visual.stop_after = "translate" if visual_mode == "extract" or "mux" in enabled else "render"
         visual.skip = []
         visual.translated_audio = None  # Narration is added by the final mux stage.
         visual.audio_stream = None
         visual.hide_text_for_review = args.hide_text_for_review
         visual.render_threads = getattr(args, "render_threads", None)
         visual.translation_threads = args.translation_threads
+        if visual.translation_backend is None:
+            visual.translation_backend = args.translation_backend
+            if not visual.translation_backend_option:
+                visual.translation_backend_option = list(args.translation_backend_option)
         visual.translate_rejected = args.translate_rejected
         if run_override("render-text-motion"):
             visual.render_text_motion = args.render_text_motion
@@ -147,6 +247,7 @@ def run_pipeline(args, parser) -> int:
             if key in ("config_path", "invocation") or run_override(key.replace("_", "-")):
                 setattr(stage, key, getattr(args, key))
         stage.list_backends = stage.list_backend_options = False
+        stage.pipeline_requested_overwrite = getattr(stage, "overwrite", None)
 
     transcript_path = output_paths((args.transcription_output or
                                    default_transcription_output(input_path, source, requested_source(args, input_path))
@@ -154,7 +255,75 @@ def run_pipeline(args, parser) -> int:
     needs_source_transcript = (bool(enabled & {"translate", "dictionary"}) or args.diarize
                                or (args.output is None and (bool(enabled & {"synthesize", "prepare-speech"})
                                    or ("mux" in enabled and args.speech_output is None))))
-    if (args.transcription_output is None
+    reused_transcript = False
+    if "transcribe" in enabled and transcription.overwrite is not True:
+        if args.transcription_output is not None:
+            reusable = [transcript_path] if reusable_transcript(transcript_path, input_path, args, source) else []
+        else:
+            reusable = []
+            for candidate in transcript_path.parent.glob("*.json"):
+                if not reusable_transcript(candidate, input_path, args, source):
+                    continue
+                document = load_transcript(candidate)
+                metadata = document.get("source") or {}
+                expected = default_transcription_output(input_path, document["language"], requested_source(
+                    args, input_path, metadata.get("media_duration_seconds")))
+                legacy = f"{range_stem(input_path.stem, requested_source(args, input_path, metadata.get('media_duration_seconds')))}.{document['language']}.json"
+                if candidate.name in {expected.name, legacy}:
+                    reusable.append(candidate)
+            # A translated artifact records the transcript path, including a
+            # custom location. Resolve only references from matching media and
+            # target language, and validate the referenced transcript itself.
+            import json
+            search_dirs = {transcript_path.parent}
+            translated_candidates = []
+            if args.output is not None:
+                selected = args.output.expanduser().resolve()
+                if selected.is_dir():
+                    search_dirs.add(selected)
+                else:
+                    translated_candidates.append(output_paths(selected)[0])
+            for directory in search_dirs:
+                translated_candidates.extend(directory.glob("*.json"))
+            for candidate in translated_candidates:
+                try:
+                    saved = json.loads(candidate.read_text(encoding="utf-8-sig"))
+                    metadata = saved.get("source") or {}
+                    reference = (saved.get("processing") or {}).get("input_transcript")
+                    if (saved.get("schema_version") != "1.0" or "original_transcription" not in saved
+                            or normalize_language(saved.get("language")) != target
+                            or not isinstance(reference, str) or not reference
+                            or not metadata.get("path")
+                            or Path(metadata["path"]).expanduser().resolve() != input_path):
+                        continue
+                    recorded = Path(reference).expanduser().resolve()
+                    if recorded not in reusable and reusable_transcript(recorded, input_path, args, source):
+                        reusable.append(recorded)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    continue
+        possible_reuse = list(reusable)
+        reusable = [candidate for candidate in reusable if state.matches_or_adopt(
+            f"transcribe:{source}", {"media": input_path},
+            {"json": candidate, "srt": candidate.with_suffix(".srt")}, state_settings("transcribe"), adopt=False)]
+        if not reusable and len(possible_reuse) == 1 and transcription.overwrite is None:
+            selected = possible_reuse[0]
+            decision = check_outputs(output_paths(selected), input_path, None, None, allow_skip=True)
+            if decision == "skip":
+                reusable = [selected]
+            else:
+                transcription.overwrite = decision
+        if len(reusable) > 1:
+            raise ValueError("Multiple completed transcripts match this media. Select one with "
+                             "--transcription-output:\n" + "\n".join(str(path) for path in sorted(reusable)))
+        if reusable:
+            transcript_path = reusable[0]
+            reusable_record(f"transcribe:{source}", {"media": input_path},
+                            {"json": transcript_path, "srt": transcript_path.with_suffix(".srt")}, state_settings("transcribe"))
+            enabled.remove("transcribe")
+            reused_transcript = True
+            print(f"Skipping transcription: using completed transcript {transcript_path}. "
+                  "Use --overwrite true to transcribe again.", file=sys.stderr, flush=True)
+    if (not reused_transcript and args.transcription_output is None
             and "transcribe" not in enabled and needs_source_transcript):
         # Find completed source transcripts without guessing which language won.
         candidates = []
@@ -265,6 +434,14 @@ def run_pipeline(args, parser) -> int:
     if run_override("resume"):
         translation.resume = args.resume
     translation.device = args.translation_device
+    if ("translate" in enabled and "transcribe" not in enabled and translation.overwrite is not True
+            and reusable_translation(translation.output, transcript_path, target)
+            and reusable_record(f"translate:{target}", {"transcript": transcript_path},
+                                {"json": translation.output, "srt": translation.output.with_suffix(".srt")},
+                                state_settings("translate"))):
+        enabled.remove("translate")
+        print(f"Skipping translation: using completed translation {translation.output}. "
+              "Use --overwrite true to translate again.", file=sys.stderr, flush=True)
     if "translate" in enabled:
         if args.batch_size <= 0:
             raise ValueError("--batch-size must be greater than zero.")
@@ -354,6 +531,7 @@ def run_pipeline(args, parser) -> int:
             require_artifact(transcript_path, "transcribe", "translate-video-text", "--transcription-output")
             visual_source = load_transcript(transcript_path)["language"]
         check_visual_plan(visual_source)
+        visual.source_language = visual_source
 
     # All known language/model choices are checked before even media dependency
     # setup. Source auto-detection and new multilingual tags are checked again
@@ -384,33 +562,115 @@ def run_pipeline(args, parser) -> int:
         if media is not None and media.get("video_duration_seconds") is not None:
             visual.range_naming_source = requested_source(args, input_path, media["video_duration_seconds"])
         visual_paths = visual_output_paths(visual, input_path)
+        visual_requested_overwrite = visual.overwrite
+
+        def visual_complete(part, paths):
+            if part == "ocr":
+                state.record(f"ocr:{visual.source_language}", {"media": input_path}, {"json": paths[0]}, state_settings("ocr"))
+            elif part == "translate":
+                state.record(f"visual-translate:{target}", {"ocr": paths[0]}, {"json": paths[1]}, state_settings("visual-translate"))
+            elif part == "render":
+                state.record(f"visual-render:{target}", {"video": input_path, "translation": paths[1]},
+                             {"video": paths[2], "report": paths[2].with_suffix(".render.json")}, state_settings("visual-render"))
+        visual.pipeline_artifact_complete = visual_complete
+
+        def reuse_ocr():
+            nonlocal visual_paths
+            visual_paths = visual_output_paths(visual, input_path)
+            if (visual_requested_overwrite is True or not reusable_ocr(visual_paths[0], input_path, args, visual)
+                    or not reusable_record(f"ocr:{visual.source_language}", {"media": input_path},
+                                           {"json": visual_paths[0]}, state_settings("ocr"))):
+                return
+            if "ocr" not in visual.skip:
+                visual.skip.append("ocr")
+                print(f"Skipping OCR: using completed OCR file {visual_paths[0]}. "
+                      "Use --overwrite true to run OCR again.", file=sys.stderr, flush=True)
+
+        def reuse_visual_stages():
+            if visual_requested_overwrite is True or "ocr" not in visual.skip:
+                return
+            if reusable_record(f"visual-translate:{target}", {"ocr": visual_paths[0]},
+                               {"json": visual_paths[1]}, state_settings("visual-translate")):
+                if "translate" not in visual.skip:
+                    visual.skip.append("translate")
+                    print(f"Skipping visual translation: using {visual_paths[1]}. Use --overwrite true to translate again.", file=sys.stderr, flush=True)
+                if visual.stop_after == "render" and reusable_record(
+                        f"visual-render:{target}", {"video": input_path, "translation": visual_paths[1]},
+                        {"video": visual_paths[2], "report": visual_paths[2].with_suffix(".render.json")},
+                        state_settings("visual-render")):
+                    if "render" not in visual.skip:
+                        visual.skip.append("render")
+                        visual.result_video = visual_paths[2]
+                        print(f"Skipping visual rendering: using {visual_paths[2]}. Use --overwrite true to render again.", file=sys.stderr, flush=True)
+
+        def pending_visual_outputs():
+            result = []
+            if "ocr" not in visual.skip and visual.source_language != "auto":
+                result.append(visual_paths[0])
+            if "translate" not in visual.skip:
+                result.append(visual_paths[1])
+            if visual.stop_after == "render" and "render" not in visual.skip:
+                result.extend((visual_paths[2], visual_paths[2].with_suffix(".render.json")))
+            return tuple(result)
+
+        def confirm_visual_outputs():
+            from .video_translation import load_visual
+            groups = [("ocr", (visual_paths[0],)), ("translate", (visual_paths[1],))]
+            if visual.stop_after == "render":
+                groups.append(("render", (visual_paths[2], visual_paths[2].with_suffix(".render.json"))))
+            for part, paths in groups:
+                if part in visual.skip or (part == "ocr" and visual.source_language == "auto"):
+                    continue
+                decision = check_outputs(paths, input_path, None, visual.overwrite, allow_skip=True)
+                if decision == "skip":
+                    if part in ("ocr", "translate"):
+                        document = load_visual(paths[0], input_path, visual.source_language,
+                                               target if part == "translate" else None)
+                        if part == "ocr" and document.get("stage") != "ocr":
+                            raise ValueError("Cannot skip OCR: existing output is not an OCR document.")
+                    else:
+                        import json
+                        report = json.loads(paths[1].read_text(encoding="utf-8-sig"))
+                        from .checkpoints import file_identity
+                        if (report.get("kind") != "visual-render" or report.get("target_language") != target
+                                or any((report.get("source") or {}).get(k) != v for k, v in file_identity(input_path).items())):
+                            raise ValueError("Cannot skip visual rendering: existing report does not match the input and target language.")
+                        visual.result_video = paths[0]
+                    visual.skip.append(part)
+                    print(f"Skipping visual {part}: using {paths[0]}.", file=sys.stderr, flush=True)
+                elif decision is True:
+                    visual.overwrite = True
+
         if "translate-video-text" in enabled:
-            outputs = visual_paths[:2] if visual_mode == "extract" else (*visual_paths, visual_paths[2].with_suffix(".render.json"))
+            reuse_ocr()
+            reuse_visual_stages()
+            confirm_visual_outputs()
+            outputs = pending_visual_outputs()
             visual.overwrite = check_outputs(outputs, input_path, None, visual.overwrite)
         elif visual_mode == "extract-and-integrate" and "mux" in enabled:
-            require_artifact(visual_paths[2], "translate-video-text", "mux", "defaults.translate-video-text.output")
-            import json
-            from .checkpoints import file_identity
+            if visual_paths[1].is_file():
+                from .video_translation import load_visual
+                load_visual(visual_paths[1], input_path, None, target)
+            else:
+                import json
+                from .checkpoints import file_identity
+                require_artifact(visual_paths[2], "translate-video-text", "mux", "defaults.translate-video-text.output")
+                report_path = visual_paths[2].with_suffix('.render.json')
+                require_artifact(report_path, "translate-video-text", "mux", "defaults.translate-video-text.output")
+                report = json.loads(report_path.read_text(encoding='utf-8-sig'))
+                saved_source = report.get('source') or {}
+                if (report.get('kind') != 'visual-render' or report.get('target_language', target) != target
+                        or any(saved_source.get(k) != v for k, v in file_identity(input_path).items())):
+                    raise ValueError('Reused visual video does not match the original media/target language.')
+                start, end = requested_range(args)
+                saved = saved_source.get('time_range') or {'start': 0, 'end': saved_source['duration']}
+                if saved_source.get('media_duration_seconds') is not None:
+                    from .time_range import selected_range
+                    start, end = selected_range(args, saved_source['media_duration_seconds'])
+                if abs(start - saved['start']) > 1e-6 or (end is not None and abs(end - saved['end']) > 0.001 + 1e-9):
+                    raise ValueError('Reused visual video range differs from the selected range.')
+                legacy_visual_reuse = True
 
-            report_path = visual_paths[2].with_suffix(".render.json")
-            require_artifact(report_path, "translate-video-text", "mux", "defaults.translate-video-text.output")
-            report = json.loads(report_path.read_text(encoding="utf-8-sig"))
-            saved_source = report.get("source") or {}
-            if (report.get("kind") != "visual-render" or
-                    any(saved_source.get(key) != value for key, value in file_identity(input_path).items()) or
-                    report.get("target_language", target) != target):
-                raise ValueError("Reused visual video does not match the original media/target language; rerun translate-video-text.")
-            start, end = requested_range(args)
-            saved_range = saved_source.get("time_range") or {"start": 0, "end": saved_source["duration"]}
-            full_duration = saved_source.get("media_duration_seconds")
-            if full_duration is not None:
-                from .time_range import selected_range
-
-                start, end = selected_range(args, full_duration)
-            if (abs(start - saved_range["start"]) > 1e-6 or
-                    (end is not None and abs(end - saved_range["end"]) > 0.001 + 1e-9) or
-                    (end is None and saved_source.get("range_request", {}).get("end") is not None)):
-                raise ValueError("Reused visual video range differs; select matching --from and --to/--sequence-length.")
     if not enabled:
         print("No applicable pipeline stages remain.")
         return 0
@@ -468,8 +728,10 @@ def run_pipeline(args, parser) -> int:
                 setattr(mux, key, getattr(args, key))
         mux.output = video_output_path(input_path, speech_path().parent, target, args.video_output,
                                       requested_source(args, input_path, media.get("video_duration_seconds") if media else None))
+        if visual_mode == "extract-and-integrate" and args.video_output is None and not legacy_visual_reuse:
+            mux.output = visual_paths[2]
         mux.white_noise = args.white_noise
-        mux.default_output = args.video_output is None
+        mux.default_output = args.video_output is None and visual_mode != "extract-and-integrate"
         mux.original_video_path = input_path
         mux.language = target
         if run_override("render-threads"):
@@ -488,10 +750,11 @@ def run_pipeline(args, parser) -> int:
         # including when reusing narration produced by an earlier invocation.
         mux.audio_stream = args.audio_stream if explicit_audio_stream else mux.audio_stream
         stages["mux"] = mux
+        mux.pipeline_requested_overwrite = mux.overwrite
         if visual_mode == "extract-and-integrate" and getattr(mux, "with_text", None) is not None:
             raise ValueError("Visual integration is already enabled in run; remove defaults.mux.with-text "
                              "to avoid rendering the same text twice.")
-        if visual_mode == "extract-and-integrate" and mux.output == visual_paths[2]:
+        if legacy_visual_reuse and mux.output == visual_paths[2]:
             raise ValueError("Final mux output must differ from the intermediate visual video; change --video-output or defaults.translate-video-text.output.")
         if "synthesize" not in enabled and not (pending_name and args.speech_output is None):
             require_artifact(speech_path(), "synthesize", "mux", "--speech-output")
@@ -501,28 +764,73 @@ def run_pipeline(args, parser) -> int:
     # the corresponding standalone stage checks the resolved paths before writing.
     if ("transcribe" in enabled and (source != "auto" or args.transcription_output is not None)
             and (not pending_range or args.transcription_output is not None)):
-        transcription.overwrite = check_outputs(output_paths(transcript_path), input_path,
-                                                transcription.model_path.expanduser().resolve(),
-                                                transcription.overwrite)
+        decision = check_outputs(output_paths(transcript_path), input_path,
+                                 transcription.model_path.expanduser().resolve(),
+                                 transcription.overwrite, allow_skip=True)
+        if decision == "skip":
+            if not reusable_transcript(transcript_path, input_path, args, source):
+                raise ValueError("Cannot skip transcription: the existing transcript does not match the input.")
+            enabled.remove("transcribe")
+            translation.input = transcript_path
+            print(f"Skipping transcription: using {transcript_path}.", file=sys.stderr, flush=True)
+        else:
+            transcription.overwrite = decision
     names_known = (not pending_name or args.transcription_output is None) and not pending_range
     if args.output is not None and args.output.expanduser().is_dir() and pending_name:
         names_known = False
     if "translate" in enabled and (names_known or (args.output is not None and not args.output.expanduser().is_dir())):
-        translation.overwrite = check_outputs(output_paths(translation.output), transcript_path,
-                                              translation.model_path.expanduser().resolve()
-                                              if translation.model_path else None, translation.overwrite)
+        decision = check_outputs(output_paths(translation.output), transcript_path,
+                                 translation.model_path.expanduser().resolve()
+                                 if translation.model_path else None, translation.overwrite, allow_skip=True)
+        if decision == "skip":
+            existing = load_transcript(translation.output)
+            if normalize_language(existing["language"]) != target:
+                raise ValueError("Cannot skip translation: existing output has the wrong target language.")
+            enabled.remove("translate")
+            print(f"Skipping translation: using existing output {translation.output}.", file=sys.stderr, flush=True)
+        else:
+            translation.overwrite = decision
     if "prepare-speech" in enabled and names_known:
         if translation.output == preparation.pronunciation_map.expanduser().resolve():
             raise ValueError("Speech preparation must not replace the pronunciation map.")
     if "synthesize" in enabled and (names_known or args.speech_output is not None):
         narration_paths = synthesis_paths(translation.output, args.speech_output,
                                          synthesis_config["name"], voice, args.max_segments is not None, speech_source(), target)
-        synthesis.overwrite = check_outputs(narration_paths, translation.output,
-                                           (args.synthesis_model_path or Path(synthesis_config["directory"])).expanduser().resolve(),
-                                           synthesis.overwrite)
+        if (synthesis.overwrite is not True and not enabled.intersection({"translate", "dictionary", "prepare-speech"})
+                and reusable_record(f"synthesize:{target}", {"translation": translation.output},
+                                    {"audio": narration_paths[0], "report": narration_paths[1]},
+                                    state_settings("synthesize"))):
+            enabled.remove("synthesize")
+            print(f"Skipping synthesis: using completed narration {narration_paths[0]}. Use --overwrite true to synthesize again.", file=sys.stderr, flush=True)
+        elif not enabled.intersection({"translate", "dictionary", "prepare-speech"}):
+            decision = check_outputs(narration_paths, translation.output,
+                                     (args.synthesis_model_path or Path(synthesis_config["directory"])).expanduser().resolve(),
+                                     synthesis.overwrite, allow_skip=True)
+            if decision == "skip":
+                enabled.remove("synthesize")
+                synthesis.result_audio = narration_paths[0]
+                print(f"Skipping synthesis: using {narration_paths[0]}.", file=sys.stderr, flush=True)
+            else:
+                synthesis.overwrite = decision
     if "mux" in enabled and (args.video_output is not None or not has_range(args)
                               or (media and media.get("video_duration_seconds") is not None)):
-        mux.overwrite = check_video_output(mux.output, [input_path, speech_path()], mux.overwrite)
+        if (mux.overwrite is not True and not enabled.intersection({"synthesize", "translate-video-text"})
+                and visual_mode != "extract-and-integrate"
+                and reusable_record(f"mux:{target}", {"video": input_path, "audio": speech_path()},
+                                    {"video": mux.output}, state_settings("mux"))):
+            enabled.remove("mux")
+            args.result_video = mux.output
+            print(f"Skipping mux: using completed video {mux.output}. Use --overwrite true to mux again.", file=sys.stderr, flush=True)
+        elif not enabled.intersection({"transcribe", "translate", "synthesize", "translate-video-text"}):
+            if mux.output in (input_path, speech_path()):
+                raise ValueError("Video output must not replace an input.")
+            decision = check_outputs((mux.output,), input_path, None, mux.overwrite, allow_skip=True)
+            if decision == "skip":
+                enabled.remove("mux")
+                args.result_video = mux.output
+                print(f"Skipping mux: using {mux.output}.", file=sys.stderr, flush=True)
+            else:
+                mux.overwrite = decision
 
     def protect_visual_outputs():
         if "translate-video-text" not in enabled:
@@ -578,23 +886,60 @@ def run_pipeline(args, parser) -> int:
                 require_prepared()
             elif "translate" not in enabled:
                 require_translation()
+            if (synthesis.pipeline_requested_overwrite is not True and reusable_record(
+                    f"synthesize:{target}", {"translation": synthesis.input},
+                    {"audio": synthesis.output, "report": synthesis.output.with_suffix(".json")},
+                    state_settings("synthesize"))):
+                synthesis.result_audio = synthesis.output
+                args.result_audio = synthesis.output
+                print(f"Skipping synthesis: using {synthesis.output}. Use --overwrite true to synthesize again.", file=sys.stderr, flush=True)
+                continue
+            decision = check_outputs((synthesis.output, synthesis.output.with_suffix('.json')),
+                                     synthesis.input, (args.synthesis_model_path or Path(synthesis_config['directory'])).expanduser().resolve(),
+                                     synthesis.overwrite, allow_skip=True)
+            if decision == 'skip':
+                synthesis.result_audio = synthesis.output
+                args.result_audio = synthesis.output
+                print(f"Skipping synthesis: using {synthesis.output}.", file=sys.stderr, flush=True)
+                continue
+            synthesis.overwrite = decision
         elif name == "mux":
             translation.output = translated_path(after_transcription=True)
             mux.audio = synthesis.result_audio if hasattr(synthesis, "result_audio") else speech_path()
             if "synthesize" not in enabled:
                 require_artifact(mux.audio, "synthesize", name, "--speech-output")
             if visual_mode == "extract-and-integrate":
-                from .muxing import replacement_track
-
-                mux.audio_stream = replacement_track(mux, input_path, mux.audio)
-                mux.input = getattr(visual, "result_video", visual_paths[2])
-                mux.preselected_video = True
-                # The narration report refers to the original video, while this
-                # input is its rendered derivative. Keep the selected track explicit.
+                if legacy_visual_reuse:
+                    from .muxing import replacement_track
+                    mux.audio_stream = replacement_track(mux, input_path, mux.audio)
+                    mux.input = visual_paths[2]
+                    mux.preselected_video = True
+                else:
+                    mux.with_text = visual_paths[1]
+            if (getattr(mux, "pipeline_requested_overwrite", mux.overwrite) is not True and reusable_record(
+                    f"mux:{target}", {"video": mux.input, "audio": mux.audio, **({"visual": mux.with_text} if getattr(mux, "with_text", None) else {})},
+                    {"video": mux.output}, state_settings("mux"))):
+                mux.result_video = mux.output
+                args.result_video = mux.output
+                print(f"Skipping mux: using {mux.output}. Use --overwrite true to mux again.", file=sys.stderr, flush=True)
+                continue
+            if mux.output in (mux.input, mux.audio):
+                raise ValueError("Video output must not replace an input.")
+            decision = check_outputs((mux.output,), mux.input, None, mux.overwrite, allow_skip=True)
+            if decision == 'skip':
+                args.result_video = mux.output
+                print(f"Skipping mux: using {mux.output}.", file=sys.stderr, flush=True)
+                continue
+            mux.overwrite = decision
         elif name == "translate-video-text":
             if source == "auto":
                 require_artifact(transcript_path, "transcribe", name, "--transcription-output")
                 stage.source_language = load_transcript(transcript_path)["language"]
+            reuse_ocr()
+            reuse_visual_stages()
+            confirm_visual_outputs()
+            outputs = pending_visual_outputs()
+            visual.overwrite = check_outputs(outputs, input_path, None, visual.overwrite)
             protect_visual_outputs()
         args.active_command = name
         args.active_device = getattr(stage, "device", "cpu")
@@ -605,6 +950,39 @@ def run_pipeline(args, parser) -> int:
         status = run(stage, parser)
         if status:
             return status
+        if name in ("dictionary", "prepare-speech"):
+            previous = state.data["artifacts"].get(f"translate:{target}")
+            from .pipeline_state import file_record
+            if previous and previous.get("inputs") == {"transcript": file_record(transcript_path)}:
+                state.record(f"translate:{target}", {"transcript": transcript_path},
+                             {"json": translation.output, "srt": translation.output.with_suffix(".srt")},
+                             previous["settings"])
+        if name == "transcribe":
+            saved = stage.result_json
+            state.record(f"transcribe:{source}", {"media": input_path},
+                         {"json": saved, "srt": saved.with_suffix(".srt")}, state_settings("transcribe"))
+        elif name == "translate":
+            saved = stage.result_json
+            state.record(f"translate:{target}", {"transcript": transcript_path},
+                         {"json": saved, "srt": saved.with_suffix(".srt")}, state_settings("translate"))
+        elif name == "synthesize":
+            state.record(f"synthesize:{target}", {"translation": synthesis.input},
+                         {"audio": stage.result_audio, "report": stage.result_audio.with_suffix(".json")},
+                         state_settings("synthesize"))
+        elif name == "translate-video-text":
+            if "ocr" not in stage.skip and visual_paths[0].is_file():
+                state.record(f"ocr:{stage.source_language}", {"media": input_path},
+                             {"json": visual_paths[0]}, state_settings("ocr"))
+            if visual_paths[1].is_file():
+                state.record(f"visual-translate:{target}", {"ocr": visual_paths[0]},
+                             {"json": visual_paths[1]}, state_settings("visual-translate"))
+            if visual.stop_after == "render" and visual_paths[2].is_file():
+                state.record(f"visual-render:{target}", {"video": input_path, "translation": visual_paths[1]},
+                             {"video": visual_paths[2], "report": visual_paths[2].with_suffix(".render.json")},
+                             state_settings("visual-render"))
+        elif name == "mux":
+            state.record(f"mux:{target}", {"video": mux.input, "audio": mux.audio, **({"visual": mux.with_text} if getattr(mux, "with_text", None) else {})},
+                         {"video": stage.result_video}, state_settings("mux"))
         accumulated_warnings = merge_warnings(accumulated_warnings, input_warnings(stage),
                                              getattr(stage, 'result_warnings', {}))
         # The completed stage's bucket replaces its previous findings, even if
