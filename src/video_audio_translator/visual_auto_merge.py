@@ -5,12 +5,14 @@ from .visual_review_settings import merge_detection_overlap, auto_translate_afte
 
 
 class AutoMergePlan:
-    def __init__(self, document, identifiers):
+    def __init__(self, document, identifiers, *, frames=None):
         from .visual_transfer import frames_for_transfer
         self.order = tuple(identifiers)
         self.positions = {identifier: index for index, identifier in enumerate(self.order)}
         scope = set(self.order)
-        self.frames = {frame["name"]: frame for frame in frames_for_transfer(document)
+        if frames is None:
+            frames = frames_for_transfer(document)
+        self.frames = {frame["name"]: frame for frame in frames
                        if len(scope.intersection(frame["track_ids"])) > 1}
         self.membership = {identifier: set() for identifier in self.order}
         for name, frame in self.frames.items():
@@ -31,6 +33,20 @@ class AutoMergePlan:
         eligible = {identifier for identifier in self.order[self.cursor:]
                     if identifier not in self.processed and identifier in tracks
                     and not tracks[identifier].get("merge_hidden") and not tracks[identifier].get("copy_backup")}
+        return self._next_group(tracks, setting, eligible)
+
+    def frozen_groups(self, document, *, progress):
+        """Walk disjoint groups without rebuilding indexes after each merge."""
+        tracks = {track["id"]: track for track in document["tracks"]}
+        setting = merge_detection_overlap(document)
+        eligible = set(self.order)
+        while group := self._next_group(tracks, setting, eligible):
+            self.advance(group)
+            eligible.difference_update(group)
+            yield group
+            progress(len(self.order) - len(eligible))
+
+    def _next_group(self, tracks, setting, eligible):
         while self.cursor < len(self.order):
             anchor = self.order[self.cursor]
             if anchor in eligible:
@@ -45,7 +61,7 @@ class AutoMergePlan:
                         pending.extend(matched)
                     if len(component) > 1:
                         self.frame = name
-                        self.group = [identifier for identifier in self.order if identifier in component]
+                        self.group = sorted(component, key=self.positions.__getitem__)
                         return self.group
                 eligible.discard(anchor)
             self.cursor += 1

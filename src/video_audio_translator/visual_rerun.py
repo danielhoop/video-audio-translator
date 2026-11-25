@@ -77,9 +77,10 @@ def recognize_frames(document, names, config_path=None, progress=lambda message:
 
     # Temporary caches/crops never replace the user's saved images or cache.
     with tempfile.TemporaryDirectory(prefix="visual-rerun-") as temporary:
+        merge_results = {}
         fresh = analyze_video(args, Path(document["source"]["path"]), Path(temporary) / "rerun.json",
             model, model_path, settings, processing.get("glossary", {}), review_samples=samples(),
-            review_origin=origin, adapter_override=adapter)
+            review_origin=origin, adapter_override=adapter, merge_results=merge_results)
         fresh["source"] = copy.deepcopy(document["source"])
         fresh["processing"]["visual_review"] = {key: copy.deepcopy(value) for key, value in review.items()
                                                  if key not in ("similar_frame_groups", "former_parents")}
@@ -87,7 +88,7 @@ def recognize_frames(document, names, config_path=None, progress=lambda message:
             fresh["processing"]["visual_review"]["text_harmonization"] = {
                 "settings": copy.deepcopy(review["text_harmonization"].get("settings", {}))}
         progress("Merging and tracking newly recognized text…")
-        fresh = auto_merge_document(fresh, args)
+        fresh = auto_merge_document(fresh, args, merge_results=merge_results)
         if review.get("text_harmonization", {}).get("enabled", True):
             fresh = harmonize_document(fresh, **settings_for(config=config, document=document))
         from .visual_containment import hide_regions_inside_merges

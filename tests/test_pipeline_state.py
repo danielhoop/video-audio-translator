@@ -6,6 +6,23 @@ from video_audio_translator.pipeline_state import PipelineState, state_path
 
 
 class PipelineStateTests(unittest.TestCase):
+    def test_differences_report_all_changed_hashes_and_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media, transcript = root / 'film.mp4', root / 'source.json'
+            media.write_bytes(b'media')
+            transcript.write_text('original', encoding='utf-8')
+            state = PipelineState(root / 'pipeline.json')
+            state.record('transcribe:de', {'media': media}, {'json': transcript},
+                         {'configuration_sha256': 'old', 'vad': True})
+            transcript.write_text('changed', encoding='utf-8')
+            reasons = state.differences('transcribe:de', {'media': media}, {'json': transcript},
+                                        {'configuration_sha256': 'new', 'vad': False})
+            self.assertEqual(len(reasons), 3)
+            self.assertIn('configuration hash old differs from the calculated hash new', reasons[0])
+            self.assertTrue(any('setting vad differs' in reason for reason in reasons))
+            self.assertTrue(any('stored hash of the json file' in reason for reason in reasons))
+
     def test_records_content_settings_and_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

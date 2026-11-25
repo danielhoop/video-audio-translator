@@ -3,6 +3,23 @@
 from .visual_profiling import measured
 
 
+def save_review_image(image, path, *, overwrite):
+    from .synthesis import publish, temporary_path
+
+    if not overwrite and path.is_file():
+        return
+    temporary = temporary_path(path)
+    try:
+        image.save(temporary, format="PNG" if path.suffix == ".png" else "JPEG")
+        try:
+            publish(temporary, path, overwrite)
+        except FileExistsError:
+            if overwrite or not path.is_file():
+                raise
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def frames_showing_element(document, frames, identifier, *, motion_threshold=3.0, max_position_percent=None):
     """Visible occurrences of this exact element, including unobserved samples."""
     from .visual_motion import TextMotion
@@ -57,7 +74,7 @@ def load_frame_thumbnail(session, frame):
     return image
 
 
-def save_parent_review_frames(document, media, directory):
+def save_parent_review_frames(document, media, directory, *, preserve_existing=False):
     """Decode parents and ungrouped samples without writing child pictures."""
     import av
     from PIL import ImageDraw
@@ -86,10 +103,9 @@ def save_parent_review_frames(document, media, directory):
                 box = observation.get("bbox", track["bbox"])
                 color = "gray" if track.get("automatic_discard") else "red" if track["review_reasons"] else "lime"
                 draw.rectangle(box, outline=color, width=2)
-                draw.text((box[0], max(0, box[1]-14)), track["id"], fill="red")
             image.thumbnail((1280, 1280))
             path = directory / (record["id"] + ".jpg")
-            measured("save_context", image.save, path)
+            measured("save_context", save_review_image, image, path, overwrite=not preserve_existing)
             paths[frame.pts] = path.name
             if len(paths) == len(selected):
                 break

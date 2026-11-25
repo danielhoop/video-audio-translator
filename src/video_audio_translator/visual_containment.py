@@ -1,31 +1,43 @@
 """Exclude OCR regions contained in a larger active region during each sample."""
 
 import copy
+from collections import defaultdict
 
 
 def hide_regions_inside_merges(document):
     """Hide contained OCR duplicates only while an included merge is visible."""
+    from .visual_merge import contains_box
     from .visual_timeline import display_spans, merge_spans, stored_spans, subtract_spans
     from .visual_frame_text import update_frame_text_lengths
 
-    merges = [t for t in document['tracks'] if t.get('merged_from') and t.get('enabled', True)
-              and display_spans(t)]
+    tracks = document['tracks']
+    if not any(t.get('merged_from') and t.get('enabled', True) and display_spans(t) for t in tracks):
+        return document
+    # Compare each co-visible pair when its second interval starts. End events
+    # precede starts at the same timestamp because display intervals are half-open.
+    events = sorted((time, kind, index, end) for index, track in enumerate(tracks) if track.get('enabled', True)
+                    for start, end in display_spans(track) if start < end
+                    for time, kind in ((start, 1), (end, 0)))
+    active_regions, active_merges = {}, {}
+    hidden_by_track = defaultdict(list)
+    for time, starting, index, end in events:
+        is_merge = bool(tracks[index].get('merged_from'))
+        active, others = (active_merges, active_regions) if is_merge else (active_regions, active_merges)
+        if not starting:
+            active.pop(index, None)
+            continue
+        for other, other_end in others.items():
+            outer, inner = (index, other) if is_merge else (other, index)
+            if contains_box(tracks[outer]['bbox'], tracks[inner]['bbox']):
+                hidden_by_track[inner].append((time, min(end, other_end)))
+        active[index] = end
     updated = []
     changed = False
-    for original in document['tracks']:
-        spans = display_spans(original)
-        if not original.get('enabled', True) or not spans or original.get('merged_from'):
+    for index, original in enumerate(tracks):
+        hidden = hidden_by_track.get(index)
+        if not hidden:
             updated.append(original)
             continue
-        box = original['bbox']
-        hidden = []
-        for merged in merges:
-            outer = merged['bbox']
-            if not (outer[0] <= box[0] < box[2] <= outer[2]
-                    and outer[1] <= box[1] < box[3] <= outer[3]):
-                continue
-            hidden.extend((max(a, c), min(b, d)) for a, b in spans
-                          for c, d in display_spans(merged) if max(a, c) < min(b, d))
         # Explicit local showing takes precedence over automatic containment.
         shown = [(r['start'], r['end']) for r in original.get('review_history', [])
                  if r.get('action') == 'show-in-frame' and 'start' in r and 'end' in r]
@@ -118,4 +130,5 @@ def exclude_contained_regions(document):
         updated.extend(fragments)
     result = dict(document, tracks=updated)
     result.pop('frame_text_lengths', None)
-    return result
+    from .visual_merge_timing import suppress_unsampled_fragments
+    return suppress_unsampled_fragments(result)

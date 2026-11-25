@@ -10,9 +10,10 @@ HYPHEN_CHARACTERS = frozenset("-‐‑‒–—−﹘﹣－~∼〜～")
 class LocalMergeDictionary:
     """Reuse configured dictionary engines without installation or downloads."""
 
-    def __init__(self, config_path=None, language_config=None):
+    def __init__(self, config_path=None, language_config=None, *, config=None):
         self.config_path, self.review = config_path, None
         self.language_config = language_config
+        self.config = config
 
     def __call__(self, language, word):
         from .backend_registry import read_config
@@ -24,7 +25,8 @@ class LocalMergeDictionary:
                 if accepts_extension(self.language_config, language, word):
                     return True
             if self.review is None:
-                self.review = DictionaryReview(read_config(self.config_path), auto_install=False)
+                config = self.config if self.config is not None else read_config(self.config_path)
+                self.review = DictionaryReview(config, auto_install=False)
             entry = self.review.settings["dictionaries"].get(language)
             if entry is None:
                 return None

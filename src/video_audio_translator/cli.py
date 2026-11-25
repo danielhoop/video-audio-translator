@@ -29,6 +29,10 @@ def boolean_argument(value: str) -> bool:
     return value.lower() == "true"
 
 
+def enabled_unless_false(value: str) -> bool:
+    return True if not value.strip() else boolean_argument(value)
+
+
 def assessment_context_argument(value: str) -> str:
     from .translation_assessment import parse_context
     try:
@@ -103,6 +107,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--merge-existing", type=Path, help="Merge an existing visual JSON in one pass, without OCR/translation/rendering. Updates it in place unless --output selects another JSON.")
     visual.add_argument("--ocr-auto-merge", "--auto-merge", dest="auto_merge", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
                         help="Automatically merge matching text regions immediately after OCR (default: true).")
+    visual.add_argument("--ocr-merge-workers", type=int, default=4, metavar="N",
+                        help="Worker processes for merging fresh OCR tracks; 1 runs serially (default: 4).")
     visual.add_argument("--merge-horizontal-overlap", type=overlap_argument, default="20px", metavar="NUMBERpx|NUMBER%", help="Minimum horizontal overlap, e.g. 20px or 20%; negative means maximum gap. Bare numbers use px (default: 20px).")
     visual.add_argument("--merge-vertical-overlap", type=overlap_argument, default="-5px", metavar="NUMBERpx|NUMBER%", help="Minimum vertical overlap, e.g. 20px or 20%; use =-5px for negative gaps. Bare numbers use px (default: -5px).")
     visual.add_argument("--merge-remove-hyphen", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
@@ -142,6 +148,12 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--ocr-backend", help="Registered OCR adapter; default from config.json.")
     visual.add_argument("--ocr-model-path", type=Path)
     visual.add_argument("--ocr-backend-option", action="append", default=[], metavar="KEY=VALUE")
+    visual.add_argument('--ocr-auto-reject', nargs='?', const=True, default=True, type=enabled_unless_false,
+                        metavar='true|false', help='Reject low-confidence OCR with very low dictionary coverage (default: true).')
+    visual.add_argument('--ocr-auto-correct', nargs='?', const=True, default=True, type=enabled_unless_false,
+                        metavar='true|false', help='Assess and correct remaining OCR with a correction backend (default: true).')
+    visual.add_argument('--ocr-correction-backend', help='Registered OCR correction adapter (default: codex).')
+    visual.add_argument('--ocr-correction-backend-option', action='append', default=[], metavar='KEY=VALUE')
     visual.add_argument("--ocr-review-confidence", type=float, help="OCR confidence required to avoid low-confidence review, from 0 to 1; default from video-translation.ocr_review_confidence (0.85).")
     visual.add_argument("--ocr-save-review-frames", choices=["all", "parent", "none"], default="all",
                         help="Save full-frame review JPEGs for all OCR events, family parents/ungrouped samples, or none (default: all). Text crops are retained.")
@@ -164,7 +176,6 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--render-threads", type=int, default=default_render_threads(),
                         help="Independent video-chunk processes; 1 uses sequential rendering (default: 75%% of available logical CPUs, rounded down; minimum 1).")
     visual.add_argument("--translate-rejected", nargs="?", const=True, default=False, type=boolean_argument, metavar="true|false", help="Include rejected visual text in translation (default: false).")
-    visual.add_argument("--translation-threads", type=int, default=1, help="Concurrent contiguous Codex translation blocks (default: 1).")
     visual.add_argument("--batch-size", type=int, default=4)
     visual.add_argument("--font", metavar="NAME_OR_PATH", help="Configured font name or TrueType/OpenType file covering the target alphabet.")
     visual.add_argument("--text-background-sampling", choices=["single", "grouped"],
@@ -191,6 +202,16 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--harmonize-text", nargs="?", const=True, default=True, type=boolean_argument,
                         help="Stabilize repeated OCR text before frame family grouping (default true).")
     add_harmonization_arguments(visual)
+    correct = commands.add_parser('correct-visual-text', help='Correct source OCR in an existing visual JSON without OCR or translation.')
+    correct.add_argument('--input', type=Path)
+    correct.add_argument('--output', type=Path, help='Output JSON; omitted updates input in place after overwrite approval.')
+    correct.add_argument('--backend', dest='ocr_correction_backend', help='Registered OCR correction backend (default: codex).')
+    correct.add_argument('--backend-option', dest='ocr_correction_backend_option', action='append', default=[], metavar='KEY=VALUE')
+    correct.add_argument('--list-backend-options', action='store_true')
+    correct.add_argument('--resume', action=argparse.BooleanOptionalAction, default=True)
+    correct.add_argument('--overwrite', nargs='?', const=True, default=None, type=boolean_argument)
+    correct.add_argument('--verbose', action='store_true')
+    add_dependency_arguments(correct)
     harmonize = commands.add_parser("harmonize-video-text", help="Stabilize repeated OCR regions and mark suppressed elements in a new JSON.")
     harmonize.add_argument("--input", type=Path, required=True)
     harmonize.add_argument("--output", type=Path, help="Separate output JSON; default <input-stem>.harmonized.json.")
@@ -377,7 +398,6 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                            help="Required output language code; no default or automatic target selection.")
     translate.add_argument("--device", type=str.lower, default="cuda",
                            help="Translation device: cuda (default) or cpu.")
-    translate.add_argument("--translation-threads", type=int, default=1, help="Concurrent contiguous Codex translation blocks (default: 1).")
     translate.add_argument("--batch-size", type=int, default=4)
     translate.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                            help="Reuse completed batches from a matching translation checkpoint (default: enabled).")
@@ -510,7 +530,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--overlap-threshold", type=float, default=0.05,
                           help="Synthesis overlap warning threshold as a fraction from 0 to 1 (default: 0.05).")
     pipeline.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
-                          help="Resume transcription/translation checkpoints and reuse synthesis clips (default: enabled).")
+                          help="Resume checkpoints and reuse synthesis clips and visual-text caches (default: enabled).")
     pipeline.add_argument("--global-config", dest="config_path", type=Path)
     pipeline.add_argument("--device", choices=["cpu", "cuda"],
                           help="Device for all inference stages unless a stage-specific device is given.")
@@ -528,7 +548,10 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--initial-prompt")
     pipeline.add_argument("--give-transcription-details", action="store_true")
     pipeline.add_argument("--translate-rejected", nargs="?", const=True, default=False, type=boolean_argument, metavar="true|false", help="Include rejected visual text in translation (default: false).")
-    pipeline.add_argument("--translation-threads", type=int, default=1, help="Concurrent contiguous Codex translation blocks (default: 1).")
+    pipeline.add_argument('--ocr-auto-reject', nargs='?', const=True, default=True, type=enabled_unless_false, metavar='true|false')
+    pipeline.add_argument('--ocr-auto-correct', nargs='?', const=True, default=True, type=enabled_unless_false, metavar='true|false')
+    pipeline.add_argument('--ocr-correction-backend')
+    pipeline.add_argument('--ocr-correction-backend-option', action='append', default=[], metavar='KEY=VALUE')
     pipeline.add_argument("--batch-size", type=int, default=4, help="Translation batch size.")
     pipeline.add_argument("--transcription-backend-option", action="append", default=[], metavar="KEY=VALUE")
     pipeline.add_argument("--translation-backend-option", action="append", default=[], metavar="KEY=VALUE")
@@ -557,6 +580,10 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
         if not any(action.dest == "config_precedence" for action in child._actions):
             child.add_argument("--config-precedence", default="arguments-metadata-project-global",
                                help="Precedence order, each once: arguments, metadata, project, global (default: arguments-metadata-project-global).")
+    for text_command in (translate, visual, correct, pipeline, visual_review, sync):
+        text_command.add_argument("--text-correction-translation-threads", "--translation-threads",
+                                  dest="translation_threads", type=int, default=1, metavar="N",
+                                  help="Maximum concurrent text correction or translation requests (default: 1).")
     if use_config_defaults:
         from .cli_defaults import apply_config_defaults
 
@@ -570,7 +597,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
 @warning_stage('transcribe', enabled=lambda args: args.command == 'transcribe')
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if hasattr(args, "translation_threads") and args.translation_threads < 1:
-        raise ValueError("--translation-threads must be a positive integer.")
+        raise ValueError("--text-correction-translation-threads must be a positive integer.")
     if args.command == "assess-translation":
         from .translation_assessment import run_assessment
         return run_assessment(args)
@@ -593,6 +620,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         from .video_translation import run_video_translation
 
         return run_video_translation(args)
+    if args.command == 'correct-visual-text':
+        from .visual_ocr_quality import run_correction
+        return run_correction(args)
     if args.command == "group-similar-frames":
         from .video_translation import run_group_similar_frames
 
@@ -953,7 +983,7 @@ def _main_impl(invocation: list[str], global_config: Path | None) -> int:
             raise ValueError("dictionary requires --input PATH.")
         if args.command == "prepare-speech" and args.input is None:
             raise ValueError("prepare-speech requires --input PATH.")
-        if args.command not in ("review-translation", "assess-translation", "mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "harmonize-video-text", "translate", "run", "prepare-speech", "dictionary", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
+        if args.command not in ("correct-visual-text", "review-translation", "assess-translation", "mirror-config", "review-video-text", "translate-video-text", "group-similar-frames", "harmonize-video-text", "translate", "run", "prepare-speech", "dictionary", "synthesize", "sync-srt-to-json", "review-transcript", "validate-config"):
             ensure_dependencies(args)
         status = run(args, parser)
         if status == 0 and args.shutdown_on_success is not None:

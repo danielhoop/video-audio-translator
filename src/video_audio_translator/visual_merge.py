@@ -1,6 +1,7 @@
 """Reversible visual region merges, retaining every constituent in the JSON."""
 
 import copy
+from collections import defaultdict
 from datetime import datetime, timezone
 
 from .visual_timeline import display_spans, merge_spans, stored_spans
@@ -64,21 +65,33 @@ def next_merge_id(tracks):
 
 
 def merge_reading_order(tracks):
-    """Group top coordinates within 5% of the row's first top, then read left to right."""
+    """Group nearby tops or 50% vertical overlaps, then read each row left to right."""
     remaining = sorted(tracks, key=lambda track: (track["bbox"][1], track["bbox"][0], track["id"]))
     ordered = []
     while remaining:
         top = remaining[0]["bbox"][1]
         limit = top + abs(top) * 0.05
-        split = 1
-        while split < len(remaining) and remaining[split]["bbox"][1] <= limit:
-            split += 1
-        ordered.extend(sorted(remaining[:split], key=lambda track: (track["bbox"][0], track["bbox"][1], track["id"])))
-        remaining = remaining[split:]
+        row = [remaining.pop(0)]
+        pending = list(row)
+        while pending:
+            member = pending.pop()
+            box = member['bbox']
+            matched = []
+            for candidate in remaining:
+                other = candidate['bbox']
+                overlap = min(box[3], other[3]) - max(box[1], other[1])
+                height = min(box[3] - box[1], other[3] - other[1])
+                if other[1] <= limit or (height > 0 and overlap >= height * .5):
+                    matched.append(candidate)
+            for candidate in matched:
+                remaining.remove(candidate)
+            row.extend(matched)
+            pending.extend(matched)
+        ordered.extend(sorted(row, key=lambda track: (track["bbox"][0], track["bbox"][1], track["id"])))
     return ordered
 
 
-def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None):
+def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None, finalize=True):
     identifiers = list(dict.fromkeys(identifiers))
     if len(identifiers) < 2:
         raise ValueError("Select more than one element to merge.")
@@ -165,10 +178,12 @@ def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None)
             if any(not track.get("translated_text") or track.get("translation_outdated") or
                    track.get("_translation_request") for track in selected):
                 merged["translation_outdated"] = True
+        observations_by_time = defaultdict(list)
+        for track in selected:
+            for observation in track.get("observations", []):
+                observations_by_time[observation["timestamp"]].append(observation)
         merged["observations"] = []
-        for timestamp in sorted({item["timestamp"] for track in selected for item in track.get("observations", [])}):
-            observations = [item for track in selected for item in track.get("observations", [])
-                            if item["timestamp"] == timestamp]
+        for timestamp, observations in sorted(observations_by_time.items()):
             merged["observations"].append({"timestamp": timestamp, "sample_image": observations[0].get("sample_image"),
                                             "raw_text": joined_text(observations, "raw_text"),
                                             "bbox": merged["bbox"]})
@@ -196,7 +211,7 @@ def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None)
     working = dict(document, tracks=[replacements.get(track["id"], track) for track in document["tracks"]])
     if existing is None:
         working["tracks"].append(merged)
-    return finish(working), previous, merged["id"]
+    return (finish(working) if finalize else working), previous, merged["id"]
 
 
 def split_region(document, identifier):
@@ -221,7 +236,8 @@ def split_region(document, identifier):
 def finish(document):
     from .video_translation import validate_visual
     from .visual_frame_text import update_frame_text_lengths
-    return update_frame_text_lengths(validate_visual(document))
+    from .visual_merge_timing import suppress_unsampled_fragments
+    return update_frame_text_lengths(validate_visual(suppress_unsampled_fragments(document)))
 
 
 def axis_overlap_matches(box, other_box, axis, setting):

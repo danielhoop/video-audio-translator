@@ -309,11 +309,11 @@ class PivotTests(unittest.TestCase):
     def test_full_mirror_preserves_hidden_excluded_manual_and_merged_elements(self):
         destination = fixture()
         source = english_document()
-        source["tracks"][0].update(enabled=False, merge_hidden=True, merged_into="m-00001",
+        source["tracks"][0].update(enabled=False, merge_hidden=True, merged_into="me-000001",
                                    copy_backup=True, hidden_spans=[{"start": 0, "end": 0.5}])
         for identifier, attributes in (
                 ("manual-new", {"manual_created": True, "manual_scope": "frame"}),
-                ("m-00001", {"merged_from": ["s1", "s2"], "merge_hidden": False})):
+                ("me-000001", {"merged_from": ["s1", "s2"], "merge_hidden": False})):
             track = copy.deepcopy(source["tracks"][1])
             track.update(id=identifier, **attributes)
             source["tracks"].append(track)

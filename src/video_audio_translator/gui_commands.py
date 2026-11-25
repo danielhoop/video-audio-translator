@@ -250,7 +250,7 @@ def path_role(command, action):
         return None
     if command == "sync-srt-to-json":
         return "subtitle"
-    if command in {"review-video-text", "group-similar-frames", "harmonize-video-text"}:
+    if command in {"review-video-text", "group-similar-frames", "harmonize-video-text", "correct-visual-text"}:
         return "visual"
     if command in {"translate", "diarize"}:
         return "transcript"

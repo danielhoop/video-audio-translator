@@ -1,6 +1,7 @@
 """Translate tagged source languages one model at a time, retaining source order."""
 
 from .parallel_translation import validate_threads, translate_blocks, remove_block_journals, remove_translation_journals
+from .translation_batching import translation_batch_size, translation_batches
 
 import argparse
 import gc
@@ -115,6 +116,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                     unit.update({"source_language": language,
                                  "source_order": source_order[unit["source_segment_ids"][0]]})
                     units.append(unit)
+            batch_size = translation_batch_size((unit["source_text"] for unit in units), args.batch_size, adapter.name)
             checkpoint_path = paths[0].with_name(paths[0].stem + f".partial.{language}.jsonl")
             if checkpoint_path == input_path or checkpoint_path.is_relative_to(setup.model_path):
                 raise ValueError(f"Checkpoint must not replace the input or a model file: {checkpoint_path}")
@@ -128,7 +130,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                 "repository": setup.resolved_model.get("repository"), "revision": setup.resolved_model.get("revision"),
                 "source_language": language, "target_language": target,
                 "target_prefix": backend.target_prefix, "backend_options": backend.settings,
-                "batch_size": args.batch_size, "device": args.device, "runtime": model_runtime,
+                "batch_size": batch_size, "device": args.device, "runtime": model_runtime,
                 "units_count": len(units),
                 "units_sha256": hashlib.sha256(json.dumps(units, ensure_ascii=False, sort_keys=True,
                                                            allow_nan=False).encode("utf-8")).hexdigest(),
@@ -147,12 +149,19 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
             parallel_values = None
             if threads > 1:
                 parallel_values, journals = translate_blocks(backend, units, threads=threads,
-                    batch_size=args.batch_size, checkpoint_path=checkpoint_path, signature=signature,
+                    batch_size=batch_size, checkpoint_path=checkpoint_path, signature=signature,
                     resume=args.resume, start=resumed, progress_started=pair_started,
                     progress_label=f"Translation {language} -> {target}")
                 block_journals.extend(journals)
-            for offset in range(resumed, len(units), args.batch_size):
-                batch = units[offset:offset + args.batch_size]
+            for offset, batch in translation_batches(units, resumed, batch_size, adapter.name,
+                                                      lambda unit: unit['source_text'], context=True):
+                def save_prefix(values):
+                    start = len(checkpoint.segments) - offset
+                    checkpoint.add_batch([{'id': f'translation-{offset + start + i + 1:06d}', **batch[start + i],
+                                           'text': value, 'words': []} for i, value in enumerate(values)])
+                    checkpoint.flush(force=True)
+                if adapter.name == 'codex' and parallel_values is None:
+                    backend.prefix_callback = save_prefix
                 if hasattr(backend, 'set_translation_contexts'):
                     backend.set_translation_contexts([{'before': units[offset-1]['source_text']
                                                        if offset and units[offset-1]['end'] <= batch[0]['start'] else ''}])
@@ -160,9 +169,12 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                      gpu_call(args, backend.translate_batch, [unit["source_text"] for unit in batch]))
                 if len(texts) != len(batch):
                     raise ValueError("Translation backend returned the wrong number of results.")
-                checkpoint.add_batch([{"id": f"translation-{offset + index + 1:06d}", **unit,
-                                       "text": text, "words": []}
-                                      for index, (unit, text) in enumerate(zip(batch, texts))])
+                already_saved = len(checkpoint.segments) - offset
+                if already_saved < len(batch):
+                    checkpoint.add_batch([{"id": f"translation-{offset + index + 1:06d}", **unit,
+                                           "text": text, "words": []}
+                                          for index, (unit, text) in enumerate(zip(batch, texts))
+                                          if index >= already_saved])
                 percent = len(checkpoint.segments) * 100 // len(units)
                 if parallel_values is None and percent > last_percent:
                     print(format_progress(len(checkpoint.segments)*100/len(units), time.monotonic()-pair_started, f"Translation {language} -> {target}",
@@ -176,7 +188,8 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                                   "backend": adapter.name, "backend_configuration": adapter.configuration,
                                   "model_path": str(setup.model_path), "repository": setup.resolved_model.get("repository"),
                                   "revision": setup.resolved_model.get("revision"), "target_prefix": backend.target_prefix,
-                                  "backend_options": backend.settings, "resumed_units": resumed})
+                                  "backend_options": backend.settings, "resumed_units": resumed,
+                                  "translation_threads": threads})
         except BaseException:
             if checkpoint is not None:
                 checkpoint.preserve_pending()

@@ -435,9 +435,11 @@ for measured results and validation limitations.
 ## Visual translation pivots and reverse synchronization
 
 `visual_merge` implements reversible text-region merges. New merges concatenate
-source and target blocks along the axis with less common bbox overlap in pixels
-(negative values mean gaps): vertical reads top-to-bottom, horizontal left-to-right.
-Ties read vertically, with the other coordinate and ID as deterministic tie breakers.
+source and target blocks in rows ordered top-to-bottom, then left-to-right.
+Row membership accepts top coordinates within 5% of the first member's top, or
+vertical overlap with any row member of at least 50% of the shorter height.
+Member connections can chain; no common-overlap constraint applies across a row.
+Coordinates and ID provide deterministic tie breakers.
 This spatial ordering precedes hyphen processing. Saved merges retain their text
 when reactivated. `merged_from` stores ordered
 direct source IDs; `merged_into` links hidden constituents to their active merge.
@@ -665,6 +667,21 @@ Use --transcription-device to override only pipeline recognition hardware.
 Backend code handles inference; output formatting stays independent. Translation
 uses PyTorch, synthesis uses ONNX Runtime, and transcription uses CTranslate2.
 Do not assume a shared GPU inference library across all stages.
+
+`run` executes transcription, text translation and synthesis in fresh interpreter
+workers through `stage_worker.py`. The parent retains orchestration, overwrite
+preflight, completed-artifact recording and final warning aggregation. Workers
+inherit stdin/stdout/stderr and the prompt-bridge environment. A temporary JSON
+request preserves resolved stage arguments (including Paths/sets/tuples) and the
+active global/project config sources and precedence. Results return output paths,
+GPU diagnostics and warnings; exceptions/cancellation return to the parent without
+marking the stage complete. Interrupts terminate and wait for the worker. Each
+stage exit releases its native DLLs/CUDA resources, preventing CTranslate2 and
+PyTorch from mixing incompatible cuDNN libraries in one process. GPU package setup
+restarts the same worker request via environment routing, preserving the original
+invocation for provenance without restarting the full pipeline. Standalone commands
+retain their normal execution path. Real speech inference is not part of worker
+protocol tests; the local mixed-cuDNN parent/fresh-PyTorch-child diagnostic passed.
 
 `run` passes artifact paths internally. It skips only named stages; enabled
 consumers require existing completed artifacts from skipped producers. Skipped
@@ -2819,10 +2836,84 @@ Completed manual OCR merges only recognition and translation result fields into
 the current track. It preserves current merge membership, geometry, display
 windows and review decisions, so older worker results cannot resurrect merged
 constituents. A new merge does not inherit a constituent's pending OCR request.
+During initial OCR and frame reruns, merged rectangle OCR runs against the clean
+native-resolution frame already in memory, using the active OCR engine. Only its
+recognition evidence is retained in memory, keyed by frame timing and rectangle;
+unchanged tracked groups reuse that evidence. After temporal partitioning, each
+fresh-OCR worker plans from the first sample of each distinct set of co-visible
+track IDs in its component. Each fragment has a fixed planning rectangle. The
+worker selects the earliest matching crop across layouts containing the group,
+retaining that crop's actual frame reference. A missing crop uses ordered
+constituent text. All sample observations are retained for review and grouping.
+Later GUI/JSON merges and manual OCR can decode the
+original video (or reuse an explicitly loaded clean original); annotated review
+JPEGs never feed recognition. Missing media follows the existing visible OCR
+error/fallback handling. Newly saved review snapshots retain rectangle outlines
+without element ID labels; existing JPEGs are not rewritten.
 Splitting queues only missing translations on restored, nonempty direct constituents
 in the split transaction, retaining existing request IDs and user translations.
 Already-target-language constituents receive literal passthrough. The ordinary
 ordered CPU review translation queue executes these requests.
+
+Timing partitions must not turn overlapping OCR end-padding boundaries into
+independent visible detections. `suppress_unsampled_fragments` rejects generated
+`merge_timing_source` pieces whose effective display spans contain no recorded
+sample timestamp. Original detections, manual regions and explicit review/show
+decisions are preserved. Partitioning, containment fragmentation and merge/split
+finalization enforce this invariant. The rejected fragment retains its raw text,
+geometry, intervals and lineage with `automatic_discard.reason` set to
+`unsampled-timing-fragment`, allowing existing JSON to be repaired idempotently.
+
+`visual_ocr_quality` runs after the normal OCR/merge/harmonization/family pass,
+before translation. `--ocr-auto-reject` and `--ocr-auto-correct` default true;
+bare flags, empty strings and configured null/empty values enable them. The
+threshold stage reassesses source dictionary coverage, then rejects only assessed
+coverage below the configured 20% boundary with confidence strictly below 80%.
+Coverage strictly below 10% sets reviewed/done rejection. The intermediate band
+sets `enabled=false`, `review_status=rejected`, `reviewed=false`, `done=false`,
+and `auto_rejection_review=true`. `needs_review` includes these excluded rows;
+explicit user decisions clear that flag. Existing rejected/hidden/backup and
+user-reviewed/done tracks are preserved. Unavailable or skipped dictionary
+assessments never act as zero scores.
+
+Correction adapters register under `backends.ocr-correction`; they provide
+`token_count(text)` and `correct_batch(texts, language)`, returning one nonempty
+string per input in order. The common result protocol reserves exact
+`%$%junk%$%` and `%$%original%$%` values. Other results replace editable `text`
+only. `raw_text`, raw frame OCR, IDs, timing, geometry and confidence are retained.
+Per-track `ocr_correction` stores original editable text, result, outcome, language,
+backend and identity. Corrections are review candidates; model junk is excluded
+as a completed rejection (`reviewed=true`, `done=true`, no pending review).
+Existing translations are retained but marked
+outdated after source correction. Dictionary assessments and frame text lengths
+are refreshed without OCR or translation inference.
+
+`CodexCorrectionBackend` shares the translation adapter's isolated CLI transport,
+UTF-8 answer file, timeout, exact numbered-ID validation and three-attempt response
+repair loop. Its prompt is source-language OCR assessment/correction rather than
+translation. Explicit correction context wins; otherwise it can inherit supplied
+translation context, recorded correction/translation context, or the configured
+Codex translation context. An explicitly empty context or `none` disables context;
+unset context fails with guidance. Backend/model/options and protocol version are
+part of correction journal identity. Requests are deduplicated by exact text and
+language. Codex correction reuses `visual_batch_size`: the configured batch size
+is a baseline, with short passages increasing the count up to 32 against an
+estimated 1,200-character budget (including eight characters per passage for
+numbering). Calculate this per language over uncached requests; the existing
+backend byte limit further caps each batch without truncation. Other adapters
+retain their configured count. Results are
+persisted in `<output-stem>.correction-cache.jsonl`. Completed requests survive
+later failures. With resume, unchanged per-track decisions with matching identity
+are not sent again. `--no-resume` resets the journal and reassesses eligible text.
+Normal OCR and threshold rejections are published before correction, so correction
+failure preserves those completed stages. On pipeline resume, a matching OCR
+checkpoint goes directly to unfinished correction without rebuilding tracks or
+prompting to replace the checkpoint. Pipeline state tracks the checkpoint separately
+from completed OCR. Older checkpoints can resume when their source and correction
+journal match. `correct-visual-text` runs correction
+alone on existing visual JSON with in-place tri-state overwrite protection or a
+separate output. It verifies that input bytes did not change during inference
+before atomic publication. `--list-backend-options` requires no input or inference.
 
 OCR inclusion defaults to `[a-zA-Z]` at the `single` stage. CLI options
 `--ocr-include` and `--ocr-include-stage single|merged` are recorded as
@@ -3269,7 +3360,9 @@ surface original-position fallbacks and residual overlaps. The legacy
 Validation uses simulated CLI responses; live Codex translation quality and account availability require a separate sample review.
 
 
-`parallel_translation.translate_blocks` partitions remaining source units into contiguous blocks differing by at most one element. Each thread uses its own shallow adapter instance (immutable terminology shared; contexts and previous sentence independent). Worker journals use TranslationCheckpoint with local IDs and a signature including the block plan; publication merges by global index through the canonical sequential checkpoint. Journals retain completed later blocks if an earlier block fails. Parallel retries require the same partition/settings. Only the main thread publishes final JSON/SRT. Visual block journals are removed once the raw visual cache is durably flushed. `--translation-threads` defaults to 1, inherits from translate into run, and currently supports parallel Codex execution only.
+`parallel_translation.translate_blocks` partitions remaining source units into contiguous blocks differing by at most one element. Each thread uses its own shallow adapter instance with independent context. Worker journals use TranslationCheckpoint with local IDs and a signature including the block plan. Publication merges by global index through the canonical sequential checkpoint. Journals retain completed later blocks if an earlier block fails. Visual block journals are removed once the raw visual cache is durably flushed.
+
+`--text-correction-translation-threads` defaults to 1 through `defaults.translate`. OCR correction keeps an ordered cache of completed batches on the main thread and preserves the same cache identity across thread counts. Marian caps request concurrency at 1 and retains its existing batch inference.
 
 
 The terminology panel (`terminology_ui.py`) is embedded in pronunciation review.

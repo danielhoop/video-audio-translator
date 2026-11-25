@@ -1,6 +1,7 @@
 """Translate canonical transcripts, retaining their source and approximate timeline."""
 
 from .parallel_translation import validate_threads, translate_blocks, remove_block_journals, remove_translation_journals
+from .translation_batching import translation_batch_size, translation_batches
 
 import hashlib
 import copy
@@ -207,6 +208,7 @@ def run_translation(args) -> int:
     if hasattr(backend, "set_document"):
         backend.set_document(document)
     units = translation_units(document["segments"], backend, source_language)
+    batch_size = translation_batch_size((unit["source_text"] for unit in units), args.batch_size, adapter.name)
     from .checkpoints import TranslationCheckpoint, file_identity
 
     checkpoint_path = paths[0].with_suffix(".partial.jsonl")
@@ -222,7 +224,7 @@ def run_translation(args) -> int:
         "repository": args.resolved_model.get("repository"), "revision": args.resolved_model.get("revision"),
         "source_language": source_language, "target_language": target_language,
         "target_prefix": backend.target_prefix, "backend_options": backend.settings,
-        "batch_size": args.batch_size, "device": args.device,
+        "batch_size": batch_size, "device": args.device,
         "runtime": {name: version(name) for name in adapter.runtime_distributions},
         "units_count": len(units),
         "units_sha256": hashlib.sha256(json.dumps(units, ensure_ascii=False, sort_keys=True,
@@ -243,11 +245,18 @@ def run_translation(args) -> int:
         parallel_values = None
         if threads > 1:
             parallel_values, journals = translate_blocks(backend, units, threads=threads,
-                batch_size=args.batch_size, checkpoint_path=checkpoint_path, signature=signature,
+                batch_size=batch_size, checkpoint_path=checkpoint_path, signature=signature,
                 resume=args.resume, start=resumed_units, progress_started=started)
             block_journals.extend(journals)
-        for offset in range(resumed_units, len(units), args.batch_size):
-            batch = units[offset:offset + args.batch_size]
+        for offset, batch in translation_batches(units, resumed_units, batch_size, adapter.name,
+                                                  lambda unit: unit['source_text'], context=True):
+            def save_prefix(values):
+                start = len(checkpoint.segments) - offset
+                checkpoint.add_batch([{"id": f"translation-{offset + start + index + 1:06d}", **batch[start + index],
+                                       "text": value, "words": []} for index, value in enumerate(values)])
+                checkpoint.flush(force=True)
+            if adapter.name == 'codex' and parallel_values is None:
+                backend.prefix_callback = save_prefix
             from .translation_diagnostics import set_translation_contexts
             set_translation_contexts(backend, [
                 {"translation_unit_id": f"translation-{offset + index + 1:06d}",
@@ -271,7 +280,9 @@ def run_translation(args) -> int:
                     segment["translation_split_diagnostics"] = diagnostics
             # Validate completed batches immediately; disk writes are buffered
             # to the wall-clock checkpoint interval.
-            checkpoint.add_batch(completed)
+            already_saved = len(checkpoint.segments) - offset
+            if already_saved < len(completed):
+                checkpoint.add_batch(completed[already_saved:])
             percent = len(translated) * 100 // len(units)
             if parallel_values is None and percent > last_percent:
                 print(format_progress(len(translated)*100/len(units), time.monotonic()-started, "Translation",
@@ -308,8 +319,8 @@ def run_translation(args) -> int:
             "target_prefix": args.resolved_model.get("target_prefix", ""),
             "runtime": {name: version(name) for name in adapter.runtime_distributions},
             "input_transcript": str(input_path), "backend_options": backend.settings,
-            "resumed_units": resumed_units, "translation_threads": getattr(args, "translation_threads", 1),
-            "batch_size": args.batch_size, "elapsed_seconds": round(time.monotonic() - started, 3),
+            "resumed_units": resumed_units, "translation_threads": threads,
+            "batch_size": batch_size, "elapsed_seconds": round(time.monotonic() - started, 3),
         },
         "segments": translated, "text": " ".join(segment["text"] for segment in translated),
     }

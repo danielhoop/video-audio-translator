@@ -401,7 +401,7 @@ class ManualTests(unittest.TestCase):
                     "files": [{"path": str(self.path.parent/"model.bin")}], "options": {}}
                 track = next(t for t in working["tracks"] if t["id"] == identifier)
                 with patch("video_audio_translator.backend_registry.backend_class", return_value=OCR), \
-                     patch("video_audio_translator.visual_transfer_ui.frame_image", return_value=Image.new("RGB", (500, 200))):
+                     patch("video_audio_translator.visual_transfer_ui.original_frame_image", return_value=Image.new("RGB", (500, 200))):
                     result = ManualOCR().recognize(working, track)
                 self.assertEqual(result["text"], "Hello world\nSecond row")
                 self.assertEqual(result["raw_text"], result["text"])
@@ -428,11 +428,11 @@ class ManualTests(unittest.TestCase):
                          "polygon": [[0, 0], [image.width, 0], [image.width, image.height], [0, image.height]]}]
         track = next(t for t in working["tracks"] if t["id"] == identifier)
         with patch("video_audio_translator.backend_registry.backend_class", return_value=OCR), \
-             patch("video_audio_translator.visual_transfer_ui.frame_image", return_value=Image.new("RGB", (500, 200))) as frame:
+             patch("video_audio_translator.visual_transfer_ui.original_frame_image", return_value=Image.new("RGB", (500, 200))) as frame:
             result = ManualOCR().recognize(working, track)
         self.assertEqual(sizes, [(40, 100)])
         self.assertEqual(bounds(result["lines"][0]["polygon"]), [100, 20, 200, 60])
-        self.assertIs(frame.call_args.args[0].document, working)
+        self.assertIs(frame.call_args.args[0], working)
 
     def original_frame_tool(self):
         from video_audio_translator.visual_manual_ui import AddTextTool

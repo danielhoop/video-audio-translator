@@ -101,6 +101,11 @@ def _read_config_file(path: Path | None = None, *, strict: bool = False) -> dict
     config = json.loads(text, object_pairs_hook=unique_object) if strict else json.loads(text)
     if not isinstance(config, dict):
         raise ValueError("config.json must contain a JSON object.")
+    defaults = config.get("defaults")
+    if isinstance(defaults, dict):
+        for block in defaults.values():
+            if isinstance(block, dict) and "translation-threads" in block:
+                block.setdefault("text-correction-translation-threads", block.pop("translation-threads"))
     return config
 
 
@@ -207,6 +212,7 @@ def backend_class(task: str, name: str | None = None, config_path: Path | None =
         raise ValueError(f"Registered adapter is not a class: {definition['adapter']}")
     methods = {"transcribe": ("configure", "validate", "transcribe"),
                "ocr": ("validate_model", "recognize"),
+               "ocr-correction": ("token_count", "correct_batch"),
                "translate": ("validate_model", "token_count", "translate_batch"),
                "synthesize": ("synthesize",)}
     for method in methods[task]:

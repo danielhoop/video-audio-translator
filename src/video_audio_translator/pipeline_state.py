@@ -54,6 +54,45 @@ class PipelineState:
     def has(self, key: str) -> bool:
         return key in self.data["artifacts"]
 
+    def differences(self, key: str, inputs: dict[str, Path], outputs: dict[str, Path], settings: dict) -> list[str]:
+        record = self.data["artifacts"].get(key)
+        if not isinstance(record, dict):
+            return [f"no completed pipeline record exists for {key}."]
+        reasons = []
+        saved_settings = record.get("settings")
+        if not isinstance(saved_settings, dict):
+            reasons.append("the recorded settings are missing or invalid.")
+        else:
+            for name in sorted(saved_settings.keys() | settings.keys()):
+                old, new = saved_settings.get(name), settings.get(name)
+                if old != new:
+                    if name == "configuration_sha256":
+                        reasons.append(f"the stored configuration hash {old} differs from the calculated hash {new}.")
+                    else:
+                        reasons.append(f"setting {name} differs: stored {old!r}, current {new!r}.")
+        for group, paths in (("inputs", inputs), ("outputs", outputs)):
+            saved = record.get(group)
+            if not isinstance(saved, dict):
+                reasons.append(f"the recorded {group} are missing or invalid.")
+                continue
+            for name, path in paths.items():
+                old = saved.get(name)
+                if not isinstance(old, dict):
+                    reasons.append(f"the recorded {group} entry {name} is missing or invalid.")
+                    continue
+                try:
+                    current = file_record(path)
+                except (OSError, ValueError) as error:
+                    reasons.append(f"the {name} file {path} cannot be read: {error}.")
+                    continue
+                if old.get("path") != current["path"]:
+                    reasons.append(f"the stored {name} path {old.get('path')} differs from {current['path']}.")
+                if old.get("sha256") != current["sha256"]:
+                    reasons.append(f"the stored hash of the {name} file {old.get('sha256')} differs from the calculated hash {current['sha256']} ({path}).")
+            for name in sorted(saved.keys() - paths.keys()):
+                reasons.append(f"the stored {group} entry {name} is no longer expected.")
+        return reasons
+
     def matches_or_adopt(self, key: str, inputs: dict[str, Path], outputs: dict[str, Path], settings: dict, *, adopt: bool = True) -> bool:
         if self.has(key):
             return self.matches(key, inputs, outputs, settings)
@@ -72,6 +111,20 @@ class PipelineState:
                   "outputs": {name: file_record(path) for name, path in outputs.items()},
                   "settings": settings}
         data = {**self.data, "artifacts": {**self.data["artifacts"], key: record}}
+        data["pending_reruns"] = [item for item in data.get("pending_reruns", []) if item != key]
+        self._publish(data)
+
+    def remove(self, key: str, *, pending_rerun: bool = False) -> None:
+        if key not in self.data["artifacts"]:
+            return
+        artifacts = dict(self.data["artifacts"])
+        del artifacts[key]
+        data = {**self.data, "artifacts": artifacts}
+        if pending_rerun:
+            data["pending_reruns"] = list(dict.fromkeys([*data.get("pending_reruns", []), key]))
+        self._publish(data)
+
+    def _publish(self, data: dict) -> None:
         payload = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = None

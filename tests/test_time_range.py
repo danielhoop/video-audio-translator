@@ -1,3 +1,4 @@
+from video_audio_translator import cli as cli_module
 import argparse
 import copy
 import importlib.util
@@ -99,7 +100,7 @@ class RangeTests(unittest.TestCase):
                 stage.result_video = stage.output
                 return 0
 
-            with patch("video_audio_translator.cli.run", side_effect=mux), \
+            with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch("video_audio_translator.cli.run", side_effect=mux), \
                  patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                  patch("video_audio_translator.pipeline.ensure_dependencies"), \
                  patch("video_audio_translator.media.inspect_media", return_value={"has_video": True, "audio_tracks": [{}, {}]}), \
@@ -226,7 +227,7 @@ class RangeTests(unittest.TestCase):
                         stage.result_video = stage.output
                     return 0
 
-                with patch("video_audio_translator.cli.run", side_effect=execute), \
+                with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch("video_audio_translator.cli.run", side_effect=execute), \
                      patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                      patch("video_audio_translator.pipeline.ensure_dependencies"), \
                      patch("video_audio_translator.media.inspect_media", return_value={"has_video": True, "audio_tracks": [{}]}), \

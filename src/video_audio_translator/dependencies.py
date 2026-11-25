@@ -227,6 +227,10 @@ def restart_with_gpu_libraries(invocation: list[str], setup_key: str | None = No
         previous = environment.get("LD_LIBRARY_PATH", "")
         environment["LD_LIBRARY_PATH"] = os.pathsep.join(sorted(directories) + ([previous] if previous else []))
     arguments = [sys.executable, "-m", "video_audio_translator", *invocation]
+    if environment.get('VIDEO_AUDIO_TRANSLATOR_STAGE_REQUEST'):
+        arguments = [sys.executable, '-m', 'video_audio_translator.stage_worker',
+                     environment['VIDEO_AUDIO_TRANSLATOR_STAGE_REQUEST'],
+                     environment['VIDEO_AUDIO_TRANSLATOR_STAGE_RESULT']]
     print("Restarting the requested operation with the installed GPU libraries...", file=sys.stderr, flush=True)
     raise SystemExit(subprocess.run(arguments, env=environment, check=False).returncode)
 

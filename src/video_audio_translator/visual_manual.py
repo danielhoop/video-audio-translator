@@ -3,18 +3,18 @@
 import copy
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 
-def queue_merge_ocr(document, identifier, *, frame_document=None):
+def queue_merge_ocr(document, identifier, *, frame_document=None, frame=None):
     """Use rectangle OCR, retaining ordered text only as a fallback."""
     from .visual_review import frame_index
     from .visual_review_settings import auto_translate_after_merge
 
     track = next(item for item in document['tracks'] if item['id'] == identifier)
-    children = set(track['merged_from'])
-    frame = next((frame for frame in frame_index(frame_document or document)
-                  if children.issubset(frame['track_ids'])), None)
+    if frame is None:
+        children = set(track['merged_from'])
+        frame = next((frame for frame in frame_index(frame_document or document)
+                      if children.issubset(frame['track_ids'])), None)
     if frame is None:
         return
     track['_merge_ocr_fallback'] = track['text']
@@ -95,19 +95,60 @@ def _reading_rows(lines):
     return rows
 
 
+def merge_ocr_key(frame, box):
+    return (frame.get('pts'), str(frame.get('time_base')), frame['timestamp'], tuple(box))
+
+
+def recognize_region(image, track, engine, settings):
+    """Recognize a native-resolution crop of a clean, caller-owned frame."""
+    from .video_translation import validate_lines
+    from .visual_text import estimate_background
+    crop = image.crop(tuple(track["bbox"]))
+    crop_width, crop_height = crop.size
+    if track["rotation"]:
+        crop = crop.rotate(track["rotation"], expand=True)
+    lines = engine.recognize(crop)
+    validate_lines(lines, crop.width, crop.height)
+    rows = _reading_rows(lines)
+    # The recognizer may retain the crop-relative lines in its cache.
+    lines = [dict(line) for row in rows for line in row]
+    text = "\n".join(" ".join(line["text"] for line in row) for row in rows)
+    # Keep stored line geometry in the same native coordinates as ordinary OCR.
+    x0, y0, x1, y1 = track["bbox"]
+    for line in lines:
+        polygon = []
+        for x, y in line["polygon"]:
+            if track["rotation"] == 90:
+                x, y = crop_width-y, x
+            elif track["rotation"] == 270:
+                x, y = y, crop_height-x
+            polygon.append([x0 + x*(x1-x0)/crop_width, y0 + y*(y1-y0)/crop_height])
+        line["polygon"] = polygon
+        line["rotation"] = track["rotation"]
+    return dict(text=text, raw_text=text, confidence=min((line["confidence"] for line in lines), default=0.0),
+                line_count=max(1, len(rows)), lines=lines,
+                style=estimate_background(image, track["polygon"], settings))
+
+
 class ManualOCR:
-    def __init__(self, config_path=None, *, review_directory=Path("."), original_frames=None):
+    def __init__(self, config_path=None, *, review_directory=Path("."), original_frames=None, merge_results=None,
+                 config=None):
         self.config_path = config_path
+        self.config = config
         self.review_directory = review_directory
         self.original_frames = original_frames if original_frames is not None else {}
         self.completed = {}
         self.engines = {}
+        self.merge_results = merge_results if merge_results is not None else {}
 
     def recognize(self, document, track):
+        cached = self.merge_results.get(merge_ocr_key(track['review_frame'], track['bbox']))
+        if cached is not None:
+            return copy.deepcopy(cached)
         from .backend_registry import backend_class
-        from .video_translation import ensure_packages, validate_lines, digest
-        from .visual_transfer_ui import frame_image
-        from .visual_text import settings_from_config, estimate_background
+        from .video_translation import ensure_packages, digest
+        from .visual_transfer_ui import original_frame_image
+        from .visual_text import settings_from_config
         from .backend_registry import read_config
 
         identity = document.get("processing", {}).get("ocr_identity", {})
@@ -123,39 +164,12 @@ class ManualOCR:
             ensure_packages(adapter.dependencies, False)
             adapter.validate_model(path)
             self.engines[key] = adapter(path, options)
-        # Explicitly loaded originals take precedence over stored review pictures.
-        session = SimpleNamespace(document=document, review_directory=self.review_directory,
-                                  original_frames=self.original_frames)
-        image = frame_image(session, track["review_frame"])
-        if image.size != (document["source"]["width"], document["source"]["height"]):
-            from PIL import Image
-            image = image.resize((document["source"]["width"], document["source"]["height"]),
-                                 Image.Resampling.LANCZOS)
-        crop = image.crop(tuple(track["bbox"]))
-        crop_width, crop_height = crop.size
-        if track["rotation"]:
-            crop = crop.rotate(track["rotation"], expand=True)
-        lines = self.engines[key].recognize(crop)
-        validate_lines(lines, crop.width, crop.height)
-        rows = _reading_rows(lines)
-        lines = [line for row in rows for line in row]
-        text = "\n".join(" ".join(line["text"] for line in row) for row in rows)
-        # Keep stored line geometry in the same native coordinates as ordinary OCR.
-        x0, y0, x1, y1 = track["bbox"]
-        for line in lines:
-            polygon = []
-            for x, y in line["polygon"]:
-                if track["rotation"] == 90:
-                    x, y = crop_width-y, x
-                elif track["rotation"] == 270:
-                    x, y = y, crop_height-x
-                polygon.append([x0 + x*(x1-x0)/crop_width, y0 + y*(y1-y0)/crop_height])
-            line["polygon"] = polygon
-            line["rotation"] = track["rotation"]
-        settings = settings_from_config(read_config(self.config_path))
-        return dict(text=text, raw_text=text, confidence=min((line["confidence"] for line in lines), default=0.0),
-                    line_count=max(1, len(rows)), lines=lines,
-                    style=estimate_background(image, track["polygon"], settings))
+        image = self.original_frames.get(track['review_frame'].get('name'))
+        if image is None:
+            image = original_frame_image(document, track["review_frame"])
+        return recognize_region(image, track, self.engines[key],
+                                settings_from_config(read_config(self.config_path)))
+
 
     def select_language(self, document, result):
         from .backend_registry import read_config
@@ -163,7 +177,7 @@ class ManualOCR:
 
         primary = document["source_language"]
         secondary = document.get("secondary_source_language")
-        settings = settings_from_config(read_config(self.config_path))
+        settings = settings_from_config(self.config if self.config is not None else read_config(self.config_path))
         recorded = document.get("processing", {}).get("settings", {})
         # Use the thresholds recorded by the original OCR run when available.
         keys = ("dictionary_min_zipf", "secondary_language_min_margin", "secondary_language_min_coverage")

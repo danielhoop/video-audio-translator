@@ -28,6 +28,7 @@ class VideoProgress:
         self.label = label
         self.duration = duration if duration is not None and math.isfinite(duration) and duration > 0 else None
         self.last_percent = -1
+        self.initial_percent = 0
         self.reported_unknown = False
         self.started = time.monotonic()
 
@@ -48,4 +49,5 @@ class VideoProgress:
             timeline = f"{elapsed:.1f}/{self.duration:.1f}s" if self.duration else f"{elapsed:.1f}s"
             status = timeline
             self.last_percent = percent
-        print(format_progress(percent, now-self.started, self.label, f"{status} | {detail}"), file=sys.stderr, flush=True)
+        print(format_progress(percent, now-self.started, self.label, f"{status} | {detail}",
+                              initial_percent=self.initial_percent), file=sys.stderr, flush=True)

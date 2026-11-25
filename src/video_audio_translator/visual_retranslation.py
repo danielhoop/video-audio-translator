@@ -36,11 +36,12 @@ def translation_recipe(document, source):
 
 
 def translate_again(document, source_text, source_language, config_path=None, auto_install=False, *, progress=None,
-                   backend_cache=None):
+                   backend_cache=None, threads=1):
     from .backend_registry import backend_class, configured_options
     from .dependencies import ensure_dependencies
     from .gpu_errors import gpu_call
     from .options import parse_options
+    from .parallel_translation import ordered_requests
     from .translation import source_pieces
 
     if not isinstance(source_text,str) or not source_text.strip():
@@ -101,11 +102,16 @@ def translate_again(document, source_text, source_language, config_path=None, au
         if hasattr(backend, "settings") and recipe["backend"] == "codex":
             backend.settings["text_kind"] = "visual"
         translations = []
-        for offset in range(0,len(pieces),size):
+        requests = ((offset, pieces[offset:offset+size]) for offset in range(0, len(pieces), size))
+
+        def translate_batch(engine, request):
+            return gpu_call(setup, engine.translate_batch, request[1])
+
+        request_threads = 1 if recipe["backend"] == "marian" else threads
+        for (offset, batch), values in ordered_requests(backend, requests, request_threads, translate_batch):
             if progress:
-                progress(f"Translating {recipe['source']} → {recipe['target']} (parts {offset+1}–{min(offset+size,len(pieces))}/{len(pieces)})…")
-            values = gpu_call(setup,backend.translate_batch,pieces[offset:offset+size])
-            if len(values) != len(pieces[offset:offset+size]) or any(not isinstance(value,str) or not value.strip() for value in values):
+                progress(f"Translated {recipe['source']} → {recipe['target']} (parts {offset+1}–{offset+len(batch)}/{len(pieces)}).")
+            if len(values) != len(batch) or any(not isinstance(value,str) or not value.strip() for value in values):
                 raise ValueError("Translation backend returned invalid results.")
             translations.extend(value.strip() for value in values)
         if not translations:

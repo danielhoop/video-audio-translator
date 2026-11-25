@@ -39,7 +39,7 @@ class PreviewRenderTests(unittest.TestCase):
 
     def test_tall_merged_box_has_only_text_height_and_padding_without_labels(self):
         from PIL import ImageChops
-        track = dict(self.data['tracks'][0], id='m-00045', bbox=[330, 273, 591, 350],
+        track = dict(self.data['tracks'][0], id='me-000045', bbox=[330, 273, 591, 350],
                      translated_text='galactic "Birkeland" streams', merged_from=['a', 'b'])
         font = resolve_font(SimpleNamespace(font=None), DEFAULTS)
         patch_image, _, layout = make_patch(track, (1280, 720), font, DEFAULTS)

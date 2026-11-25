@@ -1,3 +1,4 @@
+from video_audio_translator import cli as cli_module
 import argparse
 import io
 import json
@@ -134,7 +135,7 @@ class NamingTests(unittest.TestCase):
 
                 with patch("video_audio_translator.pipeline.ensure_dependencies"), \
                      patch("video_audio_translator.pipeline_state.PipelineState.record"), \
-                     patch("video_audio_translator.cli.run", side_effect=translate) as execute, \
+                     patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch("video_audio_translator.cli.run", side_effect=translate) as execute, \
                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     run_pipeline(args, parser)
                 self.assertEqual(execute.call_count, 1)

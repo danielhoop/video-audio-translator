@@ -9,7 +9,7 @@ from fractions import Fraction
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from video_audio_translator.backend_registry import read_config
 from video_audio_translator.cli import build_parser
@@ -377,6 +377,8 @@ class MediaTests(unittest.TestCase):
         self.args = build_parser().parse_args(["translate-video-text", "--input", str(self.media), "--target-language", "en",
                                               "--overwrite", "--auto-install", "false", "--font", self.font])
         self.args.invocation = ["translate-video-text"]
+        # Media/render tests isolate the external post-OCR correction stage.
+        self.args.ocr_auto_reject = self.args.ocr_auto_correct = False
         self.args.render_threads = 1  # Baseline media tests; explicit process parity is exercised separately.
         # General media tests need no spellchecker package or downloaded dictionaries.
         dictionary = SimpleNamespace(accepts=lambda word: wordfreq.zipf_frequency(word, "de") >= 2)
@@ -422,6 +424,97 @@ class MediaTests(unittest.TestCase):
             self.assertIn("low-dictionary-coverage", disabled["tracks"][0]["review_reasons"])
             self.assertEqual(disabled["frame_ocr"], frame_ocr)
             self.assertEqual(OCR.calls, calls)
+
+    def test_interrupted_ocr_resumes_without_overwriting_review_images(self):
+        self.create_media(audio_tracks=0)
+        self.args.stop_after = "ocr"
+        self.args.overwrite = False
+        path = self.args.ocr_output = self.root / "custom.json"
+        model = {"backend": "fake", "directory": str(self.root / "model"), "files": [], "languages": ["de"]}
+
+        class OCR:
+            dependencies, options, configuration = {}, {}, {}
+            validate_model = staticmethod(lambda path: None)
+            recognize = staticmethod(lambda image: [{
+                "text": "Temperatur", "confidence": 0.99,
+                "polygon": [[35, 65], [205, 65], [205, 98], [35, 98]],
+            }])
+
+            def __init__(self, *args):
+                pass
+
+        with patch("video_audio_translator.video_translation.model_config", return_value=model), \
+             patch("video_audio_translator.video_translation.backend_class", return_value=OCR), \
+             patch("video_audio_translator.video_translation.ensure_model"):
+            with patch("video_audio_translator.visual_merge_cli.auto_merge_document", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_video_translation(self.args)
+            self.assertFalse(path.exists())
+            checkpoint = path.with_suffix('.ocr-scan.json')
+            self.assertTrue(checkpoint.is_file())
+            with patch('av.open', side_effect=AssertionError('Completed scan decoded the video again')), \
+                 patch('video_audio_translator.video_translation.save_json', side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_video_translation(self.args)
+            images = path.with_suffix(".review")
+            original = next(images.glob("*.jpg"))
+            original.write_bytes(original.read_bytes() + b"preserve this image")
+            before = original.read_bytes()
+            missing = next(images.glob("*.png"))
+            missing.unlink()
+
+            self.args.resume = False
+            with self.assertRaisesRegex(ValueError, "Review image folder already contains files"):
+                run_video_translation(self.args)
+
+            self.args.resume = True
+            with patch.object(OCR, "recognize", side_effect=AssertionError("OCR cache was not reused")):
+                self.assertEqual(run_video_translation(self.args), 0)
+            self.assertEqual(original.read_bytes(), before)
+            self.assertTrue(missing.is_file())
+            self.assertGreater(json.loads(path.read_bytes())["processing"]["stats"]["cached_samples"], 0)
+
+    def test_partial_ocr_checkpoint_resumes_tracking_from_saved_sample(self):
+        from video_audio_translator import video_translation as visual
+
+        self.create_media(audio_tracks=0)
+        self.args.video_translation_interval = .4
+        model = {'backend': 'fake', 'files': []}
+
+        class OCR:
+            dependencies, options, configuration = {}, {}, {}
+            validate_model = staticmethod(lambda path: None)
+
+            def __init__(self, *args):
+                pass
+
+            def recognize(self, image):
+                return [{'text': 'Temperatur', 'confidence': .99,
+                         'polygon': [[35, 65], [205, 65], [205, 98], [35, 98]]}]
+
+        path = self.root / 'partial.json'
+        save = visual.save_ocr_scan
+
+        def interrupt(*args, resume_state=None):
+            save(*args, resume_state=resume_state)
+            if resume_state is not None and resume_state['milestone'] >= 30:
+                raise KeyboardInterrupt
+
+        with patch.object(visual, 'backend_class', return_value=OCR), patch.object(visual, 'ensure_model'):
+            baseline = analyze_video(self.args, self.media, self.root / 'baseline.json', model, self.root, DEFAULTS, {})
+            with patch.object(visual, 'save_ocr_scan', side_effect=interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, {}, scan_checkpoint=True)
+            saved = json.loads(path.with_suffix('.ocr-scan.json').read_bytes())
+            self.assertEqual(saved['resume_state']['milestone'], 30)
+            self.assertFalse(path.exists())
+            with redirect_stderr(io.StringIO()) as progress:
+                resumed = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, {}, scan_checkpoint=True)
+            self.assertRegex(progress.getvalue().splitlines()[0], r'^ *30%.*Resumed checkpoint')
+        for key in ('tracks', 'frame_ocr', 'source'):
+            self.assertEqual(resumed[key], baseline[key])
+        self.assertEqual(resumed['processing']['stats'], baseline['processing']['stats'])
+        self.assertNotIn('resume_state', json.loads(path.with_suffix('.ocr-scan.json').read_bytes()))
 
     def create_media(self, audio_tracks=2, moving=False):
         """Nonzero video/audio origin catches accidental timestamp rebasing."""
@@ -674,6 +767,32 @@ class MediaTests(unittest.TestCase):
             run_video_translation(self.args)
             setup.assert_not_called()
         self.assertTrue(self.args.output.is_file())
+
+    def test_pipeline_ocr_checkpoint_resumes_quality_without_overwrite_prompt_or_scan(self):
+        from video_audio_translator.checkpoints import file_identity
+        from video_audio_translator.visual_ocr_quality import rejection_settings
+
+        self.media.touch()
+        path = self.root / "saved-ocr.json"
+        document = self.document()
+        document.update(stage="ocr", target_language=None)
+        document["processing"]["ocr_auto_reject"] = dict(enabled=True, thresholds=rejection_settings({}))
+        save_json(path, document, True)
+        self.args.ocr_output = path
+        self.args.stop_after = "ocr"
+        self.args.source_language = "de"
+        self.args.overwrite = None
+        self.args.ocr_auto_reject = self.args.ocr_auto_correct = True
+        self.args._ocr_quality_resume = file_identity(path)
+        self.args.pipeline_artifact_complete = Mock()
+        with patch("video_audio_translator.video_translation.analyze_video") as scan, \
+                patch("video_audio_translator.visual_ocr_quality.process_ocr_quality", return_value=document) as quality, \
+                patch("builtins.input", side_effect=AssertionError("unexpected overwrite prompt")):
+            self.assertEqual(run_video_translation(self.args), 0)
+        scan.assert_not_called()
+        self.assertEqual(quality.call_args.args[0]["stage"], "ocr")
+        self.assertTrue(quality.call_args.kwargs["rejection_saved"])
+        self.args.pipeline_artifact_complete.assert_called_once()
 
     def test_visual_json_input_translates_without_original_video_and_inherits_saved_range(self):
         self.create_media(audio_tracks=0)
@@ -1263,6 +1382,69 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(OCR.calls,calls)
             self.assertEqual(len(doc["tracks"]),3)
             self.assertTrue(all(t["enabled"] for t in doc["tracks"]))
+
+    def test_automatic_merge_reuses_clean_decoded_frame_without_snapshot_labels(self):
+        import hashlib
+        from video_audio_translator.video_translation import digest
+        from video_audio_translator.visual_merge_cli import auto_merge_document
+        self.create_media(audio_tracks=0)
+        self.args.ocr_min_length = 0
+        self.args.merge_horizontal_overlap = '1px'
+        class OCR:
+            options, dependencies, configuration = {}, {}, {}
+            merge_keys = {}
+            def __init__(self, *args): pass
+            @staticmethod
+            def validate_model(path): pass
+            @staticmethod
+            def recognize(image):
+                entries = [('First', 10, 90), ('Second', 85, 165)]
+                if image.size == (155, 20):
+                    entries = [('Merged clean', 0, 150)]
+                    pixels = hashlib.sha256(image.tobytes()).hexdigest()
+                    OCR.merge_keys[digest({'merge_crop': 1, 'size': image.size, 'pixels': pixels})] = digest(
+                        {'rotation_crop': 1, 'angle': 0, 'size': image.size, 'pixels': pixels})
+                return [{'text': text, 'confidence': .99,
+                         'polygon': [[x0, 0], [x1, 0], [x1, 15], [x0, 15]]}
+                        if image.size == (155, 20) else
+                        {'text': text, 'confidence': .99,
+                         'polygon': [[x0, 10], [x1, 10], [x1, 30], [x0, 30]]}
+                        for text, x0, x1 in entries]
+        model = {'backend': 'fake', 'directory': str(self.root), 'files': []}
+        results = {}
+        path = self.root / 'clean.json'
+        glossary = {'First': 'First', 'Second': 'Second'}
+        with patch('video_audio_translator.video_translation.backend_class', return_value=OCR), \
+                patch('video_audio_translator.video_translation.ensure_model'), \
+                patch('PIL.ImageDraw.ImageDraw.text', side_effect=AssertionError('Snapshot labels')), \
+                patch('video_audio_translator.visual_transfer_ui.original_frame_image',
+                      side_effect=AssertionError('Must reuse frame OCR evidence')):
+            doc = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, glossary,
+                                merge_results=results, scan_checkpoint=True)
+            restored_results = {}
+            with patch('av.open', side_effect=AssertionError('Completed scan decoded the video again')):
+                restored = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, glossary,
+                                         merge_results=restored_results, scan_checkpoint=True)
+            self.assertEqual(restored['frame_ocr'], doc['frame_ocr'])
+            self.assertTrue(restored_results)
+            self.assertEqual(restored_results, results)
+            merged = auto_merge_document(doc, self.args, merge_results=results)
+            journal = path.with_suffix('.ocr-cache.jsonl')
+            header, *records = map(json.loads, journal.read_text(encoding='utf-8').splitlines())
+            self.assertTrue(OCR.merge_keys)
+            for record in records:
+                if record['key'] in OCR.merge_keys:
+                    record['key'] = OCR.merge_keys[record['key']]
+                    for line in record['value']:
+                        line['polygon'] = [[x + 200, y + 100] for x, y in line['polygon']]
+            journal.write_text(''.join(json.dumps(record) + '\n' for record in [header, *records]), encoding='utf-8')
+            resumed = analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, glossary, merge_results={})
+            self.assertEqual(resumed['processing']['stats']['ocr_calls'], len(OCR.merge_keys))
+            with patch.object(OCR, 'recognize', side_effect=AssertionError('Expected cached OCR')):
+                analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, glossary, merge_results={})
+        merged_tracks = [track for track in merged['tracks'] if track.get('merged_from')]
+        self.assertTrue(merged_tracks)
+        self.assertTrue(all(track['text'] == 'Merged clean' for track in merged_tracks))
 
     def test_include_regex_stage_is_saved_and_can_test_after_merging(self):
         from video_audio_translator.visual_merge_cli import auto_merge_document

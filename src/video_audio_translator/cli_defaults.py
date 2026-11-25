@@ -9,7 +9,12 @@ from pathlib import Path
 from .backend_registry import read_config, read_global_config
 
 
+TEXT_THREADS = "text-correction-translation-threads"
+
+
 RUN_DEFAULT_SOURCES = {
+    **{key: ('translate-video-text', key) for key in (
+        'ocr-auto-reject', 'ocr-auto-correct', 'ocr-correction-backend', 'ocr-correction-backend-option')},
     **{key: ("transcribe", key) for key in (
         "input", "source-language", "compute-type", "audio-stream", "vad", "initial-prompt",
         "diarize", "diarization-model-path", "diarization-runtime-path", "diarization-device",
@@ -20,7 +25,7 @@ RUN_DEFAULT_SOURCES = {
         "max-segments", "max-drift", "overlap-threshold", "pronunciation-map", "stop-on-prep-error")},
     "target-language": ("translate", "target-language"), "output": ("translate", "output"),
     "batch-size": ("translate", "batch-size"),
-    "translation-threads": ("translate", "translation-threads"),
+    TEXT_THREADS: ("translate", TEXT_THREADS),
     "transcription-output": ("transcribe", "output"), "speech-output": ("synthesize", "output"),
     "video-output": ("mux", "output"),
     "white-noise": ("mux", "white-noise"),
@@ -106,6 +111,8 @@ def default_value(action, raw, key: str, command: str, config: dict):
             if len(speakers) != len(set(speakers)):
                 raise ValueError("Duplicate speaker override.")
         return list(raw)
+    if key in ('ocr-auto-reject', 'ocr-auto-correct') and (raw is None or raw == ''):
+        return True
     if action.nargs == "?" and isinstance(action.const, bool):
         if raw is not None and type(raw) is not bool:
             raise ValueError("Expected a boolean or null.")
@@ -149,7 +156,7 @@ def default_value(action, raw, key: str, command: str, config: dict):
         raise ValueError("Speed must be in [0.5, 2].")
     if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length", "context-units") and value < 0:
         raise ValueError("Expected a nonnegative number.")
-    if key in ("max-segments", "batch-size", "translation-threads", "video-translation-interval", "ocr-threads", "render-threads",
+    if key in ("max-segments", "batch-size", TEXT_THREADS, "video-translation-interval", "ocr-threads", "ocr-merge-workers", "render-threads",
                "lookahead-seconds", "minimum-frames", "parent-position", "similar-frame-parent-position",
                "max-batch-characters", "timeout") and value <= 0:
         raise ValueError("Expected a positive integer.")
@@ -259,7 +266,7 @@ def apply_config_defaults(parser, config_path: Path | None, invocation: list[str
     precedence = parse_config_precedence(_invocation_value(invocation, "--config-precedence") or DEFAULT_PRECEDENCE)
     children = command_parsers(parser)
     # Apply stage defaults first; run then inherits the validated results.
-    for command in [key for key in children if key != "run"] + (["run"] if "run" in children else []):
+    for command in ["translate", *(key for key in children if key not in ("translate", "run")), "run"]:
         child = children[command]
         sources = {
             "metadata": metadata.get(command, {}) if isinstance(metadata.get(command, {}), dict) else {},
@@ -281,12 +288,16 @@ def apply_config_defaults(parser, config_path: Path | None, invocation: list[str
                 action.default = owner_action.default
                 if action.required and action.default is not None:
                     action.required = False
+            elif key == TEXT_THREADS and command != "translate":
+                action.default = children["translate"].get_default("translation_threads")
             value = None
             found = False
             for source in precedence:
                 if source == "arguments":
                     continue
                 values = sources[source]
+                if key == TEXT_THREADS and key not in values and "translation-threads" in values:
+                    values = {**values, key: values["translation-threads"]}
                 if key == "ocr-auto-merge" and "auto-merge" in values:
                     values = {"ocr-auto-merge": values["auto-merge"], **values}
                 if key not in values:

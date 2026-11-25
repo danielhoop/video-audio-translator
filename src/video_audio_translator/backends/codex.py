@@ -15,6 +15,10 @@ CYRILLIC_TRANSLITERATION_INSTRUCTION = (
     'language’s Cyrillic alphabet, preserving its pronunciation as closely as possible '
     'and following that language’s spelling conventions. '
     'For example, in Russian, "Birkeland" becomes "Биркеланд". '
+    'When the source contains a sentence or quotation in another language, '
+    'transliterate the entire foreign-language passage into Cyrillic, preserving '
+    'its pronunciation in that language as closely as possible. For example, '
+    'a French quotation in German narration should follow French pronunciation. '
     'Respect any explicitly supplied terminology.'
 )
 
@@ -50,7 +54,27 @@ def parse_numbered_response(raw, count):
     return [values[key] for key in range(1, count + 1)]
 
 
+def valid_response_prefix(raw, count):
+    """Return only an ordered prefix with no ambiguous duplicate IDs."""
+    lines = raw.strip().splitlines()
+    matches = [re.fullmatch(r'([1-9][0-9]*):[ \t]*(\S.*)', line) for line in lines]
+    ids = [int(match[1]) for match in matches if match]
+    duplicates = {key for key in ids if ids.count(key) > 1}
+    result = []
+    for match in matches:
+        if not match:
+            # A malformed line could be a continuation of the previous value.
+            return result[:-1]
+        key = int(match[1])
+        if key != len(result) + 1 or key > count or key in duplicates:
+            break
+        result.append(match[2].strip())
+    return result
+
+
 class CodexBackend:
+    operation = 'translation'
+    parse_response = staticmethod(parse_numbered_response)
     @classmethod
     def validate_model(cls, path):
         pass  # External CLI: no local model weights.
@@ -121,7 +145,11 @@ class CodexBackend:
         visual = self.settings['text_kind'] == 'visual' or any('source_block_text' in item for item in self.contexts)
         before = '' if visual else (self.contexts[0].get('before', self.previous_text) if self.contexts else self.previous_text)
         sequence = ([before] if before else []) + list(texts)
-        values = self._translate(sequence)
+        self._prefix_context_count = int(bool(before))
+        try:
+            values = self._translate(sequence)
+        finally:
+            self._prefix_context_count = 0
         self.previous_text = texts[-1]
         return values[bool(before):]
 
@@ -136,6 +164,10 @@ class CodexBackend:
                  'Keep them concise; do not expand single words into sentences.' if kind == 'visual' else
                  'Translate documentary narration naturally, retaining meaning, tone and names. '
                  'Read the full numbered sequence in order and use it for context.')
+        style += (' Do not use Roman numerals for numbers in the translation. '
+                  'Write them as words in the target language, using the appropriate cardinal or ordinal form '
+                  'for the context (for example, "Henry III" becomes "Henry the Third" in English). '
+                  'Preserve letters that are part of an acronym or name rather than a number.')
         if kind != 'visual':
             style += (" Translate optimized for speech synthesis engines: "
                       'Spell out measurement units instead of abbreviations. '
@@ -160,39 +192,73 @@ class CodexBackend:
                   "Context (do not translate separately):\n" + self.settings['context'] + glossary +
                   '\nInput:\n' + '\n'.join(f'{i}: {" ".join(text.split())}' for i,text in enumerate(texts,1)))
         self.contexts = []
+        return self._run_numbered(prompt, len(texts))
+
+    def _run_numbered(self, prompt, count):
+        """Shared isolated CLI invocation and strict response repair loop."""
         (Path.cwd() / ".tmp").mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='codex-translation-', dir=(Path.cwd() / ".tmp")) as tmp:
+        with tempfile.TemporaryDirectory(prefix=f'codex-{self.operation}-', dir=(Path.cwd() / ".tmp")) as tmp:
             output = Path(tmp) / 'answer.txt'
             command = self.command + ['exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check',
                 '--sandbox', 'read-only', '--color', 'never', '--model', self.settings['model'],
                 '-c', 'project_doc_max_bytes=0', '-c', 'model_reasoning_effort='+json.dumps(self.settings['effort']),
                 '--output-last-message', str(output), '-']
             retry_error = None
-            for attempt in range(3):
+            accepted = []
+            original_prompt = prompt
+            input_lines = prompt.rsplit('\nInput:\n', 1)[-1].splitlines()
+            failures = 0
+            label = 'translation' if self.operation == 'translation' else 'result'
+            while True:
                 output.unlink(missing_ok=True)
                 retry_prompt = prompt
                 if retry_error is not None:
                     retry_prompt += (
                         "\n\nYour previous response did not follow the required format. "
-                        "Return exactly one nonempty line for each input ID, in the form 1: translation. "
+                        f"Return exactly one nonempty line for each input ID, in the form 1: {label}. "
                         "Include every ID exactly once. Do not add headings, commentary, Markdown, "
-                        "or line breaks within a translation.\n"
-                        f"Validation error: {retry_error}"
+                        f"or line breaks within a {label}.\n"
+                        f"The first required ID is 1; its response was invalid or missing. Validation error: {retry_error}"
                     )
                 try:
                     result = subprocess.run(command, input=retry_prompt, cwd=tmp, text=True, encoding='utf-8',
                                             capture_output=True, check=False, timeout=self.settings['timeout'])
                 except subprocess.TimeoutExpired as error:
-                    raise CodexTranslationError('Codex translation timed out; rerun to resume completed batches.') from error
+                    raise CodexTranslationError(f'Codex {self.operation} timed out; rerun to resume completed batches.') from error
                 if result.returncode:
-                    raise CodexTranslationError(f'Codex translation failed ({result.returncode}): {result.stderr[-4000:]}')
+                    raise CodexTranslationError(
+                        f'Codex {self.operation} failed ({result.returncode}): {result.stderr[-4000:]}\n'
+                        f'Complete prompt sent to Codex (no result was accepted):\n{retry_prompt}'
+                    )
                 raw = output.read_text(encoding='utf-8-sig') if output.exists() else ''
                 try:
-                    return parse_numbered_response(raw, len(texts))
+                    return accepted + self.parse_response(raw, count - len(accepted))
                 except CodexResponseError as error:
+                    prefix = (valid_response_prefix(raw, count - len(accepted))
+                              if self.operation == 'translation' else [])
+                    if len(prefix) >= count - len(accepted):
+                        prefix = []
+                    if prefix:
+                        old_count = len(accepted)
+                        accepted.extend(prefix)
+                        skip = getattr(self, '_prefix_context_count', 0)
+                        useful = accepted[max(old_count, skip):]
+                        callback = getattr(self, 'prefix_callback', None)
+                        if useful and callback is not None:
+                            callback(useful)
+                        remaining = input_lines[len(accepted):]
+                        prompt = original_prompt.rsplit('\nInput:\n', 1)[0] + '\nInput:\n' + '\n'.join(
+                            f'{i}: ' + re.sub(r'^[1-9][0-9]*: ', '', line)
+                            for i, line in enumerate(remaining, 1))
+                        retry_error = None
+                        failures = 0
+                        print(f'Codex accepted {len(prefix)} numbered items; continuing with {count - len(accepted)} remaining.',
+                              file=sys.stderr, flush=True)
+                        continue
                     retry_error = str(error)
-                    if attempt == 2:
+                    failures += 1
+                    if failures >= 3:
                         raise CodexResponseError(f'{error} Codex returned invalid output in all 3 attempts; '
                                                  'rerun to resume completed batches.') from error
-                    print(f'Codex translation response invalid ({error}); retrying batch '
-                          f'({attempt + 2}/3).', file=sys.stderr, flush=True)
+                    print(f'Codex {self.operation} response invalid ({error}); retrying batch '
+                          f'({failures + 1}/3).', file=sys.stderr, flush=True)

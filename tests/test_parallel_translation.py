@@ -54,7 +54,24 @@ class ParallelTests(unittest.TestCase):
     def test_thread_validation(self):
         for count in [0,-1]:
             with self.assertRaises(ValueError): validate_threads(SimpleNamespace(translation_threads=count),'codex')
-        with self.assertRaises(ValueError): validate_threads(SimpleNamespace(translation_threads=4),'marian')
+        self.assertEqual(validate_threads(SimpleNamespace(translation_threads=4), 'marian'), 1)
+
+    def test_shared_config_default_and_explicit_override(self):
+        import json
+        from video_audio_translator.cli import build_parser
+
+        flag = '--text-correction-translation-threads'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'config.json'
+            path.write_text(json.dumps({'defaults': {'translate': {flag[2:]: 3}}}), encoding='utf-8')
+            parser = build_parser(path)
+            for command in ('translate', 'translate-video-text', 'correct-visual-text', 'run',
+                            'review-video-text', 'sync-srt-to-json'):
+                invocation = [command, '--input', 'input.json']
+                if command == 'run':
+                    invocation += ['--target-language', 'en']
+                self.assertEqual(parser.parse_args(invocation).translation_threads, 3)
+                self.assertEqual(parser.parse_args([*invocation, flag, '2']).translation_threads, 2)
 
     def test_conditional_model_text(self):
         cleanup = TranslationCleanup({'fixed':[{'search':'bad','replace':'good'}]})
@@ -78,7 +95,8 @@ class ParallelTests(unittest.TestCase):
                              **({'language':'de'} if tagged else {})} for i in range(9)]
                 source.write_text(json.dumps({'schema_version':'1.0','language':'de','segments':segments}), encoding='utf-8')
                 args = build_parser().parse_args(['translate','--input',str(source),'--output',str(output),
-                         '--backend','codex','--backend-option','context=none','--target-language','en','--translation-threads','4','--batch-size','2'])
+                         '--backend','codex','--backend-option','context=none','--target-language','en',
+                         '--text-correction-translation-threads','4','--batch-size','2'])
                 with patch('video_audio_translator.backends.codex.executable_command', return_value=['codex']), \
                      patch.object(CodexBackend, '_translate', lambda self,texts: ['English '+text for text in texts]):
                     self.assertEqual(run_translation(args),0)

@@ -428,7 +428,7 @@ class FamilySelectionWindowTests(unittest.TestCase):
                 patch("tkinter.messagebox.askyesno") as ask, \
                 patch("video_audio_translator.visual_rejection.choose_rejection", return_value="reject") as warning:
             browser.reject()
-        warning.assert_called_once()
+        warning.assert_not_called()
         confirm.assert_not_called()
         ask.assert_not_called()
         self.assertFalse(self.owner.session.track("text-1")["enabled"])
@@ -453,12 +453,11 @@ class FamilySelectionWindowTests(unittest.TestCase):
                 patch("tkinter.messagebox.askyesno") as ask, \
                 patch("video_audio_translator.visual_rejection.choose_rejection", return_value="reject") as warning:
             self.owner.frame_action("reject")
-        warning.assert_called_once()
-        self.assertFalse(warning.call_args.kwargs["text_elements"])
+        warning.assert_not_called()
         confirm.assert_not_called()
         ask.assert_not_called()
         self.assertFalse(self.owner.session.track("text-1")["enabled"])
-        self.assertFalse(self.owner.session.track("text-2")["enabled"])
+        self.assertTrue(self.owner.session.track("text-2")["enabled"])
         self.owner._frame_browser.undo_button.invoke()
         self.assertEqual(self.owner.session.document, self.data)
 

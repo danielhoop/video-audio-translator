@@ -21,6 +21,15 @@ def shared_document():
 
 
 class RejectionImpactTests(unittest.TestCase):
+    def test_frame_rejection_includes_text_between_sample_timestamps(self):
+        from video_audio_translator.visual_rejection import frame_rejection_ids
+        data = family_document()
+        track = data["tracks"][0]
+        track.update(start=0.7, end=0.8, display_spans=[{"start": 0.7, "end": 0.8}])
+        frames = [{"name": name(1), "timestamp": 0.0}, {"name": name(2), "timestamp": 1.0}]
+        self.assertIn(track["id"], frame_rejection_ids(data, frames, [name(1)]))
+        self.assertNotIn(track["id"], frame_rejection_ids(data, frames, [name(2)]))
+
     def test_image_hide_parent_covers_family_only_and_undo_restores_all(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'visual.json'
@@ -111,7 +120,10 @@ class RejectionActionTests(unittest.TestCase):
         self.owner.update_final_text_preview = Mock()
         self.owner.status = Mock()
         self.owner.discard_allowed = Mock(return_value=True)
+        self.owner.ensure_save_worker = Mock()
         self.owner.tree = Mock()
+        self.owner.hide_similar = Mock()
+        self.owner.hide_similar.get.return_value = False
         self.owner.tree.selection.return_value = ["text-1"]
 
     def test_cancel_leaves_document_and_undo_untouched(self):
@@ -165,8 +177,26 @@ class RejectionActionTests(unittest.TestCase):
         browser.owner, browser.session = self.owner, self.session
         browser.tree, browser.window = Mock(), Mock()
         browser.tree.selection.return_value = [name(1)]
+        browser.hide_similar = self.owner.hide_similar
         browser._copy_busy = False
         return browser
+
+    def test_frame_rejection_respects_hidden_children_in_both_views(self):
+        for hidden in (False, True):
+            for view in ("browser", "main"):
+                with self.subTest(hidden=hidden, view=view):
+                    self.session.path.write_text(json.dumps(family_document()), encoding="utf-8")
+                    self.owner.session = self.session = ReviewSession(self.session.path)
+                    self.owner.hide_similar.get.return_value = hidden
+                    with patch.object(self.owner, "rejection_choice", return_value="reject") as choice:
+                        if view == "browser":
+                            self.browser().reject()
+                        else:
+                            self.owner.frame_action("reject")
+                    self.assertFalse(self.session.track("text-1")["enabled"])
+                    self.assertEqual(self.session.track("text-2")["enabled"], not hidden)
+                    self.assertEqual(list(choice.call_args.kwargs["frames"]),
+                                     [name(1), name(2)] if hidden else [name(1)])
 
     def test_frame_overview_reject_everywhere_disables_shared_element(self):
         with patch("video_audio_translator.visual_rejection.choose_rejection", return_value="reject") as popup:
@@ -261,8 +291,7 @@ class RejectionActionTests(unittest.TestCase):
         self.session.path.write_text(json.dumps(family_document()), encoding="utf-8")
         session = ReviewSession(self.session.path)
         self.owner.session = self.session = session
-        with patch("video_audio_translator.visual_rejection.choose_rejection", return_value="hide"):
-            self.browser().reject()
+        self.session.hide_in_frames(["text-1"], [name(1)])
         self.assertTrue(session.track("text-1")["enabled"])
         self.assertTrue(session.track("text-2")["enabled"])
         self.assertTrue(active_at(session.track("text-2"), 1.5))

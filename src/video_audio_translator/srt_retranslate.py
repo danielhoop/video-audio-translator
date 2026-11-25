@@ -33,7 +33,7 @@ def dependents(path, document):
     return found
 
 
-def refresh(before, after, translation, mapping, translate):
+def refresh(before, after, translation, mapping, translate, *, translate_many=None):
     """Group units sharing new source segments, translating each group only once."""
     old_source = {item['id']: item for item in before['segments']}
     new_source = {item['id']: item for item in after['segments']}
@@ -66,6 +66,8 @@ def refresh(before, after, translation, mapping, translate):
             groups.remove(previous)
         groups.append(group)
     result, target_map = [], {unit['id']: [] for unit in units}
+    requests = []
+    context = list(new_source.values())
     for group in sorted(groups, key=min):
         indices = sorted(group)
         originals = [units[index] for index in indices]
@@ -81,22 +83,25 @@ def refresh(before, after, translation, mapping, translate):
         if changed:
             position = order[ids[0]]
             following = order[ids[-1]] + 1
-            context = list(new_source.values())
-            value = translate(text, ' '.join(item['text'] for item in context[max(0, position-2):position]),
-                              ' '.join(item['text'] for item in context[following:following+2]))
-            unit.update(text=value['text'])
-            unit.pop('translation_model_text', None)
-            if value.get('translation_model_text') != value['text'] and 'translation_model_text' in value:
-                unit['translation_model_text'] = value['translation_model_text']
-            for field in ('synthesis_text', 'subtitle_cues', 'metrics', 'translation_outdated'):
-                unit.pop(field, None)
-            unit['words'] = []
+            request = (text, ' '.join(item['text'] for item in context[max(0, position-2):position]),
+                       ' '.join(item['text'] for item in context[following:following+2]))
+            requests.append((unit, request))
         unit.update(source_text=text, source_segment_ids=ids, start=source[0]['start'], end=source[-1]['end'])
         if unit['start'] != originals[0]['start'] or unit['end'] != originals[-1]['end']:
             unit.pop('subtitle_cues', None)
         result.append(unit)
         for original in originals:
             target_map[original['id']] = [unit['id']]
+    inputs = [request for _, request in requests]
+    values = translate_many(inputs) if translate_many else (translate(*request) for request in inputs)
+    for (unit, _), value in zip(requests, values, strict=True):
+        unit.update(text=value['text'])
+        unit.pop('translation_model_text', None)
+        if 'translation_model_text' in value and value['translation_model_text'] != value['text']:
+            unit['translation_model_text'] = value['translation_model_text']
+        for field in ('synthesis_text', 'subtitle_cues', 'metrics', 'translation_outdated'):
+            unit.pop(field, None)
+        unit['words'] = []
     updated = copy.deepcopy(translation)
     updated.update(segments=result, text=' '.join(item['text'] for item in result), original_transcription=copy.deepcopy(after))
     if result != translation['segments']:
@@ -108,6 +113,7 @@ def plan_retranslations(args, path, before, after, mapping):
     from .cli import build_parser
     from .dependencies import interactive
     from .output import confirm_overwrite, render_srt
+    from .parallel_translation import ordered_requests, validate_threads
     from .sentence_edits import SentenceEditPlan
     from .speech_review_translation import SentenceTranslator
 
@@ -140,15 +146,33 @@ def plan_retranslations(args, path, before, after, mapping):
             invocation = ['translate', '--input', str(parent), '--target-language', document['language']]
             defaults = build_parser(args.config_path, invocation=invocation).parse_args(invocation)
             defaults.config_path = args.config_path
+            defaults.translation_threads = getattr(args, 'translation_threads', defaults.translation_threads)
             if getattr(args, 'auto_install', None) is not None:
                 defaults.auto_install = args.auto_install
-            def translate(text, preceding, following):
+            def translate_with(worker, request):
+                text, preceding, following = request
                 print(f'{child.name}...', flush=True)
                 print(f'Retranslating changed passage: {json.dumps(text, ensure_ascii=False)}', flush=True)
-                return translator.translate(defaults, document, text, current['language'], document['language'],
+                return worker.translate(defaults, document, text, current['language'], document['language'],
                                             preceding, following, consent, lambda message: print(message, flush=True),
                                             threading.Event())
-            updated, target_map = refresh(previous, current, document, links, translate)
+            recorded = document.get('processing', {})
+            if isinstance(recorded.get('models'), list):
+                recorded = next((model for model in recorded['models']
+                                 if model.get('source_language') == current['language']
+                                 and model.get('target_language') == document['language']), {})
+            backend = recorded.get('backend', defaults.backend)
+            threads = validate_threads(defaults, backend)
+
+            def translate_many(requests):
+                if backend != 'codex' or threads == 1 or len(requests) <= 1:
+                    for request in requests:
+                        yield translate_with(translator, request)
+                    return
+                for _, value in ordered_requests(SentenceTranslator(), requests, threads, translate_with):
+                    yield value
+
+            updated, target_map = refresh(previous, current, document, links, None, translate_many=translate_many)
             updated['processing']['input_transcript'] = str(getattr(args, 'sync_output', parent)) if parent == path else str(parent)
             updated['processing'].setdefault('subtitle_retranslations', []).append({'source': str(parent)})
             states[child] = document, updated, target_map

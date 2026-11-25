@@ -7,12 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 class ReviewSaveQueue:
-    def __init__(self, session, assessor=None, config_path=None, auto_install=False):
+    def __init__(self, session, assessor=None, config_path=None, auto_install=False, translation_threads=1):
         self.path, self.backup_path = session.path, session.backup_path
         self.fingerprint = session.fingerprint
         self.assessor = assessor
         from .visual_review_translation import ReviewTranslations
-        self.translations = ReviewTranslations(config_path, auto_install)
+        self.translations = ReviewTranslations(config_path, auto_install, translation_threads)
         from .visual_manual import ManualOCR
         self.manual_ocr = ManualOCR(config_path, review_directory=session.review_directory,
                                     original_frames=session.original_frames)

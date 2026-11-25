@@ -25,6 +25,14 @@ COMMAND_TITLES = {
 
 
 COMMAND_HELP = {
+    'correct-visual-text': (
+        'Assess and correct source OCR in an existing visual JSON using a correction backend. '
+        'Choose documentary context in backend options, or explicitly set context=none. '
+        'Corrections appear in the editable source text; original OCR and timing are retained. '
+        'Likely junk is rejected without requesting review; corrected text is flagged for review. Existing translations are retained '
+        'with an outdated notice after source changes. Output can update Input after overwrite '
+        'approval or write a separate JSON. This runs correction only; it does not rerun OCR or translation.'
+    ),
     "dictionary": ("Manage translation dictionaries and cleanup rules, and prevent speech synthesis problems. Find Latin names and numbers in translated Russian/Ukrainian speech text, review pronunciation "
                               "and transliteration, and prepare the movie language config before synthesis. Its sentence "
                               "editor supports contextual checking; use review-translation for LLM quality findings and term approvals."),

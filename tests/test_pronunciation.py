@@ -1,3 +1,4 @@
+from video_audio_translator import cli as cli_module
 import copy
 import io
 import json
@@ -301,7 +302,7 @@ class PronunciationTests(unittest.TestCase):
                     return 0
                 return real_run(stage, parser)
 
-            with patch("video_audio_translator.cli.run", side_effect=run), \
+            with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch("video_audio_translator.cli.run", side_effect=run), \
                     patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                     patch("video_audio_translator.pipeline.ensure_dependencies") as dependencies:
                 run_pipeline(args, parser)
@@ -312,7 +313,7 @@ class PronunciationTests(unittest.TestCase):
             map_path.unlink()
             calls.clear()
             args.skip.append("prepare-speech")
-            with patch("video_audio_translator.cli.run", side_effect=run), \
+            with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch("video_audio_translator.cli.run", side_effect=run), \
                     patch("video_audio_translator.pipeline_state.PipelineState.record"), \
                     patch("video_audio_translator.pipeline.ensure_dependencies"):
                 run_pipeline(args, parser)
@@ -325,7 +326,7 @@ class PronunciationTests(unittest.TestCase):
             args.overwrite = False
             args.invocation.extend(["--overwrite", "false"])
             calls.clear()
-            with patch("video_audio_translator.cli.run", side_effect=run), \
+            with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch("video_audio_translator.cli.run", side_effect=run), \
                     patch("video_audio_translator.pipeline.ensure_dependencies") as dependencies:
                 run_pipeline(args, parser)
                 dependencies.assert_not_called()
@@ -341,7 +342,7 @@ class PronunciationTests(unittest.TestCase):
             config["defaults"]["synthesize"]["pronunciation-map"] = "configured-map.json"
             config_path = Path(directory) / "config.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("video_audio_translator.cli.run", return_value=0) as run:
+            with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch("video_audio_translator.cli.run", return_value=0) as run:
                 main(["synthesize", "--input", "input.json", "--global-config", str(config_path)])
                 self.assertEqual(run.call_args.args[0].pronunciation_map, Path('configured-map.json'))
                 main(["synthesize", "--input", "input.json", "--global-config", str(config_path),

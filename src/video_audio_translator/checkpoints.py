@@ -233,7 +233,8 @@ class TranslationCheckpoint(_CheckpointJournal):
                 self._load()
             except (ValueError, KeyError, TypeError, UnicodeError) as error:
                 raise ValueError(f"Cannot resume translation checkpoint {path}: {error}\n"
-                                 "Use --no-resume to start a new checkpoint, or choose another output path.") from error
+                                 "Use --no-resume to start a new checkpoint, choose another output path, "
+                                 f"or delete the checkpoint file {path} and restart the process.") from error
         else:
             self._create()
         self._start_buffering()
@@ -242,8 +243,6 @@ class TranslationCheckpoint(_CheckpointJournal):
         offset = len(self.segments)
         if not segments or offset + len(segments) > len(self.units):
             raise ValueError("Invalid translation checkpoint batch size.")
-        if len(segments) != min(self.signature["batch_size"], len(self.units) - offset):
-            raise ValueError("Checkpoint contains an incomplete translation batch.")
         for index, segment in enumerate(segments, offset):
             if not isinstance(segment, dict) or segment.get("id") != f"translation-{index + 1:06d}":
                 raise ValueError("Invalid translation checkpoint unit ID.")

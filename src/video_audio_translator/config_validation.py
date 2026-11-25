@@ -14,7 +14,7 @@ from .options import matches_type
 
 def validate_defaults(config: dict) -> None:
     from .cli import build_parser
-    from .cli_defaults import RUN_DEFAULT_SOURCES, command_parsers, default_value
+    from .cli_defaults import RUN_DEFAULT_SOURCES, TEXT_THREADS, command_parsers, default_value
 
     defaults = config.get("defaults", {})
     if not isinstance(defaults, dict):
@@ -26,6 +26,8 @@ def validate_defaults(config: dict) -> None:
         actions = {action.option_strings[0].lstrip("-"): action for action in children[command]._actions
                    if action.option_strings and action.dest != "help"}
         for key, raw in values.items():
+            if key == "translation-threads":
+                key = TEXT_THREADS
             if key not in actions:
                 raise ValueError(f"Unknown CLI default defaults.{command}.{key}.")
             if key == "global-config":
@@ -231,12 +233,12 @@ def run_config_validation(config_path: Path | None = None) -> int:
     if not isinstance(registry, dict):
         errors.append("backends must be an object.")
         registry = {}
-    unknown = set(registry) - {"transcribe", "translate", "synthesize", "ocr"}
+    unknown = set(registry) - {"transcribe", "translate", "synthesize", "ocr", "ocr-correction"}
     if unknown:
         errors.append(f"Unknown backend stage(s): {', '.join(sorted(unknown))}.")
     count, pairs = 0, 0
-    for task in ("transcribe", "translate", "synthesize", "ocr"):
-        if task == "ocr" and task not in registry:
+    for task in ("transcribe", "translate", "synthesize", "ocr", "ocr-correction"):
+        if task in ('ocr', 'ocr-correction') and task not in registry:
             continue  # Existing user configurations remain usable without visual translation.
         entries = registry.get(task)
         if not isinstance(entries, dict) or not entries:
@@ -252,6 +254,9 @@ def run_config_validation(config_path: Path | None = None) -> int:
     check("synthesis defaults", validate_routing, config)
     check("diarize", validate_diarization, config, config_path)
     check("defaults", validate_defaults, config)
+    from .visual_ocr_quality import rejection_settings, correction_settings
+    check('ocr-auto-reject', rejection_settings, config)
+    check('ocr-correction', correction_settings, config)
     from .translation_assessment import validate_config as validate_assessment
     check("translation-assessment", validate_assessment, config)
     from .config_mirror import validate_transliteration_maps

@@ -8,6 +8,67 @@ from .visual_review_settings import merge_detection_overlap
 from .visual_timeline import display_spans, stored_spans
 
 
+def suppress_unsampled_fragments(document):
+    """Never publish boundary-only pieces as independent OCR detections."""
+    if not any(track.get('merge_timing_source') for track in document['tracks']):
+        return document
+    from .visual_review import frame_index
+    times = sorted({frame['timestamp'] for frame in frame_index(document)})
+    if not times:
+        return document
+    updated = []
+    changed = False
+    for track in document['tracks']:
+        spans = display_spans(track)
+        explicit = track.get('reviewed') or track.get('manual_created') or any(
+            item.get('action') in ('accepted', 'show-in-frame') for item in track.get('review_history', []))
+        if (track.get('merge_timing_source') and track.get('enabled', True) and spans
+                and not explicit and not track.get('merged_from')
+                and not any((index := bisect_left(times, start)) < len(times) and times[index] < end
+                            for start, end in spans)):
+            track = dict(track, enabled=False, reviewed=True, done=True, review_status='rejected',
+                         auto_rejection_review=False, review_reasons=[],
+                         automatic_discard={'reason': 'unsampled-timing-fragment',
+                                            'source_id': track['merge_timing_source']})
+            track.pop('_translation_request', None)
+            changed = True
+        updated.append(track)
+    if not changed:
+        return document
+    result = dict(document, tracks=updated)
+    result.pop('frame_text_lengths', None)
+    return result
+
+
+def overlap_components(spans, boxes, setting):
+    """Connect tracks that can overlap in both time and position."""
+    parent = list(range(len(spans)))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    events = sorted((time, kind, index) for index, windows in enumerate(spans)
+                    for start, end in windows for time, kind in ((start, 1), (end, 0)))
+    active = set()
+    for _, kind, index in events:
+        if not kind:
+            active.discard(index)
+            continue
+        for other in active:
+            if root(index) == root(other):
+                continue
+            if any(rectangle_overlap_matches(left, right, setting) for left in boxes[index] for right in boxes[other]):
+                parent[root(index)] = root(other)
+        active.add(index)
+    components = {}
+    for index in range(len(spans)):
+        components.setdefault(root(index), []).append(index)
+    return components.values()
+
+
 def partition_merge_timing(document):
     """Keep original tracks as history and merge only co-visible fragments.
 
@@ -23,37 +84,15 @@ def partition_merge_timing(document):
     boxes = [list(dict.fromkeys([tuple(track["bbox"]), *[
         tuple(item["bbox"]) for item in track.get("observations", []) if item.get("bbox")
         and not track.get("reviewed") and not track.get("manual_created")]])) for track in tracks]
-    parent = list(range(len(tracks)))
-
-    def root(index):
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    setting = merge_detection_overlap(document)
-    events = sorted((time, kind, index) for index, windows in enumerate(spans)
-                    for start, end in windows for time, kind in ((start, 1), (end, 0)))
-    active = set()
-    for _, kind, index in events:
-        if not kind:
-            active.discard(index)
-            continue
-        for other in active:
-            if any(rectangle_overlap_matches(left, right, setting) for left in boxes[index] for right in boxes[other]):
-                parent[root(index)] = root(other)
-        active.add(index)
-    components = {}
-    for index in range(len(tracks)):
-        components.setdefault(root(index), []).append(index)
+    components = overlap_components(spans, boxes, merge_detection_overlap(document))
     boundaries = {}
-    for members in components.values():
+    for members in components:
         if len({spans[index] for index in members}) <= 1:
             continue
         times = sorted({time for index in members for span in spans[index] for time in span})
         boundaries.update((tracks[index]["id"], times) for index in members)
     if not boundaries:
-        return document
+        return suppress_unsampled_fragments(document)
 
     # Allocate in constant time per fragment while respecting legacy IDs.
     from .visual_ids import next_numbered_id
@@ -71,14 +110,23 @@ def partition_merge_timing(document):
         if len(pieces) <= 1:
             updated.append(original)
             continue
+        # Route each recorded sample to its half-open piece once. Long-lived
+        # tracks can have many observations as well as many short-lived neighbors.
+        starts = [start for start, _ in pieces]
+        observations = [[] for _ in pieces]
+        for observation in original.get("observations", []):
+            stamp = observation["timestamp"]
+            index = bisect_right(starts, stamp) - 1
+            if index >= 0 and stamp < pieces[index][1]:
+                observations[index].append(observation)
+        template = {key: value for key, value in original.items() if key != "observations"}
         fragments = []
-        for start, end in pieces:
-            track = copy.deepcopy(original)
+        for (start, end), samples in zip(pieces, observations):
+            track = copy.deepcopy(dict(template, observations=samples))
             track.update(id=f"t-{number:06d}", start=start, end=end,
                          display_spans=stored_spans([(start, end)]), merge_timing_source=original["id"])
             number += 1
             track.pop("merged_into", None)
-            track["observations"] = [item for item in track.get("observations", []) if start <= item["timestamp"] < end]
             if track["observations"]:
                 observation = track["observations"][0]
                 box = observation.get("bbox", original["bbox"])
@@ -105,4 +153,4 @@ def partition_merge_timing(document):
         updated.extend(fragments)
     result = dict(document, tracks=updated)
     result.pop("frame_text_lengths", None)
-    return result
+    return suppress_unsampled_fragments(result)

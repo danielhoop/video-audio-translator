@@ -220,6 +220,8 @@ class ReviewTests(unittest.TestCase):
         owner.refresh_list = Mock()
         owner.filter_var = Mock()
         owner.filter_var.get.return_value = "All"
+        owner.hide_similar = Mock()
+        owner.hide_similar.get.return_value = False
         owner.search = Mock()
         owner.search.get.return_value = ""
         owner.tree = Mock()

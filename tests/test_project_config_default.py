@@ -9,6 +9,23 @@ from video_audio_translator.backend_registry import read_config, resolve_project
 
 
 class ProjectConfigDefaultTests(unittest.TestCase):
+    def test_ocr_merge_worker_count_uses_local_default_over_global(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / 'project.json'
+            project.write_text('{"defaults":{"translate-video-text":{"ocr-merge-workers":2}}}')
+            global_path = Path(directory) / 'global.json'
+            global_path.write_text('{"defaults":{"translate-video-text":{"ocr-merge-workers":6}}}')
+
+            def inspect(invocation, selected_global):
+                parser = cli.build_parser(selected_global, invocation=invocation)
+                self.assertEqual(parser.parse_args(['translate-video-text']).ocr_merge_workers, 2)
+                self.assertEqual(parser.parse_args(['translate-video-text', '--ocr-merge-workers', '1']).ocr_merge_workers, 1)
+                return 0
+
+            with patch.object(cli, '_main_impl', side_effect=inspect):
+                self.assertEqual(cli.main(['run', '--global-config', str(global_path),
+                                           '--project-config', str(project)]), 0)
+
     def test_cli_loads_default_project_and_inherits_global(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

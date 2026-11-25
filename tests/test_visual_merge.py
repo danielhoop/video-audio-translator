@@ -116,7 +116,7 @@ class MergeTests(unittest.TestCase):
             self.assertNotIn('review_status', restored.track(identifier))
             self.assertFalse(restored.track('s1')['merge_hidden'])
 
-    def test_concatenation_uses_axis_with_less_overlap_independent_of_selection_order(self):
+    def test_manual_merge_reading_order_is_independent_of_selection_order(self):
         layouts = {
             'vertical': [[100, 10, 300, 30], [10, 35, 210, 55], [40, 60, 240, 80]],
             'horizontal': [[10, 100, 30, 300], [35, 10, 55, 210], [60, 40, 80, 240]],
@@ -147,6 +147,27 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(merged['tracks'][-1]['text'], 'example')
         checker.assert_called_once_with('de', 'example')
 
+    def test_row_overlap_boundary_and_member_chaining(self):
+        from video_audio_translator.visual_merge import merge_reading_order
+        left = {'id': 'left', 'bbox': [0, 150, 10, 250]}
+        right = {'id': 'right', 'bbox': [20, 100, 30, 200]}
+        self.assertEqual([t['id'] for t in merge_reading_order([right, left])], ['left', 'right'])
+        left['bbox'] = [0, 151, 10, 251]
+        self.assertEqual([t['id'] for t in merge_reading_order([left, right])], ['right', 'left'])
+        # A row can connect through successive members without a common overlap.
+        tracks = [{'id': 'a', 'bbox': [20, 100, 30, 200]},
+                  {'id': 'b', 'bbox': [10, 150, 20, 250]},
+                  {'id': 'c', 'bbox': [0, 200, 10, 300]}]
+        self.assertEqual([t['id'] for t in merge_reading_order(tracks)], ['c', 'b', 'a'])
+
+    def test_row_top_tolerance_preserves_five_percent_boundary(self):
+        from video_audio_translator.visual_merge import merge_reading_order
+        tracks = [{'id': 'right', 'bbox': [20, 100, 30, 102]},
+                  {'id': 'left', 'bbox': [0, 105, 10, 107]}]
+        self.assertEqual([t['id'] for t in merge_reading_order(tracks)], ['left', 'right'])
+        tracks[1]['bbox'] = [0, 105.1, 10, 107.1]
+        self.assertEqual([t['id'] for t in merge_reading_order(tracks)], ['right', 'left'])
+
     def test_equal_overlap_uses_top_to_bottom_then_left_to_right(self):
         from video_audio_translator.visual_merge import merge_reading_order
         tracks = [{'id': 'right', 'bbox': [20, 20, 60, 60]},
@@ -164,7 +185,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(len(reactivated['tracks']), 6)
         data = fixture()
         hidden = copy.deepcopy(data['tracks'][0])
-        hidden.update(id='m-00042', merged_from=['s1', 's2'], merge_hidden=True)
+        hidden.update(id='me-000042', merged_from=['s1', 's2'], merge_hidden=True)
         data['tracks'].append(hidden)
         _, _, third = merge_regions(data, ['t1', 't2'])
         self.assertEqual(third, 'me-000043')
@@ -353,19 +374,26 @@ class MergeTests(unittest.TestCase):
             session = ReviewSession(path)
             session.enable_background_saves()
             self.addCleanup(session.save_queue.shutdown)
-            with patch('video_audio_translator.visual_retranslation.translate_again', return_value=('Fresh target', {})) as translate:
+            # Isolate translation snapshots from the preceding merge-OCR stage.
+            # Keep the real ordered background save/translation worker running.
+            with patch('video_audio_translator.visual_manual.queue_merge_ocr') as queue_ocr, \
+                    patch('video_audio_translator.visual_retranslation.translate_again', return_value=('Fresh target', {})) as translate:
                 identifier = session.merge_selected(['s1', 's2'])
+                queue_ocr.assert_called_once()
                 merge_snapshot = session.document
+                merge_request = merge_snapshot['tracks'][-1]['_translation_request']
                 session.request_translation(identifier, 'Alpha Beta', 'de')
                 request_snapshot = session.document
                 session.split_element(identifier)
                 self.assertFalse(merge_snapshot['tracks'][-1]['merge_hidden'])
-                self.assertNotIn('_translation_request', merge_snapshot['tracks'][-1])
+                self.assertEqual(merge_snapshot['tracks'][-1]['_translation_request'], merge_request)
                 self.assertFalse(request_snapshot['tracks'][-1]['merge_hidden'])
                 self.assertTrue(request_snapshot['tracks'][-1].get('_translation_request'))
+                self.assertNotEqual(request_snapshot['tracks'][-1]['_translation_request'], merge_request)
                 session.save_queue.executor.shutdown(wait=True)
                 self.assertIsNone(session.save_queue.error)
-                self.assertEqual(translate.call_count, 3)  # Merge plus both untranslated restored originals.
+                # Automatic merge translation, explicit retranslation, and both restored originals.
+                self.assertEqual(translate.call_count, 4)
             reopened = ReviewSession(path)
             self.assertTrue(reopened.track(identifier)['merge_hidden'])
             self.assertFalse(reopened.track('s1')['merge_hidden'])
@@ -395,6 +423,7 @@ class MergeTests(unittest.TestCase):
             owner.update_merge_menu()
             self.assertEqual(owner.menu.entrycget(1, 'label'), 'Merge selected')
             owner.save_edits_before_navigation = Mock(return_value=True)
+            owner.selected_frame_name = Mock(return_value=None)
             owner.ensure_save_worker, owner.refresh_list = Mock(), Mock()
             owner.status = tk.StringVar()
             owner.filter_var = tk.StringVar(value='All')

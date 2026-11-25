@@ -50,6 +50,9 @@ def matches_translation_filter(document, track, mode):
 
 
 def needs_review(track):
+    if (track.get('auto_rejection_review') and not track.get('reviewed') and not track.get('done')
+            and not track.get('merge_hidden') and not track.get('copy_backup')):
+        return True
     return bool(not track.get("merge_hidden") and track.get("enabled", True) and not track.get("done", False) and
                 not track.get("reviewed", False) and
                 (set(track.get("review_reasons", [])) - INFORMATIONAL_REASONS or track.get("unclear")))
@@ -591,9 +594,9 @@ class ReviewSession:
         working, previous = prepare_unlink_parent_text(self.document, frame_names)
         return self.commit_frame_transfer(working, previous, propagate=False)
 
-    def enable_background_saves(self, assessor=None, config_path=None, auto_install=False):
+    def enable_background_saves(self, assessor=None, config_path=None, auto_install=False, translation_threads=1):
         from .visual_review_save import ReviewSaveQueue
-        self.save_queue = ReviewSaveQueue(self, assessor, config_path, auto_install)
+        self.save_queue = ReviewSaveQueue(self, assessor, config_path, auto_install, translation_threads)
 
     def merge_dictionary_results(self, saved):
         """Merge evidence without reverting edits queued after this snapshot."""
@@ -1083,7 +1086,7 @@ class ReviewSession:
             raise
         self.undo_stack.append([(identifier, previous), *propagated])
 
-    def decide_many(self, identifiers, action, field="text", edits=None, auto_translate=False):
+    def decide_many(self, identifiers, action, field="text", edits=None, auto_translate=False, propagate=True):
         identifiers = list(dict.fromkeys(identifiers))
         if not identifiers:
             return
@@ -1096,7 +1099,7 @@ class ReviewSession:
                 self._apply_decision(identifier, action, text, field, language)
                 if auto_translate and action == "accepted" and field == "text":
                     self._request_translation(self.track(identifier))
-            propagated = self.propagate_parent_edits(identifiers)
+            propagated = self.propagate_parent_edits(identifiers) if propagate else []
             # A frame rejection may explicitly include both a parent and its
             # children. Undo must retain their state before the whole batch.
             original_ids = set(identifiers)
@@ -1141,6 +1144,7 @@ class ReviewSession:
                     track.pop("translation_outdated", None)
                     track.pop("translation_dictionary_review", None)
             if not preserve_decision:
+                track.pop('auto_rejection_review', None)
                 track["enabled"] = action != "rejected"
                 track["reviewed"] = True
                 track["review_status"] = action
@@ -1258,7 +1262,7 @@ _review_window_position = None
 
 class ReviewWindow:
     def __init__(self, root, path=None, review_directory=None, field=None, config_path=None, auto_install=False,
-                 dictionary_check=False, async_saves=False, async_loading=False):
+                 dictionary_check=False, async_saves=False, async_loading=False, translation_threads=1):
         import tkinter as tk
         from tkinter import ttk
 
@@ -1268,6 +1272,7 @@ class ReviewWindow:
         self._review_backup_paths = set()
         self._frame_browser = None
         self.config_path,self.auto_install = config_path,auto_install is True
+        self.translation_threads = translation_threads
         from .backend_registry import read_config
         self.review_config = read_config(config_path)
         self.dictionary_check = dictionary_check
@@ -1836,7 +1841,8 @@ class ReviewWindow:
         session.save_queue.shutdown(wait=False)
         session.path, session.fingerprint = path, None
         session.backup_path = path.with_name(path.stem + ".review-backup.json")
-        session.enable_background_saves(assessor, self.config_path, self.auto_install)
+        session.enable_background_saves(assessor, self.config_path, self.auto_install,
+                                        getattr(self, "translation_threads", 1))
         self._review_backup_paths.add(session.backup_path)
         self.path_label.configure(text=str(path))
         self._save_message = ""
@@ -2212,7 +2218,8 @@ class ReviewWindow:
 
     def ensure_save_worker(self):
         if self.session.save_queue is None:
-            self.session.enable_background_saves(config_path=self.config_path, auto_install=self.auto_install)
+            self.session.enable_background_saves(config_path=self.config_path, auto_install=self.auto_install,
+                                                 translation_threads=getattr(self, "translation_threads", 1))
         self.async_saves = True
         if self._save_poll is None:
             self._save_poll = self.root.after(50, self.poll_saves)
@@ -2241,8 +2248,10 @@ class ReviewWindow:
             identifier = self.identifier
             self._translation_model_request = (self.session, identifier, source.strip(), language)
             self._translation_editor_request = self.translation_editor.get("1.0", "end-1c")
+            threads = getattr(self, "translation_threads", 1)
             self._retranslation_future = self._retranslation_executor.submit(
-                translate_again, document, source, language, self.config_path, self.auto_install)
+                translate_again, document, source, language, self.config_path, self.auto_install,
+                **({"threads": threads} if threads != 1 else {}))
             self._translation_busy = True
             self.update_activity()
             self.update_references()
@@ -2741,13 +2750,14 @@ class ReviewWindow:
         elif action == "show":
             self.set_frame_filter(name)
         elif action == "reject":
-            rejection_frames = frames_with_parent_children(self.session.document, names)
-            track_ids = list(dict.fromkeys(track_id for name in rejection_frames
-                                           for track_id in available[name]["track_ids"]))
+            from .visual_rejection import frame_rejection_ids
+            rejection_frames = (frames_with_parent_children(self.session.document, names)
+                                if self.hide_similar.get() else names)
+            track_ids = frame_rejection_ids(self.session.document, list(available.values()), rejection_frames)
             try:
-                if self.rejection_choice(track_ids, frames=names) != "reject":
+                if self.rejection_choice(track_ids, frames=rejection_frames) != "reject":
                     return
-                self.session.decide_many(track_ids,"rejected","text")
+                self.session.decide_many(track_ids,"rejected","text", propagate=False)
                 self.refresh_list(force=True)
             except Exception as error:
                 messagebox.showerror("Could not save review",str(error),parent=self.root)
@@ -2773,8 +2783,13 @@ class ReviewWindow:
         from tkinter import messagebox
         if not self.session or not self.tree.selection():
             return
+        def needs_decision(track):
+            if action == 'accepted':
+                return not (track.get('enabled', True) and track.get('reviewed')
+                            and track.get('review_status') == 'accepted')
+            return track.get('enabled', True) or (track.get('auto_rejection_review') and not track.get('reviewed'))
         identifiers = [identifier for identifier in self.tree.selection()
-                       if self.session.track(identifier).get("enabled", True) == (action == "rejected")]
+                       if needs_decision(self.session.track(identifier))]
         if not identifiers:
             return
         field = "text"
@@ -2805,7 +2820,7 @@ class ReviewWindow:
             scope = getattr(self, "selected_frames_filter", None)
             frames = scope if scope else [self.selected_frame_name(identifier) for identifier in identifiers]
         frames = set(frames) - {None}
-        affected = affected_frames(self.session.document, identifiers, frames)
+        affected = affected_frames(self.session.document, identifiers, frames, propagate=not frame_action)
         if not affected:
             return "reject"
         action = choose_rejection(parent or self.root,
@@ -2905,7 +2920,8 @@ class ReviewWindow:
                 from .backend_registry import read_config
                 assessor = DictionaryReview(read_config(self.config_path), config_path=self.config_path,
                                             auto_install=self._dictionary_auto_install)
-            candidate.enable_background_saves(assessor, self.config_path, self.auto_install)
+            candidate.enable_background_saves(assessor, self.config_path, self.auto_install,
+                                              getattr(self, "translation_threads", 1))
         if self._frame_browser is not None:
             if self._frame_browser.window.winfo_exists():
                 self._frame_browser.window.destroy()
@@ -3700,6 +3716,11 @@ class ReviewWindow:
                 explanation = f"OCR text did not match {discarded.get('pattern')!r}. "
             elif reason == "contained-ocr-region":
                 explanation = "OCR region was mostly contained within a larger region. "
+            elif reason == 'ocr-low-confidence-and-coverage':
+                explanation = (f"OCR confidence {discarded.get('ocr_confidence_percent', 0):.1f}% and "
+                               f"dictionary coverage {discarded.get('dictionary_coverage_percent', 0):.1f}%. ")
+            elif reason == 'ocr-correction-junk':
+                explanation = 'The correction backend classified this text as likely OCR junk. '
             elif reason == "below-minimum-length" and all(
                     key in discarded for key in ("character_count", "minimum_characters")):
                 explanation = f"OCR length {discarded['character_count']} < {discarded['minimum_characters']}. "
@@ -5299,19 +5320,20 @@ class FrameReviewWindow:
     def reject(self):
         from tkinter import messagebox
         from .visual_transfer import frames_for_transfer
+        from .visual_rejection import frame_rejection_ids
         selected = self.tree.selection()
         if not selected or self._copy_busy:
             return
-        rejection_frames = frames_with_parent_children(self.session.document, selected)
+        rejection_frames = (frames_with_parent_children(self.session.document, selected)
+                            if self.hide_similar.get() else selected)
         available = {frame["name"]: frame for frame in frames_for_transfer(self.session.document)}
-        identifiers = list(dict.fromkeys(identifier for name in rejection_frames
-                                         for identifier in available.get(name, {}).get("track_ids", [])))
+        identifiers = frame_rejection_ids(self.session.document, list(available.values()), rejection_frames)
         if not identifiers or not self.owner.discard_allowed():
             return
         try:
-            if self.owner.rejection_choice(identifiers, frames=selected, parent=self.window) != "reject":
+            if self.owner.rejection_choice(identifiers, frames=rejection_frames, parent=self.window) != "reject":
                 return
-            self.session.decide_many(identifiers, "rejected", "text")
+            self.session.decide_many(identifiers, "rejected", "text", propagate=False)
         except Exception as error:
             messagebox.showerror("Could not save review", str(error), parent=self.window)
             return
@@ -5330,7 +5352,8 @@ def run_visual_review(args):
     try:
         window = ReviewWindow(root, args.input, args.review_directory, args.field,
                               config_path=getattr(args,"config_path",None),auto_install=args.auto_install,
-                              dictionary_check=getattr(args, "dictionary_check", True), async_saves=True, async_loading=True)
+                              dictionary_check=getattr(args, "dictionary_check", True), async_saves=True, async_loading=True,
+                              translation_threads=getattr(args, "translation_threads", 1))
         root.mainloop()
     finally:
         if window is not None:

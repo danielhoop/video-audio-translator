@@ -4,8 +4,9 @@ from datetime import datetime, timezone
 
 
 class ReviewTranslations:
-    def __init__(self, config_path=None, auto_install=False):
+    def __init__(self, config_path=None, auto_install=False, translation_threads=1):
         self.config_path, self.auto_install = config_path, auto_install
+        self.translation_threads = translation_threads
         self.completed = {}
         self.reported = set()
         self.backends = {}
@@ -31,7 +32,9 @@ class ReviewTranslations:
                         report("Preparing the recorded translation backend…")
                     translated, provenance = translate_again(document, track["text"], language,
                                                               self.config_path, self.auto_install, progress=report,
-                                                              backend_cache=self.backends)
+                                                              backend_cache=self.backends,
+                                                              **({"threads": self.translation_threads}
+                                                                 if self.translation_threads != 1 else {}))
                     self.completed[key] = (translated, provenance, None, datetime.now(timezone.utc).isoformat())
                 except BaseException as error:
                     self.completed[key] = (None, None, str(error), datetime.now(timezone.utc).isoformat())

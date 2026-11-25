@@ -1,25 +1,59 @@
-"""Independent contiguous Codex blocks with per-block recovery journals."""
+"""Concurrent text requests and translation block recovery."""
 import copy
 import hashlib
 import json
 import re
 import sys
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from threading import Lock
 
 from .checkpoints import TranslationCheckpoint
 from .progress import format_progress
+from .translation_batching import translation_batches
 
 
-def validate_threads(args, backend):
+def validate_threads(args, backend=None):
     count = getattr(args, 'translation_threads', 1)
     if type(count) is not int or count < 1:
-        raise ValueError('--translation-threads must be a positive integer.')
-    if count > 1 and backend != 'codex':
-        raise ValueError('--translation-threads > 1 currently requires the codex translation backend.')
-    return count
+        raise ValueError('--text-correction-translation-threads must be a positive integer.')
+    return 1 if backend == 'marian' else count
+
+
+def ordered_requests(backend, requests, threads, call):
+    """Run independent batches with bounded concurrency and yield in input order."""
+    if threads == 1:
+        for request in requests:
+            yield request, call(backend, request)
+        return
+    from itertools import islice
+
+    requests = iter(requests)
+    initial = list(islice(requests, threads))
+    if len(initial) <= 1:
+        for request in initial:
+            yield request, call(backend, request)
+        return
+    with ThreadPoolExecutor(max_workers=len(initial), thread_name_prefix='text-request') as pool:
+        def submit(engine, request):
+            return engine, request, pool.submit(copy_context().run, call, engine, request)
+
+        pending = deque(submit(copy.copy(backend), request) for request in initial)
+        while pending:
+            engine, request, future = pending.popleft()
+            try:
+                values = future.result()
+            except BaseException:
+                for _, _, other in pending:
+                    other.cancel()
+                raise
+            yield request, values
+            following = next(requests, None)
+            if following is not None:
+                pending.append(submit(engine, following))
 
 
 def translate_blocks(backend, units, *, threads, batch_size, checkpoint_path, signature, resume, start=0, visual=False, progress_label="Translation", progress_started=None):
@@ -74,16 +108,27 @@ def translate_blocks(backend, units, *, threads, batch_size, checkpoint_path, si
         engine.contexts = []
         engine.previous_text = ''
         try:
-            for local in range(len(checkpoint.segments), len(local_units), batch_size):
-                batch = local_units[local:local+batch_size]
+            for local, batch in translation_batches(local_units, len(checkpoint.segments), batch_size,
+                                                    getattr(backend, 'name', ''), lambda item: item['source_text'],
+                                                    context=not visual):
                 absolute = left + local
+                def save_prefix(values):
+                    start = len(checkpoint.segments) - local
+                    checkpoint.add_batch([{'id': f'translation-{local + start + i + 1:06d}', **batch[start + i],
+                                           'text': value, 'words': []} for i, value in enumerate(values)])
+                    checkpoint.flush(force=True)
+                if getattr(engine, 'name', '') == 'codex':
+                    engine.prefix_callback = save_prefix
                 engine.set_translation_contexts([{'source_block_text': item['source_text']} if visual else
                     {'before': units[absolute-1]['source_text'] if absolute else ''} for item in batch])
                 values = engine.translate_batch([item['source_text'] for item in batch])
                 if len(values) != len(batch) or any(not isinstance(v, str) or not v.strip() for v in values):
                     raise ValueError('Translation backend returned invalid block results.')
-                checkpoint.add_batch([{'id': f'translation-{local+i+1:06d}', **item,
-                                       'text': value, 'words': []} for i,(item,value) in enumerate(zip(batch,values))])
+                already_saved = len(checkpoint.segments) - local
+                if already_saved < len(batch):
+                    checkpoint.add_batch([{'id': f'translation-{local+i+1:06d}', **item,
+                                           'text': value, 'words': []} for i,(item,value) in enumerate(zip(batch,values))
+                                          if i >= already_saved])
                 checkpoint.preserve_pending()  # Preserve all workers, including later blocks.
                 with lock:
                     completed += len(batch)

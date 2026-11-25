@@ -46,6 +46,14 @@
     }
   },
   "defaults": {
+    "correct-visual-text": {
+      "input": null,
+      "output": null,
+      "backend": null,
+      "backend-option": [],
+      "resume": true,
+      "overwrite": null
+    },
     "review-translation": {
       "input": null,
       "language-config": null,
@@ -167,7 +175,7 @@
       "target-language": null,
       "device": "cuda",
       "batch-size": 4,
-      "translation-threads": 1,
+      "text-correction-translation-threads": 1,
       "resume": true,
       "backend-option": [],
       "list-backend-options": false,
@@ -295,6 +303,11 @@
       "output": null,
       "merge-existing": null,
       "ocr-auto-merge": true,
+      "ocr-merge-workers": 4,
+      "ocr-auto-reject": true,
+      "ocr-auto-correct": true,
+      "ocr-correction-backend": null,
+      "ocr-correction-backend-option": [],
       "harmonize-text": true,
       "text-position-percent": null,
       "text-difference-percent": null,
@@ -344,7 +357,6 @@
       "translation-backend-option": [],
       "translation-device": "cuda",
       "batch-size": 4,
-      "translation-threads": 1,
       "translate-rejected": false,
       "font": null,
       "glossary": null,
@@ -390,6 +402,57 @@
   },
   "visual-review": {},
   "backends": {
+    "ocr-correction": {
+      "codex": {
+        "adapter": "video_audio_translator.backends.codex_correction:CodexCorrectionBackend",
+        "runtime": "adapter",
+        "dependencies": {},
+        "runtime_distributions": [],
+        "parameter_mappings": {},
+        "model": {},
+        "options": {
+          "model": {
+            "target": "correct",
+            "type": "str",
+            "default": "gpt-6-luna"
+          },
+          "effort": {
+            "target": "correct",
+            "type": "str",
+            "default": "low",
+            "choices": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          "executable": {
+            "target": "correct",
+            "type": "str",
+            "default": "codex"
+          },
+          "context": {
+            "target": "correct",
+            "type": "str",
+            "default": null
+          },
+          "max_input_tokens": {
+            "target": "correct",
+            "type": "int",
+            "default": 4096,
+            "minimum": 1
+          },
+          "timeout": {
+            "target": "correct",
+            "type": "int",
+            "default": 600,
+            "minimum": 1
+          }
+        }
+      }
+    },
     "transcribe": {
       "faster-whisper": {
         "adapter": "video_audio_translator.backends.faster_whisper:FasterWhisperBackend",
@@ -1544,5 +1607,14 @@
   },
   "ocr": {
     "backend": "rapidocr"
+  },
+  "ocr-correction": {
+    "backend": "codex",
+    "batch_size": 4
+  },
+  "ocr-auto-reject": {
+    "ocr_confidence_percent": 80,
+    "dictionary_reject_percent": 10,
+    "dictionary_review_percent": 20
   }
 }

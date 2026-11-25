@@ -1,3 +1,4 @@
+from video_audio_translator import cli as cli_module
 import copy
 import io
 import json
@@ -462,7 +463,7 @@ class PipelineWarningSummaryTests(unittest.TestCase):
                 print('Synth engine output', file=sys.stderr)
                 return 0
             errors = io.StringIO()
-            with patch('video_audio_translator.cli.run', side_effect=run), \
+            with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch('video_audio_translator.cli.run', side_effect=run), \
                     patch('video_audio_translator.pipeline_state.PipelineState.record'), \
                     patch('video_audio_translator.pipeline.ensure_dependencies'), \
                     redirect_stdout(io.StringIO()), redirect_stderr(errors):

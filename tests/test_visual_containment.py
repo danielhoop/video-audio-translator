@@ -16,6 +16,9 @@ class ContainmentTests(unittest.TestCase):
             track['enabled'] = True
             track['reviewed'] = False
         document['tracks'] = [big, small]
+        # Both sides of the overlap boundary have a recorded sample. A tail
+        # without a sample is intentionally discarded during timing partitioning.
+        document['frame_ocr'] = {'frames': [{'id': f'sample-{t+1:06d}', 'timestamp': t} for t in (0, 1)]}
         result = exclude_contained_regions(document)
         fragments = [t for t in result['tracks'] if t.get('merge_timing_source') == small['id']]
         self.assertTrue(any(not t['enabled'] and t['start'] == 0 for t in fragments))

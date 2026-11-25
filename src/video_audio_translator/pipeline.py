@@ -9,9 +9,51 @@ from .dependencies import ensure_dependencies
 from .models import model_config, normalize_language
 from .output import check_outputs, default_transcription_output, output_paths
 from .progress import format_progress
+from .stage_worker import run_stage_in_worker
 
 
 STAGES = ("validate-config", "transcribe", "translate", "dictionary", "prepare-speech", "synthesize", "translate-video-text", "mux")
+
+
+def confirm_missing_recorded_outputs(state, enabled, source, target):
+    """Ask before regenerating outputs that a relevant completed stage recorded."""
+    approved = set()
+    stage_names = {"transcribe": "transcribe", "translate": "translate", "synthesize": "synthesize",
+                   "ocr": "translate-video-text", "visual-translate": "translate-video-text",
+                   "visual-render": "translate-video-text", "mux": "mux"}
+    for key, record in state.data["artifacts"].items():
+        kind, _, language = key.partition(":")
+        stage = stage_names.get(kind)
+        if stage not in enabled or not isinstance(record, dict):
+            continue
+        if kind == "transcribe" and source != "auto" and language != source:
+            continue
+        if kind in {"translate", "synthesize", "visual-translate", "visual-render", "mux"} and language != target:
+            continue
+        outputs = record.get("outputs")
+        if not isinstance(outputs, dict):
+            continue
+        missing = [entry["path"] for entry in outputs.values()
+                   if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                   and not Path(entry["path"]).is_file()]
+        if not missing:
+            continue
+        message = (f"\nPipeline state records completed step {key}, but expected files are missing:\n\n"
+                   + "\n".join(missing) + f"\n\nIf you renamed or moved files, manually update {state.path} "
+                   "and restart the pipeline.")
+        print(message, file=sys.stderr, flush=True)
+        if not sys.stdin.isatty():
+            print(f"Noninteractive run: step {stage} will be run again if needed.", file=sys.stderr, flush=True)
+            continue
+        try:
+            answer = input(f"\nRun {stage} again? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            raise ValueError("Pipeline cancelled because recorded output files are missing.")
+        state.remove(key, pending_rerun=True)
+        approved.add(kind)
+    return approved
 
 
 def require_artifact(path: Path, skipped: str, consumer: str, option: str) -> None:
@@ -57,13 +99,14 @@ def reusable_transcript(path: Path, media: Path, args, source: str) -> bool:
 
 
 def reusable_ocr(path: Path, media: Path, args, visual) -> bool:
-    from .video_translation import load_visual
+    from .video_translation import load_visual, matches_visual_range_request
     if visual.source_language == "auto" or not path.is_file():
         return False
     try:
         document = load_visual(path, media, visual.source_language)
         return (document.get("stage") == "ocr"
-                and matching_source_range(args, document.get("source") or {})
+                and (matches_visual_range_request(args, document["source"])
+                     or matching_source_range(args, document["source"]))
                 and (visual.secondary_source_language is None or
                      visual.secondary_source_language == document.get("secondary_source_language")))
     except (OSError, ValueError, TypeError, KeyError):
@@ -177,6 +220,9 @@ def run_pipeline(args, parser) -> int:
     input_path = args.input.expanduser().resolve()
     from .pipeline_state import PipelineState, state_path
     state = PipelineState(state_path(input_path))
+    if state.path.is_file():
+        print(f"Reading pipeline state from {state.path}.", file=sys.stderr, flush=True)
+    missing_approved = confirm_missing_recorded_outputs(state, enabled, source, target)
 
     def state_settings(stage):
         import json
@@ -191,15 +237,31 @@ def run_pipeline(args, parser) -> int:
             "mux": ("target_language", "audio_stream", "white_noise", "range_from", "range_to", "sequence_length"),
         }[stage]
         values = {name: getattr(args, name, None) for name in names}
+        configuration = read_config(args.config_path)
+        from .cli_defaults import TEXT_THREADS
+        defaults = configuration.get("defaults", {})
+        for command, command_defaults in defaults.items():
+            if isinstance(command_defaults, dict):
+                command_defaults.pop(TEXT_THREADS, None)
+                if command in ("translate", "translate-video-text"):
+                    # Keep the pre-rename default in artifact hashes for existing runs.
+                    command_defaults["translation-threads"] = 1
+                else:
+                    command_defaults.pop("translation-threads", None)
+        visual_defaults = configuration.get("defaults", {}).get("translate-video-text", {})
+        if isinstance(visual_defaults, dict):
+            visual_defaults.pop("ocr-merge-workers", None)  # Scheduling does not change artifacts.
         values["configuration_sha256"] = hashlib.sha256(json.dumps(
-            read_config(args.config_path), sort_keys=True, default=str, allow_nan=False).encode("utf-8")).hexdigest()
+            configuration, sort_keys=True, default=str, allow_nan=False).encode("utf-8")).hexdigest()
         if stage.startswith("visual-") or stage == "ocr":
             prefixes = {"ocr": ("ocr_", "merge_", "harmonize_", "text_harmonization", "text_gap_fill", "family_", "similar_frame", "lookahead", "minimum_frames", "position_threshold", "count_threshold", "glossary"),
                         "visual-translate": ("translation_", "target_language", "secondary_source_language", "translate_rejected"),
                         "visual-render": ("render_", "text_motion", "text_background", "hide_text", "font", "target_language")}[stage]
             values["visual_options"] = {key: value for key, value in vars(visual).items()
-                if key.startswith(prefixes)
+                if key.startswith(prefixes) and key != "ocr_merge_workers"
                 and isinstance(value, (str, int, float, bool, type(None), Path, list, dict))}
+            if stage == "visual-translate" and "translation_threads" in values["visual_options"]:
+                values["visual_options"]["translation_threads"] = 1
         return json.loads(json.dumps(values, default=str, allow_nan=False))
 
     def reusable_record(key, inputs, outputs, settings):
@@ -230,8 +292,13 @@ def run_pipeline(args, parser) -> int:
             if not visual.translation_backend_option:
                 visual.translation_backend_option = list(args.translation_backend_option)
         visual.translate_rejected = args.translate_rejected
+        for key in ('ocr_auto_reject', 'ocr_auto_correct', 'ocr_correction_backend', 'ocr_correction_backend_option'):
+            if run_override(key.replace('_', '-')):
+                setattr(visual, key, getattr(args, key))
         if run_override("render-text-motion"):
             visual.render_text_motion = args.render_text_motion
+        if run_override("resume"):
+            visual.resume = args.resume
         if getattr(args, "text_motion_distance_percent", None) is not None:
             visual.text_motion_distance_percent = args.text_motion_distance_percent
         if getattr(args, "text_motion_max_position_percent", None) is not None:
@@ -256,6 +323,54 @@ def run_pipeline(args, parser) -> int:
                                or (args.output is None and (bool(enabled & {"synthesize", "prepare-speech"})
                                    or ("mux" in enabled and args.speech_output is None))))
     reused_transcript = False
+    if "transcribe" in enabled:
+        record = state.data["artifacts"].get(f"transcribe:{source}")
+        if record is None and source == "auto":
+            keys = [key for key in state.data["artifacts"] if key.startswith("transcribe:")]
+            if keys:
+                print(f"No transcription state is recorded for auto; recorded transcription stages: {', '.join(keys)}.",
+                      file=sys.stderr, flush=True)
+        if isinstance(record, dict):
+            try:
+                recorded_path = Path(record["outputs"]["json"]["path"])
+                if recorded_path.is_file() and recorded_path.with_suffix('.srt').is_file():
+                    reasons = state.differences(f"transcribe:{source}", {"media": input_path},
+                        {"json": recorded_path, "srt": recorded_path.with_suffix('.srt')}, state_settings("transcribe"))
+                    if transcription.overwrite is True:
+                        reasons.append("overwrite is enabled for transcription.")
+                    if args.transcription_output is not None and transcript_path != recorded_path.resolve():
+                        reasons.append(f"the requested transcription output is {transcript_path}, not {recorded_path}.")
+                    if not reusable_transcript(recorded_path, input_path, args, source):
+                        reasons.append("the transcript metadata does not match the requested media, language, audio stream or time range.")
+                    if reasons:
+                        print("Transcription files exist, but\n" + "\n".join(f"* {reason}" for reason in reasons),
+                              file=sys.stderr, flush=True)
+            except (KeyError, TypeError, ValueError):
+                pass
+    if ("translate" in missing_approved or f"translate:{target}" in state.data.get("pending_reruns", [])) and "transcribe" in enabled:
+        from .pipeline_state import file_record
+        candidates = []
+        for key, record in state.data["artifacts"].items():
+            kind, _, language = key.partition(":")
+            if kind != "transcribe" or (source != "auto" and language != source) or not isinstance(record, dict):
+                continue
+            try:
+                recorded = record["outputs"]
+                candidate = Path(recorded["json"]["path"])
+                if (args.transcription_output is not None and candidate.resolve() != transcript_path):
+                    continue
+                if (record["inputs"]["media"] == file_record(input_path)
+                        and recorded == {"json": file_record(candidate), "srt": file_record(candidate.with_suffix('.srt'))}
+                        and reusable_transcript(candidate, input_path, args, source)):
+                    candidates.append(candidate)
+            except (KeyError, TypeError, OSError, ValueError):
+                continue
+        if len(candidates) == 1:
+            transcript_path = candidates[0]
+            enabled.remove("transcribe")
+            reused_transcript = True
+            print(f"Skipping transcription: using verified recorded transcript {transcript_path}.",
+                  file=sys.stderr, flush=True)
     if "transcribe" in enabled and transcription.overwrite is not True:
         if args.transcription_output is not None:
             reusable = [transcript_path] if reusable_transcript(transcript_path, input_path, args, source) else []
@@ -564,15 +679,71 @@ def run_pipeline(args, parser) -> int:
         visual_paths = visual_output_paths(visual, input_path)
         visual_requested_overwrite = visual.overwrite
 
+        def checkpoint_settings():
+            settings = state_settings("ocr")
+            settings["secondary_source_language"] = visual.secondary_source_language
+            settings["inherited_correction_context"] = [
+                value for value in visual.translation_backend_option
+                if value.partition("=")[0].strip() == "context"
+            ]
+            return settings
+
+        def checkpoint_inputs():
+            inputs = {"media": input_path}
+            if visual.glossary:
+                inputs["glossary"] = visual.glossary
+            return inputs
+
+        def visual_checkpoint(path):
+            state.record(f"ocr-checkpoint:{visual.source_language}", checkpoint_inputs(),
+                         {"json": path}, checkpoint_settings())
+
         def visual_complete(part, paths):
             if part == "ocr":
                 state.record(f"ocr:{visual.source_language}", {"media": input_path}, {"json": paths[0]}, state_settings("ocr"))
+                state.remove(f"ocr-checkpoint:{visual.source_language}")
             elif part == "translate":
                 state.record(f"visual-translate:{target}", {"ocr": paths[0]}, {"json": paths[1]}, state_settings("visual-translate"))
             elif part == "render":
                 state.record(f"visual-render:{target}", {"video": input_path, "translation": paths[1]},
                              {"video": paths[2], "report": paths[2].with_suffix(".render.json")}, state_settings("visual-render"))
         visual.pipeline_artifact_complete = visual_complete
+        visual.pipeline_ocr_checkpoint = visual_checkpoint
+
+        def find_ocr_checkpoint():
+            from .checkpoints import file_identity
+            from .video_translation import load_visual, matches_visual_range_request
+            from .visual_ocr_quality import matches_legacy_correction_checkpoint
+
+            path = visual_paths[0]
+            visual._ocr_quality_resume = None
+            if ("ocr" in visual.skip or visual.source_language == "auto"
+                    or visual_requested_overwrite is True or not visual.resume or not path.is_file()):
+                return
+            completed_key = f"ocr:{visual.source_language}"
+            checkpoint_key = f"ocr-checkpoint:{visual.source_language}"
+            try:
+                identity = file_identity(path)
+                if state.has(checkpoint_key):
+                    matches = state.matches(checkpoint_key, checkpoint_inputs(),
+                                            {"json": path}, checkpoint_settings())
+                elif state.has(completed_key) or completed_key in state.data.get("pending_reruns", []):
+                    return
+                elif (not visual.glossary and getattr(visual, "ocr_auto_correct", True)
+                      and path.with_suffix(".correction-cache.jsonl").is_file()):
+                    document = load_visual(path, input_path, visual.source_language)
+                    matches = (
+                        document["stage"] == "ocr"
+                        and document.get("secondary_source_language") == visual.secondary_source_language
+                        and matches_visual_range_request(args, document["source"])
+                        and matches_legacy_correction_checkpoint(document, visual, path, read_config(args.config_path))
+                    )
+                else:
+                    return
+                if matches and file_identity(path) == identity:
+                    visual._ocr_quality_resume = identity
+            except (OSError, ValueError, TypeError, KeyError):
+                return
 
         def reuse_ocr():
             nonlocal visual_paths
@@ -615,11 +786,15 @@ def run_pipeline(args, parser) -> int:
 
         def confirm_visual_outputs():
             from .video_translation import load_visual
+            find_ocr_checkpoint()
             groups = [("ocr", (visual_paths[0],)), ("translate", (visual_paths[1],))]
             if visual.stop_after == "render":
                 groups.append(("render", (visual_paths[2], visual_paths[2].with_suffix(".render.json"))))
             for part, paths in groups:
                 if part in visual.skip or (part == "ocr" and visual.source_language == "auto"):
+                    continue
+                if part == "ocr" and visual._ocr_quality_resume is not None:
+                    check_outputs(paths, input_path, None, True)
                     continue
                 decision = check_outputs(paths, input_path, None, visual.overwrite, allow_skip=True)
                 if decision == "skip":
@@ -641,12 +816,17 @@ def run_pipeline(args, parser) -> int:
                 elif decision is True:
                     visual.overwrite = True
 
+        def check_pending_visual_outputs(outputs):
+            checkpoint = visual_paths[0] if visual._ocr_quality_resume is not None else None
+            visual.overwrite = check_outputs(tuple(path for path in outputs if path != checkpoint),
+                                             input_path, None, visual.overwrite)
+
         if "translate-video-text" in enabled:
             reuse_ocr()
             reuse_visual_stages()
             confirm_visual_outputs()
             outputs = pending_visual_outputs()
-            visual.overwrite = check_outputs(outputs, input_path, None, visual.overwrite)
+            check_pending_visual_outputs(outputs)
         elif visual_mode == "extract-and-integrate" and "mux" in enabled:
             if visual_paths[1].is_file():
                 from .video_translation import load_visual
@@ -841,7 +1021,10 @@ def run_pipeline(args, parser) -> int:
             protected.update((narration, narration.with_suffix(".json")))
         if "mux" in enabled:
             protected.add(mux.output)
-        conflicts = protected.intersection(outputs)
+        locations = outputs
+        if "ocr" not in visual.skip:
+            locations = (*locations, visual_paths[0].with_suffix('.ocr-scan.json').resolve())
+        conflicts = protected.intersection(locations)
         if conflicts:
             raise ValueError("Visual outputs must differ from other pipeline artifacts: " +
                              ", ".join(str(path) for path in sorted(conflicts)))
@@ -939,7 +1122,7 @@ def run_pipeline(args, parser) -> int:
             reuse_visual_stages()
             confirm_visual_outputs()
             outputs = pending_visual_outputs()
-            visual.overwrite = check_outputs(outputs, input_path, None, visual.overwrite)
+            check_pending_visual_outputs(outputs)
             protect_visual_outputs()
         args.active_command = name
         args.active_device = getattr(stage, "device", "cpu")
@@ -947,7 +1130,8 @@ def run_pipeline(args, parser) -> int:
         stage._defer_warning_summary = True
         print(format_progress((number-1)*100/len(enabled), time.monotonic()-pipeline_started,
                               "Pipeline", f"Step {number}/{len(enabled)}: {name}"), file=sys.stderr, flush=True)
-        status = run(stage, parser)
+        status = (run_stage_in_worker(stage, parser) if name in ('transcribe', 'translate', 'synthesize')
+                  else run(stage, parser))
         if status:
             return status
         if name in ("dictionary", "prepare-speech"):

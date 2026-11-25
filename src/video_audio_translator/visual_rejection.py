@@ -6,7 +6,20 @@ from datetime import datetime, timezone
 _dialog_position = None
 
 
-def affected_frames(document, identifiers, selected_frames):
+def frame_rejection_ids(document, frames, selected_frames):
+    """Select text active at a frame or during its sampling window."""
+    from .visual_timeline import display_spans, frame_window
+
+    selected = set(selected_frames)
+    windows = [frame_window(document, frames, frame["name"])
+               for frame in frames if frame["name"] in selected]
+    return [track["id"] for track in document["tracks"]
+            if any(start < right and end > left
+                   for start, end in display_spans(track, include_hidden=True)
+                   for left, right in windows)]
+
+
+def affected_frames(document, identifiers, selected_frames, *, propagate=True):
     """Include real parent propagation without mutating or saving the document."""
     from .visual_review import ReviewSession, frame_index
     from .visual_timeline import timeline_membership
@@ -15,7 +28,8 @@ def affected_frames(document, identifiers, selected_frames):
     probe = ReviewSession.__new__(ReviewSession)
     probe.document = dict(document, tracks=[dict(track, enabled=False) if track["id"] in identifiers else track
                                            for track in document["tracks"]])
-    probe.propagate_parent_edits(identifiers)
+    if propagate:
+        probe.propagate_parent_edits(identifiers)
     after = {track["id"]: track for track in probe.document["tracks"]}
     disabled = [track for track in document["tracks"] if track.get("enabled", True)
                 and not after[track["id"]].get("enabled", True)]

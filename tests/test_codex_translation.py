@@ -8,6 +8,63 @@ from video_audio_translator.backend_registry import backend_class
 from video_audio_translator.models import model_config, ensure_model
 
 class CodexTranslationTests(unittest.TestCase):
+    def test_partial_prefix_continues_as_new_block_and_saves(self):
+        model = model_config('translate', source_language='de', target_language='en', backend='codex')
+        adapter = backend_class('translate', 'codex', model=model)
+        with patch('video_audio_translator.backends.codex.executable_command', return_value=['codex']):
+            engine = adapter(Path('missing'), {'context': 'none'})
+        prompts, saved = [], []
+        answers = iter(['1: First\n2: Second', '2: wrong', '1: Third'])
+        engine.prefix_callback = lambda values: saved.extend(values)
+        def run(command, **kwargs):
+            prompts.append(kwargs['input'])
+            Path(command[command.index('--output-last-message') + 1]).write_text(next(answers), encoding='utf-8')
+            return SimpleNamespace(returncode=0)
+        with patch('video_audio_translator.backends.codex.subprocess.run', side_effect=run):
+            self.assertEqual(engine.translate_batch(['eins', 'zwei', 'drei']), ['First', 'Second', 'Third'])
+        self.assertEqual(saved, ['First', 'Second'])
+        self.assertIn('1: drei', prompts[1])
+        self.assertNotIn('previous response', prompts[1])
+        self.assertIn('first required ID is 1', prompts[2])
+
+    def test_prefix_rejects_ambiguous_and_duplicate_lines(self):
+        from video_audio_translator.backends.codex import valid_response_prefix
+        self.assertEqual(valid_response_prefix('1: ok\n2: yes\nunfinished', 3), ['ok'])
+        self.assertEqual(valid_response_prefix('1: ok\n1: duplicate', 2), [])
+
+    def test_context_is_not_saved_and_prefix_survives_later_failure(self):
+        from video_audio_translator.checkpoints import TranslationCheckpoint
+        model = model_config('translate', source_language='de', target_language='en', backend='codex')
+        adapter = backend_class('translate', 'codex', model=model)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('video_audio_translator.backends.codex.executable_command', return_value=['codex']):
+            engine = adapter(Path('missing'), {'context': 'none'})
+            engine.set_translation_contexts([{'before': 'context'}])
+            units = [{'source_text': text} for text in ('eins', 'zwei')]
+            path = Path(directory) / 'checkpoint.jsonl'
+            checkpoint = TranslationCheckpoint(path, {'batch_size': 2}, units, resume=False)
+            def save(values):
+                offset = len(checkpoint.segments)
+                checkpoint.add_batch([{'id': f'translation-{offset+i+1:06d}', **units[offset+i],
+                                       'text': value, 'words': []} for i, value in enumerate(values)])
+                checkpoint.flush(force=True)
+            engine.prefix_callback = save
+            answers = iter(['1: Context\n2: First', '', '', ''])
+            prompts = []
+            def run(command, **kwargs):
+                prompts.append(kwargs['input'])
+                Path(command[command.index('--output-last-message')+1]).write_text(next(answers), encoding='utf-8')
+                return SimpleNamespace(returncode=0)
+            with patch('video_audio_translator.backends.codex.subprocess.run', side_effect=run):
+                with self.assertRaisesRegex(ValueError, 'all 3 attempts'):
+                    engine.translate_batch(['eins', 'zwei'])
+            restored = TranslationCheckpoint(path, {'batch_size': 2}, units, resume=True)
+            self.assertEqual([item['text'] for item in restored.segments], ['First'])
+            self.assertIn('1: context\n2: eins\n3: zwei', prompts[0])
+            self.assertIn('\nInput:\n1: zwei', prompts[1])
+            self.assertNotIn('context', prompts[1].split('\nInput:\n', 1)[1])
+            self.assertNotIn('previous response', prompts[1])
+
     def test_invalid_response_retries_and_does_not_suggest_cpu(self):
         from video_audio_translator.gpu_errors import gpu_call, cpu_fallback_option
         model = model_config('translate', source_language='de', target_language='en', backend='codex')

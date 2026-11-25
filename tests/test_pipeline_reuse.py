@@ -1,3 +1,4 @@
+from video_audio_translator import cli as cli_module
 import contextlib
 import io
 import json
@@ -80,7 +81,7 @@ class PipelineReuseTests(unittest.TestCase):
                     stage.output.write_bytes(b'video')
                     stage.result_video = stage.output
                 return 0
-            with patch('video_audio_translator.cli.run', side_effect=execute), \
+            with patch('video_audio_translator.pipeline.run_stage_in_worker', side_effect=lambda *args: cli_module.run(*args)), patch('video_audio_translator.cli.run', side_effect=execute), \
                  patch('video_audio_translator.pipeline.ensure_dependencies'), \
                  patch('video_audio_translator.media.inspect_media', return_value={'has_video': True, 'audio_tracks': [{}]}), \
                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

@@ -16,7 +16,7 @@ from .gui_process import CommandProcess
 # Keep review helpers next to the stages whose artifacts they operate on.
 MAIN_WORKFLOW = ("transcribe", "diarize", "review-transcript",
                  "sync-srt-to-json", "translate", "assess-translation", "review-translation", "dictionary", "prepare-speech", "synthesize",
-                 "translate-video-text", "harmonize-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
+                 "translate-video-text", "correct-visual-text", "harmonize-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
 
 
 def selectable_label(parent, **options):
@@ -749,8 +749,20 @@ class CommandForm:
         table.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         table.pack(fill="both", expand=True, pady=10)
+        def preview_path(path):
+            path = Path(path)
+            try:
+                parts = path.resolve().relative_to(self.cwd.resolve()).parts
+                prefix = "..."
+            except ValueError:
+                parts = path.parts
+                prefix = ""
+            if not parts:
+                return str(path)
+            shortened = [part[:15] + "..." if len(part) > 15 else part for part in parts[:-1]]
+            return "\\".join(([prefix] if prefix else []) + shortened + [parts[-1]])
         for index, item in enumerate(ranked):
-            table.insert("", "end", iid=str(index), values=(item.kind, item.language, str(item.path)))
+            table.insert("", "end", iid=str(index), values=(item.kind, item.language, preview_path(item.path)))
         if ranked:
             table.selection_set("0")
         else:

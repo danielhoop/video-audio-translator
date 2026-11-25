@@ -1,5 +1,6 @@
 """Resumable visual-text pipeline, independent of narration transcripts."""
 
+import base64
 import copy
 import hashlib
 import json
@@ -17,12 +18,13 @@ from .checkpoints import _CheckpointJournal, file_identity
 from .models import ensure_model, model_config, normalize_language
 from .stage_warnings import warning_stage, attach_warnings, inherit_warnings
 from .options import parse_options
-from .output import check_outputs, millisecond_timestamps
+from .output import check_outputs, json_safe, millisecond_timestamps
 from .synthesis import publish, temporary_path
 from .visual_progress import VideoProgress, video_duration
 from .progress import format_progress
 from .visual_profiling import profile_ocr, measured, measured_frames
 from .visual_orientation import rotation_angles, upright_vertical_lines
+from .visual_review_frames import save_review_image
 from .visual_frame_text import summarize_frame_text
 from .visual_text import (settings_from_config, normalized_text, bounds, box_overlap,
                           group_lines, review_text, estimate_background, rotation, confusable_text, validate_picture,
@@ -34,12 +36,12 @@ def digest(value):
                                      allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def stage_json(path, document, *, timestamp_cache=None):
+def stage_json(path, document, *, timestamp_cache=None, exact_timestamps=False):
     temporary = temporary_path(path)
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            normalized = (timestamp_cache.normalize(document) if timestamp_cache is not None
-                          else millisecond_timestamps(document))
+            normalized = document if exact_timestamps else (
+                timestamp_cache.normalize(document) if timestamp_cache is not None else millisecond_timestamps(document))
             # dumps uses the accelerated encoder; dump iterates millions of
             # small Python chunks even though the file itself is compact.
             handle.write(json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
@@ -224,9 +226,59 @@ def ocr_cache_signature(signature):
     return result
 
 
+def restore_ocr_scan(path, identity, review_dir):
+    try:
+        saved = load_json(path)
+        if saved['identity'] != identity:
+            raise ValueError('scan settings changed')
+        document = saved['document']
+        state = saved.get('resume_state')
+        if state is None:
+            validate_visual(document)
+        images = [track.get('review_crop') for track in document['tracks']]
+        images.extend(frame.get('image') for frame in document['frame_ocr']['frames'])
+        if any(name and not (review_dir / name).is_file() for name in images):
+            raise ValueError('review images are missing')
+        evidence = {(pts, base, stamp, tuple(box)): reading
+                    for (pts, base, stamp, box), reading in saved['merge_results']}
+        if state is not None:
+            from PIL import Image
+
+            def decode(thumb):
+                return Image.frombytes('L', tuple(thumb[0]), base64.b64decode(thumb[1], validate=True)) if thumb else None
+
+            for key in ('previous_thumb', 'previous_ocr_thumb'):
+                state[key] = decode(state[key])
+            state['recent'] = [(stamp, decode(thumb)) for stamp, thumb in state['recent']]
+            by_id = {track['id']: track for track in document['tracks']}
+            references = state['active']
+            state['active'] = [by_id[identifier] for identifier, _ in references]
+            for track, (_, thumb) in zip(state['active'], references):
+                track['_reference'] = decode(thumb)
+            state['merge_groups'] = {(tuple(ids), tuple(box)): reading
+                                     for (ids, box), reading in state['merge_groups']}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f'Cannot reuse completed OCR scan ({error}). Rebuilding tracks from the OCR cache.',
+              file=sys.stderr, flush=True)
+        return None
+    return document, evidence, state
+
+
+def save_ocr_scan(path, identity, document, merge_results, *, resume_state=None):
+    saved = {'identity': identity, 'document': document, 'merge_results': list((merge_results or {}).items())}
+    if resume_state is not None:
+        saved['resume_state'] = resume_state
+    temporary = stage_json(path, saved, exact_timestamps=True)
+    try:
+        publish(temporary, path, True)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 @profile_ocr
 def analyze_video(args, media, path, model, model_path, settings, glossary, *, review_samples=None,
-                  review_origin=None, adapter_override=None):
+                  review_origin=None, adapter_override=None, merge_results=None, preserve_review_images=False,
+                  scan_checkpoint=False):
     from .visual_text import ocr_include_pattern, ocr_include_argument, ocr_include_stage, DEFAULT_OCR_INCLUDE
     include_value = ocr_include_argument(getattr(args, "ocr_include", DEFAULT_OCR_INCLUDE))
     include_pattern = ocr_include_pattern(include_value)
@@ -253,18 +305,50 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
 
     if has_range(args):
         signature["time_range"] = list(requested_range(args))
+    angles = rotation_angles(getattr(args, "ocr_rotation", "90,270"))
+    save_review_frames = getattr(args, "ocr_save_review_frames", "all")
+    if save_review_frames not in ("all", "parent", "none"):
+        raise ValueError("--ocr-save-review-frames must be all, parent or none.")
+    review_dir = path.with_suffix(".review")
+    partial = None
+    if scan_checkpoint:
+        from .visual_merge_cli import merge_parameters
+
+        checkpoint = path.with_suffix('.ocr-scan.json')
+        identity = digest(json_safe({
+            'version': 1, 'ocr': ocr_cache_signature(signature), 'settings': settings,
+            'dictionary': dictionary_review.settings, 'glossary': glossary, 'angles': angles,
+            'languages': [args.source_language, args.secondary_source_language],
+            **({'video_stream': args.video_stream} if getattr(args, 'video_stream', 0) else {}),
+            'sample_interval': args.video_translation_interval, 'min_length': args.ocr_min_length,
+            'include': [include_value, include_stage], 'review_frames': save_review_frames,
+            'auto_concat': getattr(args, 'ocr_auto_concat', True),
+            'merge': merge_parameters(args)[0] if getattr(args, 'auto_merge', True) else None,
+        }))
+        if args.resume and checkpoint.is_file():
+            restored = restore_ocr_scan(checkpoint, identity, review_dir)
+            if restored is not None:
+                document, evidence, partial = restored
+                if merge_results is not None:
+                    merge_results.update(evidence)
+                if partial is None:
+                    print(f'Resumed completed OCR scan: {len(document["tracks"])} tracks. Continuing with visual processing.',
+                          file=sys.stderr, flush=True)
+                    return document
     cache = VisualCache(path.with_suffix(".ocr-cache.jsonl"), signature, args.resume, ocr_cache_signature)
+    if scan_checkpoint and cache.records and partial is None:
+        print(f'Rebuilding visual tracks with {len(cache.records)} cached OCR records.', file=sys.stderr, flush=True)
     engine = None
     stats = {"samples": 0, "ocr_calls": 0, "cached_samples": 0, "unchanged_samples": 0, "probes": 0,
              "discarded_by_pattern": 0,
              "crop_retries": 0, "cached_retries": 0, "discarded_short_blocks": 0,
              "rotation_calls": 0, "cached_rotations": 0}
-    angles = rotation_angles(getattr(args, "ocr_rotation", "90,270"))
 
     def recognize_rotated(crop, angle):
         nonlocal engine
-        key = digest({"rotation_crop": 1, "angle": angle, "size": crop.size,
-                      "pixels": hashlib.sha256(crop.tobytes()).hexdigest()})
+        # Old merge entries could contain polygons already mapped onto the full frame.
+        crop_kind = {"merge_crop": 1} if angle == 0 else {"rotation_crop": 1, "angle": angle}
+        key = digest({**crop_kind, "size": crop.size, "pixels": hashlib.sha256(crop.tobytes()).hexdigest()})
         if key in cache.records:
             recognized = copy.deepcopy(cache.records[key])
             stats["cached_rotations"] += 1
@@ -278,16 +362,13 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
             stats["ocr_calls"] += 1
         validate_lines(recognized, crop.width, crop.height)
         return recognized
-    save_review_frames = getattr(args, "ocr_save_review_frames", "all")
-    if save_review_frames not in ("all", "parent", "none"):
-        raise ValueError("--ocr-save-review-frames must be all, parent or none.")
     tracks, active, recent = [], [], deque(maxlen=128)
     frame_records = []
+    merge_groups = {}
     previous_thumb, previous_ocr_thumb, previous_lines = None, None, []
     last_ocr_time = -math.inf
     next_sample, next_probe, last_t, origin = 0.0, 0.0, 0.0, None
     cuts = []
-    review_dir = path.with_suffix(".review")
     review_dir.mkdir(parents=True, exist_ok=True)
     try:
         with av.open(str(media)) as container:
@@ -310,12 +391,73 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 origin = float(stream.start_time * stream.time_base) + range_start
             if review_samples is not None:
                 origin = review_origin
+            def scan_document(saved_tracks):
+                return {"schema_version": "1.0", "kind": "visual-text", "stage": "ocr",
+                        "source": {**file_identity(media), "width": width, "height": height,
+                                   "video_stream": 0, "time_origin": origin, "duration": last_t,
+                                   "media_duration_seconds": full_duration,
+                                   "range_request": {"start": range_start, "end": requested_range(args)[1]},
+                                   "time_range": {"start": range_start, "end": range_start + last_t,
+                                                  "duration": last_t,
+                                                  "is_partial": range_start > 0 or (full_duration is not None and
+                                                      round(range_start + last_t, 3) < round(full_duration, 3))}},
+                        "source_language": args.source_language,
+                        "secondary_source_language": args.secondary_source_language,
+                        "frame_ocr": {"version": 1, "sort": "casefold_then_original",
+                                      "separator": "\n", "frames": frame_records},
+                        "processing": {"interval": args.video_translation_interval, "settings": settings,
+                                       "ocr_min_length": args.ocr_min_length,
+                                       "ocr_include": include_value,
+                                       "ocr_include_stage": include_stage,
+                                       "ocr_save_review_frames": save_review_frames,
+                                       "ocr_threads": thread_settings,
+                                       "ocr_rotation": list(angles),
+                                       "ocr_auto_concat": getattr(args, "ocr_auto_concat", True),
+                                       "dictionary_review": dictionary_review.settings,
+                                       "ocr_identity": signature, "stats": stats, "scene_cuts": cuts,
+                                       "glossary": glossary, "review_directory": str(review_dir)},
+                        "tracks": saved_tracks}
+
+            milestone = 0
+            resume_stamp = None
+            if partial is not None:
+                tracks = document['tracks']
+                frame_records = document['frame_ocr']['frames']
+                cuts = document['processing']['scene_cuts']
+                stats = document['processing']['stats']
+                origin = document['source']['time_origin']
+                last_t = document['source']['duration']
+                active = partial['active']
+                recent = deque(partial['recent'], maxlen=128)
+                previous_thumb = partial['previous_thumb']
+                previous_ocr_thumb = partial['previous_ocr_thumb']
+                previous_lines = partial['previous_lines']
+                last_ocr_time = partial['last_ocr_time']
+                next_sample, next_probe = partial['next_sample'], partial['next_probe']
+                merge_groups = partial['merge_groups']
+                milestone = partial['milestone']
+                resume_stamp = partial['stamp']
+                try:
+                    container.seek(math.floor(resume_stamp / float(stream.time_base)), stream=stream, backward=True)
+                except av.error.FFmpegError:
+                    print('Could not seek to the OCR checkpoint. Skipping previously scanned frames.',
+                          file=sys.stderr, flush=True)
+                saved_time = frame_records[-1]['timestamp']
+                if progress.duration:
+                    progress.initial_percent = min(99, int(saved_time * 100 / progress.duration))
+                progress.update(saved_time, f'Resumed checkpoint | {len(tracks)} tracks')
+
+            def encode_thumb(thumb):
+                return [thumb.size, base64.b64encode(thumb.tobytes()).decode('ascii')] if thumb is not None else None
+
             decoded = container.decode(stream) if review_samples is None else review_samples
             previous_sample_end = None
             for frame in measured_frames(decoded):
                 if frame.pts is None or frame.time_base is None:
                     raise ValueError("Video frames need presentation timestamps.")
                 stamp = float(frame.pts * frame.time_base)
+                if resume_stamp is not None and stamp <= resume_stamp:
+                    continue
                 if origin is None:
                     origin = stamp + range_start
                 t = stamp - origin if review_samples is None else frame.review_timestamp
@@ -525,7 +667,8 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                         # Keep historical crops usable when filtering changes track IDs.
                         track["review_crop"] = f"{track['id']}-{crop_hash}.png"
                         track["review_image"] = sample_image
-                        measured("save_crop", crop.save, review_dir / track["review_crop"])
+                        measured("save_crop", save_review_image, crop, review_dir / track["review_crop"],
+                                 overwrite=not preserve_review_images)
                     else:
                         if not unchanged:
                             track["review_reasons"] = sorted(set(track["review_reasons"] + reasons))
@@ -548,7 +691,13 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                                                   "region_changed_since_sample": track.pop("_region_changed", False)})
                     if draw:
                         draw.rectangle(box, outline="gray" if excluded else "red" if track["review_reasons"] else "lime", width=2)
-                        draw.text((box[0], max(0, box[1]-14)), track["id"], fill="red")
+                if merge_results is not None and getattr(args, 'auto_merge', True):
+                    from types import SimpleNamespace
+                    from .visual_merge_cli import recognize_frame_merges
+                    recognize_frame_merges(image, [track for track in active if track['id'] in matched],
+                        {'timestamp': t, 'pts': frame.pts, 'time_base': str(frame.time_base)}, args,
+                        SimpleNamespace(recognize=lambda crop: recognize_rotated(crop, 0)), settings,
+                        merge_results, merge_groups)
                 for old in active:
                     if old["id"] not in matched:
                         old["end"] = min(old["end"], t)
@@ -562,7 +711,24 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 # One review image per actual OCR event, no full frame dump.
                 if annotated is not None:
                     annotated.thumbnail((1280, 1280))
-                    measured("save_context", annotated.save, review_dir / f"f-{stats['samples']:06d}.jpg")
+                    measured("save_context", save_review_image, annotated, review_dir / f"f-{stats['samples']:06d}.jpg",
+                             overwrite=not preserve_review_images)
+                if scan_checkpoint and progress.duration:
+                    reached = min(99, int(t * 100 / progress.duration)) // 3 * 3
+                    if reached > milestone:
+                        saved_tracks = [{key: value for key, value in track.items() if key != '_reference'}
+                                        for track in tracks]
+                        cache.flush(force=True)
+                        save_ocr_scan(checkpoint, identity, scan_document(saved_tracks), merge_results, resume_state={
+                            'stamp': stamp, 'milestone': reached, 'next_sample': next_sample, 'next_probe': next_probe,
+                            'last_ocr_time': last_ocr_time, 'previous_lines': previous_lines,
+                            'active': [(track['id'], encode_thumb(track['_reference'])) for track in active],
+                            'recent': [(when, encode_thumb(thumb)) for when, thumb in recent],
+                            'previous_thumb': encode_thumb(previous_thumb),
+                            'previous_ocr_thumb': encode_thumb(previous_ocr_thumb),
+                            'merge_groups': list(merge_groups.items()),
+                        })
+                        milestone = reached
                 progress.update(t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples")
             if origin is None or last_t <= 0:
                 raise ValueError("The selected range contains no decoded video frames.")
@@ -572,32 +738,10 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 track.pop("_reference", None)
                 track.pop("_region_changed", None)
                 track["end"] = min(track["end"], last_t)
-            document = {"schema_version": "1.0", "kind": "visual-text", "stage": "ocr",
-                        "source": {**file_identity(media), "width": width, "height": height,
-                                   "video_stream": 0, "time_origin": origin, "duration": last_t,
-                                   "media_duration_seconds": full_duration,
-                                   "range_request": {"start": range_start, "end": requested_range(args)[1]},
-                                   "time_range": {"start": range_start, "end": range_start + last_t,
-                                                  "duration": last_t,
-                                                  "is_partial": range_start > 0 or (full_duration is not None and
-                                                      round(range_start + last_t, 3) < round(full_duration, 3))}},
-                        "source_language": args.source_language,
-                        "secondary_source_language": args.secondary_source_language,
-                        "frame_ocr": {"version": 1, "sort": "casefold_then_original",
-                                      "separator": "\n", "frames": frame_records},
-                        "processing": {"interval": args.video_translation_interval, "settings": settings,
-                                       "ocr_min_length": args.ocr_min_length,
-                                       "ocr_include": include_value,
-                                       "ocr_include_stage": include_stage,
-                                       "ocr_save_review_frames": save_review_frames,
-                                       "ocr_threads": thread_settings,
-                                       "ocr_rotation": list(angles),
-                                       "ocr_auto_concat": getattr(args, "ocr_auto_concat", True),
-                                       "dictionary_review": dictionary_review.settings,
-                                       "ocr_identity": signature, "stats": stats, "scene_cuts": cuts,
-                                       "glossary": glossary, "review_directory": str(review_dir)},
-                        "tracks": [track for track in tracks if track["end"] > track["start"]]}
+            document = scan_document([track for track in tracks if track["end"] > track["start"]])
         cache.finish()
+        if scan_checkpoint:
+            save_ocr_scan(checkpoint, identity, document, merge_results)
         progress.update(last_t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples", complete=True)
         return document
     except BaseException:
@@ -609,6 +753,13 @@ def load_visual(path, media, source_language, target_language=None):
     document = load_json(path)
     inherit_warnings(document)
     return validate_visual(document, media, source_language, target_language)
+
+
+def matches_visual_range_request(args, source):
+    from .time_range import requested_range
+
+    start, end = requested_range(args)
+    return source.get("range_request") == {"start": start, "end": end}
 
 
 def validate_visual(document, media=None, source_language=None, target_language=None):
@@ -749,11 +900,8 @@ def translate_rejected_track(args, track):
 
 
 def visual_batch_size(units, configured, backend):
-    """Use larger Codex batches for short labels, bounded by an estimated text budget."""
-    if backend != 'codex' or not units:
-        return configured
-    average = sum(len(unit[2]) + 8 for unit in units) / len(units)
-    return max(configured, min(32, int(1200 / max(1, average))))
+    from .translation_batching import translation_batch_size
+    return translation_batch_size((unit[2] for unit in units), configured, backend)
 
 
 def translate_tracks(args, document, path, model, model_path):
@@ -942,8 +1090,8 @@ def _translate_track_group(args, document, path, model, model_path):
                 batch_size=batch_size, checkpoint_path=path.with_suffix('.translation-cache.jsonl'),
                 signature=identity, resume=args.resume, visual=True,
                 progress_label=progress_label, progress_started=progress_started)
-        for offset in range(0, len(units), batch_size):
-            batch = units[offset:offset+batch_size]
+        from .translation_batching import translation_batches
+        for offset, batch in translation_batches(units, 0, batch_size, adapter.name, lambda unit: unit[2]):
             set_translation_contexts(backend, [split_context(unit[0]) for unit in batch])
             values = ([parallel_values[offset+i] for i in range(len(batch))] if parallel_values is not None else
                       gpu_call(setup, backend.translate_batch, [u[2] for u in batch]))
@@ -1086,6 +1234,8 @@ def run_video_translation(args):
     rotation_angles(getattr(args, "ocr_rotation", "90,270"))
     if type(args.ocr_threads) is not int or args.ocr_threads <= 0:
         raise ValueError("--ocr-threads must be a positive integer.")
+    if type(args.ocr_merge_workers) is not int or args.ocr_merge_workers < 1:
+        raise ValueError("--ocr-merge-workers must be a positive integer.")
     parent_position = getattr(args, "similar_frame_parent_position", None)
     if parent_position is not None and parent_position < 1:
         raise ValueError("--similar-frame-parent-position must be a positive integer.")
@@ -1123,14 +1273,29 @@ def run_video_translation(args):
         raise ValueError("Visual output requires .mp4; OCR/translation outputs require .json.")
     if len({ocr_path, translated_path, output}) != 3:
         raise ValueError("Visual output paths must be distinct.")
-    if "ocr" in stages:
+    preserve_review_images = False
+    review_images = ()
+    quality_resume = getattr(args, "_ocr_quality_resume", None) if "ocr" in stages else None
+    scan_ocr = "ocr" in stages and quality_resume is None
+    if scan_ocr:
         review_dir = ocr_path.with_suffix(".review")
         if review_dir.exists() and not review_dir.is_dir():
             raise ValueError(f"Review image path is not a directory: {review_dir}")
-        if args.overwrite is not True and any(path.is_file() for path in review_dir.rglob("*")):
+        requested_overwrite = getattr(args, "pipeline_requested_overwrite", args.overwrite)
+        preserve_review_images = (requested_overwrite is not True and args.resume and not ocr_path.exists()
+                                  and ocr_path.with_suffix(".ocr-cache.jsonl").is_file())
+        if args.overwrite is not True and not preserve_review_images and any(path.is_file() for path in review_dir.rglob("*")):
             raise ValueError(f"Review image folder already contains files: {review_dir}\n"
                              "Use --overwrite true to continue, or choose another --ocr-output path.")
-    document = None
+        review_images = tuple(path for pattern in ("t-*.png", "f-*.jpg", "text-*.png", "sample-*.jpg")
+                              for path in review_dir.glob(pattern))
+    document = resumed_ocr = None
+    if quality_resume is not None:
+        if file_identity(ocr_path) != quality_resume:
+            raise ValueError("Saved OCR checkpoint changed during preflight. Restart to check the current file.")
+        resumed_ocr = load_visual(ocr_path, media, args.source_language)
+        if resumed_ocr["stage"] != "ocr" or file_identity(ocr_path) != quality_resume:
+            raise ValueError("Saved OCR checkpoint changed during preflight. Restart to check the current file.")
     if "ocr" not in stages and "translate" in stages:
         from .visual_pivot import select_translation_source
         saved = (validate_visual(input_document, media if requires_media else None)
@@ -1145,7 +1310,7 @@ def run_video_translation(args):
         if args.secondary_source_language is not None and args.secondary_source_language != secondary:
             raise ValueError("--secondary-source-language differs from saved OCR; rerun with OCR enabled to rebuild language decisions.")
         args.secondary_source_language = secondary
-    model = model_config("ocr", args.config_path, backend=args.ocr_backend) if "ocr" in stages else None
+    model = model_config("ocr", args.config_path, backend=args.ocr_backend) if scan_ocr else None
     model_path = (args.ocr_model_path or Path(model["directory"])).expanduser().resolve() if model else None
     if model:
         for language in (args.source_language,args.secondary_source_language):
@@ -1154,7 +1319,7 @@ def run_video_translation(args):
     plans = translation_plans(args,document) if "translate" in stages else {}
     translation_model, translation_model_path = plans.get(args.source_language,(None,None))
     glossary = {}
-    if args.glossary and "ocr" in stages:
+    if args.glossary and scan_ocr:
         glossary = load_json(args.glossary.expanduser().resolve())
         if not isinstance(glossary, dict) or any(not isinstance(k, str) or not k.strip() or
                                                not isinstance(v, str) or not v.strip() for k, v in glossary.items()):
@@ -1165,7 +1330,8 @@ def run_video_translation(args):
         if not args.translated_audio.is_file():
             raise ValueError(f"Translated audio not found: {args.translated_audio}")
         protected.extend([args.translated_audio, args.translated_audio.with_suffix(".json")])
-    protected.extend(p.expanduser().resolve() for p in (args.glossary, args.config_path) if p)
+    protected.extend(p.expanduser().resolve() for p in
+                     (args.glossary, args.config_path, getattr(args, 'project_config_path', None)) if p)
     if args.font:
         from .fonts import font_selection
         protected.append(font_selection(args.font, config)[1])
@@ -1173,24 +1339,34 @@ def run_video_translation(args):
                                    ("render", output.with_suffix(".render.json"))) if s in stages)
     if len(set(outputs)) != len(outputs):
         raise ValueError("Visual JSON, video and render report paths must be distinct.")
-    if "ocr" in stages:
-        outputs += tuple(path for pattern in ("t-*.png", "f-*.jpg", "text-*.png", "sample-*.jpg")
-                         for path in review_dir.glob(pattern))
     # Skipped artifacts are protected inputs, never overwritten by another stage.
     protected.extend(p for s, p in (("ocr", ocr_path), ("translate", translated_path)) if s not in stages)
-    cache_paths = [ocr_path.with_suffix(".ocr-cache.jsonl"), translated_path.with_suffix(".translation-cache.jsonl")]
-    cache_paths.extend(secondary_translation_path(translated_path,language,args.target_language).with_suffix(".translation-cache.jsonl")
-                       for language in plans if language != args.source_language)
+    translation_caches = [translated_path.with_suffix(".translation-cache.jsonl")]
+    translation_caches.extend(secondary_translation_path(translated_path, language, args.target_language)
+                              .with_suffix(".translation-cache.jsonl")
+                              for language in plans if language != args.source_language)
+    cache_paths = [ocr_path.with_suffix(".ocr-cache.jsonl"), *translation_caches]
+    if "ocr" in stages:
+        correction_path = ocr_path.with_suffix('.correction-cache.jsonl').resolve()
+        if correction_path in outputs:
+            raise ValueError(f"OCR correction cache must be distinct from visual outputs: {correction_path}")
+        cache_paths.append(correction_path)
+        scan_path = ocr_path.with_suffix('.ocr-scan.json').resolve()
+        if scan_path in outputs:
+            raise ValueError(f"OCR scan checkpoint must be distinct from visual outputs: {scan_path}")
+        cache_paths.append(scan_path)
     extra_locations = [ocr_path.with_suffix(".review").resolve()] if "ocr" in stages else []
-    for candidate in (*outputs, *cache_paths, *extra_locations):
+    for candidate in (*outputs, *review_images, *cache_paths, *extra_locations):
         if candidate in protected:
             raise ValueError(f"Visual output/cache must not replace an input: {candidate}")
         for root in (model_path, *(pair[1] for pair in plans.values())):
             if root and candidate.is_relative_to(root):
                 raise ValueError("Visual outputs/cache must be outside model directories.")
-    args.overwrite = check_outputs(outputs, media, model_path, args.overwrite)
+    checked_outputs = tuple(path for path in outputs if quality_resume is None or path != ocr_path)
+    args.overwrite = check_outputs(checked_outputs if preserve_review_images else checked_outputs + review_images,
+                                   media, model_path, args.overwrite)
     # Validate reused artifacts and renderer dependencies before expensive inference.
-    if document is not None:
+    if document is not None and not matches_visual_range_request(args, document["source"]):
         start, end = requested_range(args)
         saved = document["source"].get("time_range") or {
             "start": 0, "end": document["source"]["duration"]}
@@ -1208,12 +1384,15 @@ def run_video_translation(args):
         ensure_packages({"av": ("av", "av>=11"), "Pillow": ("PIL", "Pillow>=11,<13")}, args.auto_install)
         from .visual_render import preflight_render
         preflight_render(args, media, settings, document=document)
-    if "ocr" in stages:
+    if scan_ocr:
         args.active_command, args.active_device = "ocr", "cpu"
-        document = analyze_video(args, media, ocr_path, model, model_path, settings, glossary)
+        merge_results = {}
+        document = analyze_video(args, media, ocr_path, model, model_path, settings, glossary,
+                                 merge_results=merge_results, preserve_review_images=preserve_review_images,
+                                 scan_checkpoint=True)
         from .visual_merge_cli import auto_merge_document
-        print("OCR complete. Merging text boxes...", file=sys.stderr, flush=True)
-        document = auto_merge_document(document, args)
+        document = auto_merge_document(document, args, merge_results=merge_results)
+        merge_results.clear()
         if getattr(args, "harmonize_text", True):
             from .visual_harmonization import harmonize_document, settings_for
             print("Harmonizing text boxes...", file=sys.stderr, flush=True)
@@ -1239,8 +1418,39 @@ def run_video_translation(args):
                            else settings["similar_frame_count_percent"]))
         if getattr(args, "ocr_save_review_frames", "all") == "parent":
             from .visual_review_frames import save_parent_review_frames
-            save_parent_review_frames(document, media, ocr_path.with_suffix(".review"))
+            save_parent_review_frames(document, media, review_dir, preserve_existing=preserve_review_images)
+        # Publish completed OCR before external correction, retaining it on failure.
         save_json(ocr_path, attach_warnings(document), args.overwrite)
+    if "ocr" in stages:
+        args.active_command, args.active_device = "ocr", "cpu"
+        if resumed_ocr is not None:
+            document = resumed_ocr
+        if getattr(args, 'ocr_auto_reject', True) or getattr(args, 'ocr_auto_correct', True):
+            from .visual_ocr_quality import process_ocr_quality
+            record_checkpoint = getattr(args, "pipeline_ocr_checkpoint", None)
+            checkpoint_identity = quality_resume or file_identity(ocr_path)
+
+            def save_quality_document(completed):
+                nonlocal checkpoint_identity
+                if file_identity(ocr_path) != checkpoint_identity:
+                    raise ValueError("Saved OCR checkpoint changed during correction. Restart to check the current file.")
+                save_json(ocr_path, attach_warnings(completed), True)
+                checkpoint_identity = file_identity(ocr_path)
+
+            def save_rejection_checkpoint(completed):
+                save_quality_document(completed)
+                if record_checkpoint:
+                    record_checkpoint(ocr_path)
+
+            if record_checkpoint:
+                record_checkpoint(ocr_path)
+            if quality_resume is not None:
+                print(f"Resuming OCR correction from saved visual tracks: {ocr_path}", file=sys.stderr, flush=True)
+            document = process_ocr_quality(document, args, ocr_path, config,
+                                           checkpoint=save_rejection_checkpoint,
+                                           rejection_saved=quality_resume is not None and
+                                           document.get("processing", {}).get("ocr_auto_reject", {}).get("enabled") is True)
+            save_quality_document(document)
         args.result_ocr_json = ocr_path
         if getattr(args, "pipeline_artifact_complete", None):
             args.pipeline_artifact_complete("ocr", (ocr_path, translated_path, output))
@@ -1263,7 +1473,7 @@ def run_video_translation(args):
         # Keep them if inference or publication fails; remove them only after
         # the translated document has been published successfully.
         from .parallel_translation import remove_translation_journals
-        remove_translation_journals(cache_paths[1:])
+        remove_translation_journals(translation_caches)
         print(f"Wrote translated visual text: {translated_path}")
     if "render" in stages:
         args.active_command, args.active_device = "translate-video-text", "cpu"
