@@ -147,7 +147,7 @@ def run_multilingual_translation(args, document: dict, input_path: Path,
                 print(format_progress(100, time.monotonic()-pair_started, f"Translation {language} -> {target}",
                                       f"{resumed}/{len(units)} units | cached"), file=sys.stderr, flush=True)
             parallel_values = None
-            if threads > 1:
+            if threads > 1 or (args.resume and adapter.name == 'codex'):
                 parallel_values, journals = translate_blocks(backend, units, threads=threads,
                     batch_size=batch_size, checkpoint_path=checkpoint_path, signature=signature,
                     resume=args.resume, start=resumed, progress_started=pair_started,

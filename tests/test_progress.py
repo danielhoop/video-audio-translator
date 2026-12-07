@@ -19,7 +19,7 @@ class ProgressTests(unittest.TestCase):
     def test_wallclock_is_read_for_each_update_and_uses_24_hour_time(self):
         self.clock.now.side_effect = [datetime(2026, 10, 26, 23, 59), datetime(2026, 10, 27, 0, 0)]
         self.assertEqual(format_progress(89, 3112, 'Rendering visual text', '9089.5/10212.8s | 227235 frames'),
-                         ' 89% | 23:59 | elapsed 3112s | ETA  385s | Rendering visual text | 9089.5/10212.8s | 227235 frames')
+                         ' 89% | 23:59 | elapsed 3112s | ETA  385s, 00:05 | Rendering visual text | 9089.5/10212.8s | 227235 frames')
         self.assertTrue(format_progress(90, 3113, 'Test').startswith(' 90% | 00:00 |'))
 
     def test_video_progress_suppresses_repeated_percentages_and_completion(self):
@@ -67,13 +67,13 @@ class ProgressTests(unittest.TestCase):
                          format_progress(50,1000,"Test").index(" | Test"))
 
     def test_eta_unknown_complete_and_resume(self):
-        self.assertIn("ETA   30s", format_progress(25,10,"Test"))
-        self.assertIn("ETA ----s", format_progress(0,10,"Test"))
-        self.assertTrue(format_progress(None,10,"Test").startswith("---% | 22:03 | elapsed   10s | ETA ----s"))
-        self.assertIn("ETA    0s", format_progress(100,10,"Test"))
-        self.assertIn("ETA ----s", format_progress(80,10,"Test",initial_percent=80))
-        self.assertIn("ETA   10s", format_progress(90,10,"Test",initial_percent=80))
-        self.assertIn("ETA    1s", format_progress(99,1,"Test"))
+        self.assertIn("ETA   30s, 22:03", format_progress(25,10,"Test"))
+        self.assertIn("ETA ----s, --:--", format_progress(0,10,"Test"))
+        self.assertTrue(format_progress(None,10,"Test").startswith("---% | 22:03 | elapsed   10s | ETA ----s, --:--"))
+        self.assertIn("ETA    0s, 22:03", format_progress(100,10,"Test"))
+        self.assertIn("ETA ----s, --:--", format_progress(80,10,"Test",initial_percent=80))
+        self.assertIn("ETA   10s, 22:03", format_progress(90,10,"Test",initial_percent=80))
+        self.assertIn("ETA    1s, 22:03", format_progress(99,1,"Test"))
 
     def test_bounds_and_long_durations_preserve_actual_values(self):
         self.assertTrue(format_progress(110,-1,"Test").startswith("100% | 22:03 | elapsed    0s | ETA    0s"))

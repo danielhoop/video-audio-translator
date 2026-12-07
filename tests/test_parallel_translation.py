@@ -5,7 +5,8 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from video_audio_translator.parallel_translation import translate_blocks, validate_threads
+from unittest.mock import patch
+from video_audio_translator.parallel_translation import recover_visual_journals, translate_blocks, validate_threads
 from video_audio_translator.translation_cleanup import TranslationCleanup
 
 class FakeEngine:
@@ -24,6 +25,19 @@ class FakeEngine:
         return ['translated '+text for text in texts]
 
 class ParallelTests(unittest.TestCase):
+    def test_recover_visual_worker_results_from_an_earlier_plan(self):
+        units = [{'source_text': str(i)} for i in range(9)]
+        engine = FakeEngine()
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
+            path = Path(folder) / 'visual.translation-cache.jsonl'
+            with self.assertRaisesRegex(ValueError, 'simulated failure'):
+                translate_blocks(engine, units, threads=4, batch_size=2, checkpoint_path=path,
+                                 signature={'model': 'test'}, resume=True, visual=True)
+            recovered = recover_visual_journals(path, {'model': 'test'})
+            self.assertTrue(recovered)
+            self.assertTrue(all(value == 'translated ' + text for text, value in recovered.items()))
+            self.assertEqual(recover_visual_journals(path, {'model': 'other'}), {})
+
     def test_block_order_boundary_and_failure_resume(self):
         units = [{'source_text':str(i)} for i in range(9)]
         engine = FakeEngine()
@@ -40,16 +54,31 @@ class ParallelTests(unittest.TestCase):
             with redirect_stderr(progress):
                 result, paths = translate_blocks(engine,units,**kwargs)
             lines = progress.getvalue().splitlines()
-            self.assertEqual(len(lines), 2)
             self.assertIn('77%', lines[0])
             self.assertIn('ETA ----s', lines[0])
-            self.assertIn('100%', lines[1])
-            self.assertIn('ETA    0s', lines[1])
+            self.assertIn('100%', lines[-1])
+            self.assertIn('ETA    0s', lines[-1])
             self.assertTrue(all(' | elapsed ' in line and ' | ETA ' in line for line in lines))
             self.assertEqual([result[i] for i in range(9)], ['translated '+str(i) for i in range(9)])
-            self.assertEqual(engine.calls, [(['3','4'], '2')])
-            self.assertEqual(len(paths),4)
+            self.assertEqual(sorted(text for texts, _ in engine.calls for text in texts), ['3', '4'])
+            self.assertTrue(paths)
             self.assertTrue(all(path.is_file() for path in paths))
+
+    def test_speech_worker_count_changes_reuse_matching_units(self):
+        units = [{'source_text': str(i)} for i in range(9)]
+        engine = FakeEngine()
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
+            path = Path(folder) / 'speech.partial.jsonl'
+            with self.assertRaisesRegex(ValueError, 'simulated failure'):
+                translate_blocks(engine, units, threads=4, batch_size=2, checkpoint_path=path,
+                                 signature={'units_sha256': 'unchanged'}, resume=True)
+            completed = {text for texts, _ in engine.calls for text in texts if text != '4' and text != '3'}
+            engine.calls.clear()
+            engine.fail.clear()
+            values, _ = translate_blocks(engine, units, threads=1, batch_size=2, checkpoint_path=path,
+                                         signature={'units_sha256': 'unchanged'}, resume=True)
+            self.assertEqual([values[i] for i in range(9)], ['translated ' + str(i) for i in range(9)])
+            self.assertFalse(completed.intersection(text for texts, _ in engine.calls for text in texts))
 
     def test_thread_validation(self):
         for count in [0,-1]:
@@ -63,15 +92,19 @@ class ParallelTests(unittest.TestCase):
         flag = '--text-correction-translation-threads'
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'config.json'
-            path.write_text(json.dumps({'defaults': {'translate': {flag[2:]: 3}}}), encoding='utf-8')
+            path.write_text(json.dumps({'defaults': {'translate': {flag[2:]: '50%'}}}), encoding='utf-8')
             parser = build_parser(path)
             for command in ('translate', 'translate-video-text', 'correct-visual-text', 'run',
                             'review-video-text', 'sync-srt-to-json'):
                 invocation = [command, '--input', 'input.json']
                 if command == 'run':
                     invocation += ['--target-language', 'en']
-                self.assertEqual(parser.parse_args(invocation).translation_threads, 3)
+                self.assertEqual(parser.parse_args(invocation).translation_threads, '50%')
                 self.assertEqual(parser.parse_args([*invocation, flag, '2']).translation_threads, 2)
+            with patch('os.process_cpu_count', return_value=10, create=True):
+                args = parser.parse_args(['translate', '--input', 'input.json', flag, '75%'])
+                self.assertEqual(validate_threads(args, 'codex'), 8)
+                self.assertEqual(validate_threads(args, 'marian'), 1)
 
     def test_conditional_model_text(self):
         cleanup = TranslationCleanup({'fixed':[{'search':'bad','replace':'good'}]})

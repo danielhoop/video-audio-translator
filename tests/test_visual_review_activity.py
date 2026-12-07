@@ -195,11 +195,11 @@ class ActivityDesktopTests(unittest.TestCase):
     def test_startup_reads_json_off_ui_thread_with_activity_indicator(self):
         entered, release = threading.Event(), threading.Event()
         real = ReviewSession
-        def slow_load(*args):
+        def slow_load(*args, **kwargs):
             entered.set()
             if not release.wait(5):
                 raise RuntimeError('test timeout')
-            return real(*args)
+            return real(*args, **kwargs)
         window = None
         try:
             with patch('video_audio_translator.visual_review.ReviewSession', side_effect=slow_load):

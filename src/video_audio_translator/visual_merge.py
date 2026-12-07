@@ -91,7 +91,7 @@ def merge_reading_order(tracks):
     return ordered
 
 
-def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None, finalize=True):
+def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None, finalize=True, flatten_existing=True):
     identifiers = list(dict.fromkeys(identifiers))
     if len(identifiers) < 2:
         raise ValueError("Select more than one element to merge.")
@@ -99,7 +99,7 @@ def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None,
     selected = [tracks[identifier] for identifier in identifiers]
     if any(track.get("merge_hidden") or track.get("copy_backup") for track in selected):
         raise ValueError("Only visible elements can be merged.")
-    if any(track.get("merged_from") for track in selected):
+    if flatten_existing and any(track.get("merged_from") for track in selected):
         # Restore constituents before preparing text, geometry and timing. Also
         # flatten older nested merges, keeping the whole action in one undo entry.
         working = document
@@ -132,7 +132,7 @@ def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None,
     else:
         selected = merge_reading_order(selected)
         identifiers = [track["id"] for track in selected]
-        from .visual_merge_text import join_blocks, LocalMergeDictionary
+        from .visual_merge_text import join_blocks, LocalMergeDictionary, source_reading_rows, UNCERTAIN_READING_ORDER
         from .language_config import language_config_path
         from .visual_review_settings import merge_text_settings
         settings = merge_text_settings(document)
@@ -140,8 +140,14 @@ def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None,
             word_checker = LocalMergeDictionary(language_config=language_config_path(document))
         prepared = {}
         boundaries = []
-        for field in ("text", "translated_text"):
-            prepared[field], evidence = join_blocks(nonredundant_merge_tracks(selected, field), field, source_language=document["source_language"],
+        source_rows, uncertain_order = source_reading_rows(selected, "text")
+        raw_rows, _ = source_reading_rows(selected, "raw_text")
+        blocks = {
+            "text": [fragment for row in source_rows for fragment in nonredundant_merge_tracks(row, "text")],
+            "translated_text": nonredundant_merge_tracks(selected, "translated_text"),
+        }
+        for field, ordered_blocks in blocks.items():
+            prepared[field], evidence = join_blocks(ordered_blocks, field, source_language=document["source_language"],
                                                     target_language=document.get("target_language"),
                                                     settings=settings, word_checker=word_checker)
             boundaries.extend(evidence)
@@ -150,12 +156,17 @@ def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None,
         for key in ("review_crop", "dictionary_review", "translation_dictionary_review", "automatic_discard",
                     "_translation_request", "_manual_ocr_request", "last_manual_ocr_request", "manual_ocr_error",
                     "last_review_translation_request", "review_translation_error",
-                    "pivot_source_missing", "merged_into", "copy_backup_state", "hidden_spans"):
+                    "pivot_source_missing", "merged_into", "copy_backup_state", "hidden_spans",
+                    "harmonization", "harmonized_into", "merge_timing_partitions", "merge_ocr_candidate"):
             merged.pop(key, None)
         left, top, right, bottom = enclosing_box(selected)
+        reasons = {reason for track in selected for reason in track["review_reasons"]}
+        if uncertain_order:
+            reasons.add(UNCERTAIN_READING_ORDER)
         merged.update(id=identifier, merged_from=identifiers, text=prepared["text"],
                       merge_text_preparation={"settings": settings, "boundaries": boundaries},
-                      raw_text=joined_text(selected, "raw_text"), bbox=[left, top, right, bottom],
+                      raw_text=joined_text([fragment for row in raw_rows for fragment in row], "raw_text"),
+                      bbox=[left, top, right, bottom],
                       polygon=[[left, top], [right, top], [right, bottom], [left, bottom]],
                       start=min(track["start"] for track in selected), end=max(track["end"] for track in selected),
                       display_spans=stored_spans(merge_spans(span for track in selected for span in display_spans(track))),
@@ -163,7 +174,7 @@ def merge_regions(document, identifiers, *, word_checker=None, reveal_span=None,
                       enabled=any(track["enabled"] for track in selected),
                       reviewed=all(track["reviewed"] for track in selected),
                       done=all(track.get("done", False) for track in selected), sample_background=True,
-                      review_reasons=sorted({reason for track in selected for reason in track["review_reasons"]}))
+                      review_reasons=sorted(reasons))
         # Pending review is represented by an absent status, as in OCR output.
         # Do not retain an accepted status copied from only the first element.
         merged.pop("review_status", None)

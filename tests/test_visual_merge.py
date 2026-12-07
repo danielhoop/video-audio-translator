@@ -217,7 +217,7 @@ class MergeTests(unittest.TestCase):
 
     def test_overlap_default_validation_and_saved_json_configuration(self):
         from video_audio_translator.visual_review_settings import merge_overlap, validate_merge_overlap
-        defaults = {'horizontal': {'value': 20, 'unit': 'px'}, 'vertical': {'value': -5, 'unit': 'px'}}
+        defaults = {'horizontal': {'value': -1.2, 'unit': '%'}, 'vertical': {'value': -1.2, 'unit': '%'}}
         self.assertEqual(merge_overlap(fixture()), defaults)
         legacy = fixture()
         legacy['processing']['visual_review'] = {'merge_overlap': {'value': 1, 'unit': '%'}}
@@ -252,8 +252,19 @@ class MergeTests(unittest.TestCase):
         settings['vertical']['value'] = -5.6
         self.assertEqual(merge_candidate_ids(data, 'horizontal'), {'s1', 's2'})
         settings['horizontal'] = {'value': 25.5, 'unit': '%'}
-        self.assertEqual(merge_detection_overlap(data)['horizontal']['value'], 25.5)
-        self.assertFalse(merge_candidate_ids(data, 'horizontal'))  # 25.5% of 80px is 20.4px, not 20px.
+        self.assertEqual(merge_detection_overlap(data)['horizontal'], {'value': 128, 'unit': 'px'})
+        self.assertFalse(merge_candidate_ids(data, 'horizontal'))  # 25.5% of the 500px frame width.
+
+    def test_default_frame_relative_gap_connects_both_documentary_layouts(self):
+        from video_audio_translator.visual_review_settings import merge_detection_overlap
+        from video_audio_translator.visual_merge import rectangle_overlap_matches
+        settings = merge_detection_overlap({'source': {'width': 1920, 'height': 1080}})
+        self.assertEqual(settings, {'horizontal': {'value': -23, 'unit': 'px'},
+                                    'vertical': {'value': -13, 'unit': 'px'}})
+        male = [308, 38, 663, 107]
+        for lower in ([392, 116, 839, 182], [389, 111, 1163, 187], [394, 118, 819, 181]):
+            self.assertTrue(rectangle_overlap_matches(male, lower, settings))
+        self.assertFalse(rectangle_overlap_matches(male, [392, 121, 839, 182], settings))
 
     def test_union_text_history_frame_lengths_and_raw_evidence(self):
         original = fixture()
@@ -330,6 +341,8 @@ class MergeTests(unittest.TestCase):
 
     def test_candidates_require_both_axes_and_simultaneous_display(self):
         data = fixture()
+        data['processing']['visual_review'] = {'merge_overlap': {
+            'horizontal': {'value': 20, 'unit': 'px'}, 'vertical': {'value': -5, 'unit': 'px'}}}
         self.assertEqual(merge_candidate_ids(data, 'vertical'), set())
         self.assertEqual(merge_candidate_ids(data, 'horizontal'), set())
         data['tracks'][1].update(bbox=[10, 50, 90, 80], polygon=[[10, 50], [90, 50], [90, 80], [10, 80]])
@@ -496,12 +509,14 @@ class MergeTests(unittest.TestCase):
             owner.refresh_list(force=True)
             self.assertFalse(owner.tree.get_children())
             dialog = ThresholdDialog(owner)
-            self.assertEqual(dialog.merge_overlap_values['horizontal'].get(), '20')
-            self.assertEqual(dialog.merge_overlap_values['vertical'].get(), '-5')
-            self.assertEqual(dialog.merge_overlap_units['horizontal'].get(), 'px')
-            self.assertEqual(dialog.merge_overlap_units['vertical'].get(), 'px')
+            self.assertEqual(dialog.merge_overlap_values['horizontal'].get(), '-1.2')
+            self.assertEqual(dialog.merge_overlap_values['vertical'].get(), '-1.2')
+            self.assertEqual(dialog.merge_overlap_units['horizontal'].get(), '%')
+            self.assertEqual(dialog.merge_overlap_units['vertical'].get(), '%')
             dialog.merge_overlap_values['horizontal'].set('-60')
             dialog.merge_overlap_units['horizontal'].set('px')
+            dialog.merge_overlap_values['vertical'].set('-5')
+            dialog.merge_overlap_units['vertical'].set('px')
             dialog.apply()
             self.assertEqual(set(owner.tree.get_children()), {'s1', 's2', 't1', 't2'})
             reopened = ThresholdDialog(owner)

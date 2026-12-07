@@ -1,10 +1,11 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Callable
 
 from ..options import BackendOption, discover_options, matches_type
 from ..backend_registry import configured_options, native_call
 from ..models import model_filenames
+from ..thread_settings import ThreadCount
 
 
 class FasterWhisperBackend:
@@ -27,8 +28,9 @@ class FasterWhisperBackend:
         )
         # Only expose loading knobs that cannot trigger downloads or replace input paths.
         load_options = discover_options(WhisperModel.__init__, "model", set())
-        for key in ("device_index", "cpu_threads", "num_workers"):
-            self.options[key] = load_options[key]
+        self.options["device_index"] = load_options["device_index"]
+        for key in ("cpu_threads", "num_workers"):
+            self.options[key] = replace(load_options[key], annotation=ThreadCount)
         self.options["vad_parameters"] = BackendOption("transcribe", dict, None)
         self.options.update(configured_options(self.configuration, self.options))
         self.vad_options = discover_options(VadOptions, "vad", set())

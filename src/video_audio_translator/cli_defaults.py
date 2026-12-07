@@ -14,7 +14,8 @@ TEXT_THREADS = "text-correction-translation-threads"
 
 RUN_DEFAULT_SOURCES = {
     **{key: ('translate-video-text', key) for key in (
-        'ocr-auto-reject', 'ocr-auto-correct', 'ocr-correction-backend', 'ocr-correction-backend-option')},
+        'ocr-scan-workers', 'ocr-threads', 'ocr-auto-reject', 'ocr-auto-correct', 'ocr-correction-backend',
+        'ocr-correction-backend-option')},
     **{key: ("transcribe", key) for key in (
         "input", "source-language", "compute-type", "audio-stream", "vad", "initial-prompt",
         "diarize", "diarization-model-path", "diarization-runtime-path", "diarization-device",
@@ -69,12 +70,22 @@ def default_value(action, raw, key: str, command: str, config: dict):
         return noise_volume(raw)
     if key == 'pronunciation-map' and command in ('synthesize', 'run') and raw is False:
         return Path('false')
-    if key in ("merge-horizontal-overlap", "merge-vertical-overlap"):
+    if key in ("ocr-auto-merge-horizontal-overlap", "ocr-auto-merge-vertical-overlap"):
         from .visual_review_settings import overlap_argument
         return overlap_argument(raw)
+    if key in ('ocr-phrase-merge-horizontal-distance', 'ocr-phrase-merge-vertical-tolerance'):
+        from .visual_phrase_merge import distance_argument
+        if type(raw) not in (int, float, str):
+            raise ValueError('Expected a distance in pixels or percent.')
+        return distance_argument(raw)
     if key == "render-threads" and raw is None:
         from .render_threads import default_render_threads
         return default_render_threads()
+    if key in (TEXT_THREADS, "ocr-threads", "ocr-scan-workers", "ocr-merge-workers", "render-threads"):
+        from .thread_settings import thread_setting
+        if type(raw) is float and raw.is_integer():
+            raw = int(raw)
+        return thread_setting(raw)
     if key in ("text-motion-distance-percent", "text-motion-max-position-percent"):
         from .visual_motion import distance_percent
         if type(raw) not in (int, float, str):
@@ -156,7 +167,7 @@ def default_value(action, raw, key: str, command: str, config: dict):
         raise ValueError("Speed must be in [0.5, 2].")
     if key in ("audio-stream", "device-index", "max-drift", "ocr-min-length", "context-units") and value < 0:
         raise ValueError("Expected a nonnegative number.")
-    if key in ("max-segments", "batch-size", TEXT_THREADS, "video-translation-interval", "ocr-threads", "ocr-merge-workers", "render-threads",
+    if key in ("max-segments", "batch-size", "video-translation-interval",
                "lookahead-seconds", "minimum-frames", "parent-position", "similar-frame-parent-position",
                "max-batch-characters", "timeout") and value <= 0:
         raise ValueError("Expected a positive integer.")
@@ -221,9 +232,13 @@ def _metadata_defaults(invocation: list[str] | None) -> dict:
         return {}
     input_path = input_path.expanduser().resolve()
     try:
-        if input_path.suffix.lower() != ".json" or not input_path.is_file():
+        if not input_path.name.lower().endswith((".json", ".json.gz")) or not input_path.is_file():
             return {}
-        document = json.loads(input_path.read_text(encoding="utf-8-sig"))
+        if input_path.name.lower().endswith(".json.gz"):
+            from .video_translation import load_json
+            document = load_json(input_path)
+        else:
+            document = json.loads(input_path.read_text(encoding="utf-8-sig"))
         if not isinstance(document, dict):
             return {}
         processing = document.get("processing", {})

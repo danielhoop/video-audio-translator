@@ -86,6 +86,23 @@ class PreviewLanguageTests(unittest.TestCase):
         self.assertEqual(render("en").tobytes(), target.tobytes())
         self.assertEqual(data, before)
 
+    def test_ocr_only_preview_renders_saved_source_by_default(self):
+        from PIL import Image
+        from video_audio_translator.visual_review_render import FinalTextPreview
+        from video_audio_translator.visual_text import DEFAULTS
+
+        data = fixture()
+        data["tracks"][0]["text"] = "Corrected OCR"
+        tracks = preview_tracks(data)
+        self.assertEqual(preview_languages(data), ("de",))
+        self.assertEqual(tracks[0]["translated_text"], "Corrected OCR")
+        self.assertFalse(tracks[1]["enabled"])
+        image = Image.new("RGB", (500, 200), "white")
+        result, _ = FinalTextPreview(None, {})._render(image, tracks, image.size,
+                                                      DEFAULTS, "sample-000001.jpg", 0)
+        self.assertNotEqual(result.tobytes(), image.tobytes())
+        self.assertNotIn("translated_text", data["tracks"][0])
+
     def test_language_preference_survives_family_undo_and_rejects_unknown_language(self):
         from test_visual_family_selection import family_document, name
         data = family_document()
@@ -137,6 +154,7 @@ class PreviewLanguageTests(unittest.TestCase):
                 source_path = Path(folder)/"source.json"
                 source_path.write_text(json.dumps(source), encoding="utf-8")
                 owner.load(source_path)
+                self.assertEqual(owner.render_language.get(), "de")
                 self.assertEqual(owner.render_language_box.winfo_manager(), "")
         finally:
             root.destroy()

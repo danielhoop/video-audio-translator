@@ -1,4 +1,4 @@
-"""Assemble independent fresh-OCR merges without reopening the source video."""
+"""Assemble independent merges from cached OCR or the original video."""
 
 import multiprocessing
 import sys
@@ -14,6 +14,7 @@ from .visual_merge_text import LocalMergeDictionary
 from .visual_merge_timing import overlap_components
 from .visual_review_settings import merge_detection_overlap
 from .visual_timeline import display_spans
+from .thread_settings import available_logical_cpus, resolve_thread_count
 
 
 @dataclass
@@ -45,16 +46,17 @@ def _component_layouts(document, components, evidence):
             members = tuple(identifiers)  # frame_index emits IDs in document order.
             by_members = layouts[owner]
             if members not in by_members:
-                by_members[members] = _Layout(dict(name=frame['name'], timestamp=frame['timestamp'],
-                                                   track_ids=members))
+                by_members[members] = _Layout({**{key: frame[key] for key in
+                    ('name', 'id', 'image', 'timestamp', 'pts', 'time_base') if key in frame},
+                    'track_ids': members})
             for box, reading in crops.items():
                 by_members[members].crops.setdefault(box, (frame, reading))
     return layouts
 
 
-def _merge_batch(context, config, language_config, jobs, progress):
-    checker = LocalMergeDictionary(language_config=language_config, config=config)
-    recognizer = ManualOCR(config=config)
+def _merge_batch(context, config, language_config, jobs, progress, *, existing=False, config_path=None):
+    checker = LocalMergeDictionary(config_path=config_path, language_config=language_config, config=config)
+    recognizer = ManualOCR(config_path=config_path, config=config)
     output = []
     completed = 0
     for tracks, layouts in jobs:
@@ -70,7 +72,8 @@ def _merge_batch(context, config, language_config, jobs, progress):
             # other merges do not need this group's proposed changes.
             selected = [inputs[identifier] for identifier in group]
             merged_document, _, merged_id = merge_regions(
-                dict(context, tracks=selected), group, word_checker=checker, finalize=False)
+                dict(context, tracks=selected), group, word_checker=checker, finalize=False,
+                flatten_existing=not existing)
             merged = merged_document['tracks'][-1]
             box = tuple(merged['bbox'])
             matches = (layouts[name].crops[box] for name in plan.common_frames(group) if box in layouts[name].crops)
@@ -83,8 +86,23 @@ def _merge_batch(context, config, language_config, jobs, progress):
                 queue_merge_ocr(single, merged_id, frame=frame)
                 merged['_merge_ocr_translate'] = False
                 merged = recognizer.apply(single)['tracks'][0]
+            elif existing:
+                frame = min((layouts[name].first_frame for name in plan.common_frames(group)),
+                            key=lambda item: (item['timestamp'], item['name']))
+                recognizer.merge_results = {}
+                single = dict(context, tracks=[merged])
+                reviewed_text = any(track.get('enabled', True) and
+                                    (track.get('reviewed') or track.get('done')) for track in selected)
+                curated = {key: merged.get(key) for key in ('text', 'raw_text', 'review_reasons')}
+                queue_merge_ocr(single, merged_id, frame=frame)
+                merged['_merge_ocr_translate'] = False
+                merged = recognizer.apply(single)['tracks'][0]
+                if reviewed_text and not merged.get('manual_ocr_error'):
+                    merged['merge_ocr_candidate'] = {'text': merged['text'], 'confidence': merged.get('confidence')}
+                    merged.update(curated)
             merged['automatic_merge'] = True
-            output.append((group[0], merged, match is None))
+            output.append((group[0], merged, match is None and
+                           (not existing or bool(merged.get('manual_ocr_error')))))
         completed += len(tracks)
         progress(completed)
     return output
@@ -98,16 +116,15 @@ def _initialize_worker(progress):
     _worker_progress = progress
 
 
-def _merge_worker(index, context, config, language_config, jobs):
+def _merge_worker(index, context, config, language_config, jobs, existing, config_path):
     def report(completed):
         _worker_progress[index] = completed
 
-    return _merge_batch(context, config, language_config, jobs, report)
+    return _merge_batch(context, config, language_config, jobs, report, existing=existing, config_path=config_path)
 
 
-def merge_fresh_tracks(document, tracks, evidence, config, requested_workers, *, progress):
+def merge_fresh_tracks(document, tracks, evidence, config, requested_workers, *, progress, existing=False, config_path=None):
     from .language_config import language_config_path
-    from .video_translation import available_ocr_threads
 
     # Frame inventory includes hidden occurrences for review. Use the same
     # visibility here so every possible merge stays within one component.
@@ -126,7 +143,8 @@ def merge_fresh_tracks(document, tracks, evidence, config, requested_workers, *,
     def weight(job):
         return sum(1 + len(track.get('observations', ())) for track in job[0]) + len(job[1])
 
-    workers = min(requested_workers, available_ocr_threads(), len(jobs))
+    available = available_logical_cpus()
+    workers = min(resolve_thread_count(requested_workers, available=available), available, len(jobs))
     if sys.platform == 'win32':
         workers = min(workers, 61)  # ProcessPoolExecutor's Windows limit.
     batches = [[] for _ in range(workers)]
@@ -142,14 +160,14 @@ def merge_fresh_tracks(document, tracks, evidence, config, requested_workers, *,
     progress(0, total, workers)
     if workers == 1:
         proposals = _merge_batch(context, config, dictionary, batches[0],
-                                 lambda completed: progress(completed, total, workers))
+                                 lambda completed: progress(completed, total, workers), existing=existing, config_path=config_path)
     else:
         proposals = []
         spawn = multiprocessing.get_context('spawn')
         completed = spawn.Array('q', workers)
         with ProcessPoolExecutor(max_workers=workers, mp_context=spawn, initializer=_initialize_worker,
                                  initargs=(completed,)) as pool:
-            pending = {pool.submit(_merge_worker, index, context, config, dictionary, batch)
+            pending = {pool.submit(_merge_worker, index, context, config, dictionary, batch, existing, config_path)
                        for index, batch in enumerate(batches)}
             while pending:
                 done, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)

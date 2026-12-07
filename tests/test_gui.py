@@ -126,6 +126,20 @@ class CommandTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_discovery_uses_names_without_opening_contents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            names = ("film.de.transcript.json", "film.en.translation.1-2.json",
+                     "film.de.visuals.json.gz", "film.en.visuals.json.review.sqlite", "film.fr.json")
+            for name in names:
+                (root / name).touch()
+            with patch("pathlib.Path.open", side_effect=AssertionError("file content was opened")):
+                inventory = discover(root)
+            self.assertEqual({item.path.name for item in inventory.candidates}, set(names))
+            legacy = root / "film.fr.json"
+            self.assertIn(legacy, [item.path for item in suggestions(inventory, "transcript", root)])
+            self.assertIn(legacy, [item.path for item in suggestions(inventory, "translated", root)])
+
     def test_review_command_help_uses_visual_json_input(self):
         from video_audio_translator.visual_review import ReviewWindow
         path = Path("reviewed.visual.en.json")
@@ -165,6 +179,16 @@ class DiscoveryTests(unittest.TestCase):
             inventory = discover(root)
             self.assertEqual([item.path for item in suggestions(inventory, "visual", root)], [path])
 
+    def test_compressed_visual_is_suggested_but_scan_checkpoint_is_not(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            content = json.dumps({"kind": "visual-text", "stage": "ocr", "tracks": []}).encode()
+            visual = root / "movie.de.visuals.json.gz"
+            visual.write_bytes(gzip.compress(content))
+            (root / "movie.de.visuals.ocr-scan.json.gz").write_bytes(gzip.compress(content))
+            self.assertEqual([item.path for item in suggestions(discover(root), "visual", root)], [visual])
+
     def test_classification_ranking_nested_generated_folder_and_exclusions(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -177,8 +201,8 @@ class DiscoveryTests(unittest.TestCase):
                 path.write_text(json.dumps(data), encoding="utf-8")
                 return path
             base = {"schema_version": "1.0", "source": {"path": str(media)}, "segments": [], "language": "de"}
-            original = write("movie.de.json", base)
-            translated = write("movie.en.json", {**base, "original_transcription": base, "language": "en"})
+            original = write("movie.de.transcript.json", base)
+            translated = write("movie.en.translation.json", {**base, "original_transcription": base, "language": "en"})
             write("movie.en.voices.json", {**base, "task": "synthesize"})
             visual = write("movie.visual.en.json", {"kind": "visual-text", "stage": "translated", "tracks": []})
             write("config.json", {"models": {}})

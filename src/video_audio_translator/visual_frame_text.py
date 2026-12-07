@@ -36,3 +36,55 @@ def update_frame_text_lengths(document):
               for frame in frame_index(document)}
     return dict(document, frame_text_lengths={"version": 1, "separator": "\n", "enabled_only": True,
                                              "exclude_outdated_translations": False, "frames": frames})
+
+
+class FrameTextLengthCache:
+    """Reuse frame membership when edits only change text or review decisions."""
+
+    def __init__(self):
+        self.document = None
+        self.frames = None
+        self.track_frames = None
+
+    def update(self, document):
+        from .visual_review import frame_index
+
+        previous = self.document
+        tracks = document["tracks"]
+        old_tracks = previous["tracks"] if previous is not None else []
+        membership_fields = ("id", "start", "end", "display_spans", "observations",
+                             "inserted_observations", "review_frame", "review_image")
+        changed = []
+        reusable = (previous is not None and len(tracks) == len(old_tracks)
+                    and previous.get("frame_ocr") is document.get("frame_ocr"))
+        if reusable:
+            for old, new in zip(old_tracks, tracks):
+                if old is new:
+                    continue
+                if any(old.get(key) != new.get(key) for key in membership_fields):
+                    reusable = False
+                    break
+                if old != new:
+                    changed.append(new["id"])
+        if not reusable:
+            self.frames = frame_index(document)
+            self.track_frames = {}
+            for frame in self.frames:
+                for identifier in frame["track_ids"]:
+                    self.track_frames.setdefault(identifier, []).append(frame)
+            affected = self.frames
+            lengths = {}
+        else:
+            names = {frame["name"] for identifier in changed
+                     for frame in self.track_frames.get(identifier, ())}
+            affected = [frame for frame in self.frames if frame["name"] in names]
+            lengths = dict(previous["frame_text_lengths"]["frames"])
+        by_id = {track["id"]: track for track in tracks}
+        for frame in affected:
+            lengths[frame["name"]] = current_frame_lengths(
+                (by_id[identifier] for identifier in frame["track_ids"] if identifier in by_id),
+                timestamp=frame["timestamp"])
+        result = dict(document, frame_text_lengths={"version": 1, "separator": "\n", "enabled_only": True,
+                                                    "exclude_outdated_translations": False, "frames": lengths})
+        self.document = result
+        return result

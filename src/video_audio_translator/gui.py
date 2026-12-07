@@ -4,6 +4,7 @@ import argparse
 import os
 import queue
 import threading
+from functools import lru_cache
 from pathlib import Path
 
 from .gui_commands import (PIPELINE_STEPS, actions, choices, command_arguments, default_label, form_actions,
@@ -17,6 +18,14 @@ from .gui_process import CommandProcess
 MAIN_WORKFLOW = ("transcribe", "diarize", "review-transcript",
                  "sync-srt-to-json", "translate", "assess-translation", "review-translation", "dictionary", "prepare-speech", "synthesize",
                  "translate-video-text", "correct-visual-text", "harmonize-video-text", "group-similar-frames", "review-video-text", "mirror-config", "mux")
+
+
+@lru_cache(maxsize=1)
+def _command_help_map():
+    from .cli import build_parser
+    parent = build_parser(use_config_defaults=False)
+    sub = next(item for item in parent._actions if isinstance(item, argparse._SubParsersAction))
+    return {item.dest: item.help for item in sub._choices_actions}
 
 
 def selectable_label(parent, **options):
@@ -192,7 +201,7 @@ class Launcher:
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.scan_poll_after = root.after(100, self.poll_scan)
         self.cwd.trace_add("write", self.schedule_save_cwd)
-        self.schedule_save_cwd()
+        self.update_cwd_warning()
         if self.selection.get():
             self.scan()
 
@@ -209,11 +218,7 @@ class Launcher:
     def command_help(self, name):
         if name == "review-video-text":
             return "Open the existing video-text review GUI to accept, edit or reject visual text."
-        # Subparser help is defined on the parent's pseudo-actions.
-        from .cli import build_parser
-        parent = build_parser(use_config_defaults=False)
-        sub = next(item for item in parent._actions if isinstance(item, argparse._SubParsersAction))
-        return next((item.help for item in sub._choices_actions if item.dest == name), "")
+        return _command_help_map().get(name, "")
 
     def choose_file(self):
         from tkinter import filedialog
@@ -730,6 +735,7 @@ class CommandForm:
                     self.auto_inputs[name] = value
 
     def pick_suggestion(self, action):
+        from datetime import datetime
         import tkinter as tk
         from tkinter import ttk
         self.refresh_suggestions()
@@ -740,10 +746,10 @@ class CommandForm:
         dialog.transient(self.window)
         body = ttk.Frame(dialog, padding=12)
         body.pack(fill="both", expand=True)
-        selectable_label(body, text="Ranked by selected file, source metadata, generated-folder naming and target language.", wraplength=950).pack(anchor="w")
-        table = ttk.Treeview(body, columns=("kind", "language", "path"), show="headings", selectmode="browse")
-        for name, width in (("kind", 140), ("language", 75), ("path", 710)):
-            table.heading(name, text=name.title())
+        selectable_label(body, text="Files are sorted by last modified time, newest first.", wraplength=950).pack(anchor="w")
+        table = ttk.Treeview(body, columns=("kind", "language", "edited", "path"), show="headings", selectmode="browse")
+        for name, width in (("kind", 120), ("language", 75), ("edited", 140), ("path", 550)):
+            table.heading(name, text="Last edited" if name == "edited" else name.title())
             table.column(name, width=width)
         bar = ttk.Scrollbar(body, orient="vertical", command=table.yview)
         table.configure(yscrollcommand=bar.set)
@@ -761,10 +767,26 @@ class CommandForm:
                 return str(path)
             shortened = [part[:15] + "..." if len(part) > 15 else part for part in parts[:-1]]
             return "\\".join(([prefix] if prefix else []) + shortened + [parts[-1]])
+        modified = {}
         for index, item in enumerate(ranked):
-            table.insert("", "end", iid=str(index), values=(item.kind, item.language, preview_path(item.path)))
+            try:
+                timestamp = item.path.stat().st_mtime
+                edited = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+            except (OSError, OverflowError, ValueError):
+                timestamp, edited = None, ""
+            modified[str(index)] = timestamp
+            table.insert("", "end", iid=str(index), values=(item.kind, item.language, edited, preview_path(item.path)))
+
+        def sort_edited(reverse=True):
+            rows = list(table.get_children())
+            rows.sort(key=lambda row: (modified[row] is not None, modified[row] or 0), reverse=reverse)
+            for position, row in enumerate(rows):
+                table.move(row, "", position)
+            table.heading("edited", command=lambda: sort_edited(not reverse))
+
+        sort_edited()
         if ranked:
-            table.selection_set("0")
+            table.selection_set(table.get_children()[0])
         else:
             selectable_label(body, text="No matching files found. Wait for the scan, rescan from the main screen, or browse manually.").pack(anchor="w")
 
@@ -785,7 +807,7 @@ class CommandForm:
         if self.command in ('dictionary', 'review-translation') and name == 'input':
             options['filetypes'] = [('Translated JSON', '*.json')]
         if self.command == 'assess-translation' and name in ('input', 'source-input'):
-            options['filetypes'] = [('Speech or visual JSON', '*.json')]
+            options['filetypes'] = [('Speech or visual files', '*.json *.json.gz *.sqlite *.sqlite3')]
         if "model-path" in name or name in ("review-directory", "adapter-directory"):
             value = filedialog.askdirectory(**options)
         elif self.command == "mirror-config" and name == "output":

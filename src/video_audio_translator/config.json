@@ -303,7 +303,7 @@
       "output": null,
       "merge-existing": null,
       "ocr-auto-merge": true,
-      "ocr-merge-workers": 4,
+      "ocr-merge-workers": "75%",
       "ocr-auto-reject": true,
       "ocr-auto-correct": true,
       "ocr-correction-backend": null,
@@ -315,8 +315,11 @@
       "text-harmonization-lookahead-seconds": null,
       "text-gap-fill-lookahead-frames": null,
       "text-gap-fill-lookahead-seconds": null,
-      "merge-horizontal-overlap": "20px",
-      "merge-vertical-overlap": "-5px",
+      "ocr-auto-merge-horizontal-overlap": "-1.2%",
+      "ocr-auto-merge-vertical-overlap": "-1.2%",
+      "ocr-intelligent-phrase-merge": true,
+      "ocr-phrase-merge-horizontal-distance": "5%",
+      "ocr-phrase-merge-vertical-tolerance": "1%",
       "merge-remove-hyphen": true,
       "merge-dictionary-check": true,
       "merge-auto-translate": true,
@@ -349,7 +352,8 @@
       "ocr-include-stage": "single",
       "ocr-rotation": "90,270",
       "ocr-auto-concat": true,
-      "ocr-threads": 4,
+      "ocr-scan-workers": "75%",
+      "ocr-threads": "75%",
       "render-threads": null,
       "render-text-motion": true,
       "translation-backend": null,
@@ -428,6 +432,8 @@
               "max"
             ]
           },
+          "retry_effort_1": {"target": "correct", "type": "str", "default": "medium", "choices": ["low", "medium", "high", "xhigh", "max"]},
+          "retry_effort_2": {"target": "correct", "type": "str", "default": "high", "choices": ["low", "medium", "high", "xhigh", "max"]},
           "executable": {
             "target": "correct",
             "type": "str",
@@ -616,6 +622,8 @@
               "max"
             ]
           },
+          "retry_effort_1": {"target": "translate", "type": "str", "default": "medium", "choices": ["low", "medium", "high", "xhigh", "max"]},
+          "retry_effort_2": {"target": "translate", "type": "str", "default": "high", "choices": ["low", "medium", "high", "xhigh", "max"]},
           "executable": {
             "target": "translate",
             "type": "str",
@@ -1006,8 +1014,8 @@
             "target": "options"
           },
           "threads": {
-            "type": "int",
-            "default": 4,
+            "type": "thread-count",
+            "default": "75%",
             "minimum": 1,
             "maximum": 64,
             "target": "options"

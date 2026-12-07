@@ -387,11 +387,11 @@ def rebuild_families(document, config):
 
 def run_harmonize(args):
     from .backend_registry import read_config
-    from .video_translation import load_json, validate_visual, save_json
+    from .video_translation import is_visual_json_path, load_json, validate_visual, save_json
     from .output import check_outputs
     source = args.input.expanduser().resolve()
     output = (args.output or source.with_name(source.stem + ".harmonized.json")).expanduser().resolve()
-    if output.suffix.lower() != ".json" or output == source:
+    if not is_visual_json_path(output) or output == source:
         raise ValueError("Choose a separate --output JSON; the input is preserved.")
     document = validate_visual(load_json(source))
     config = read_config(args.config_path)
@@ -399,7 +399,7 @@ def run_harmonize(args):
     overwrite = check_outputs((output,), source, None, args.overwrite)
     updated = prepare_harmonization(document, settings, config)
     validate_visual(updated)
-    save_json(output, updated, overwrite)
+    save_json(output, updated, overwrite, review_source=source)
     groups = updated["processing"]["visual_review"]["text_harmonization"]["groups"]
     print(f"Saved {len(groups)} harmonized text spans: {output}")
     return 0

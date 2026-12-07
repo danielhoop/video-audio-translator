@@ -97,21 +97,27 @@ def source_pieces(segment: dict, backend):
     if not text:
         return
     limit = backend.settings["max_input_tokens"]
+    if backend.token_count(text) <= limit:
+        yield {"start": segment["start"], "end": segment["end"], "source_text": text,
+               "source_segment_ids": segment.get("_source_segment_ids", [segment["id"]]),
+               "speaker_id": segment.get("speaker_id", 0), "timing_approximate": False}
+        return
     chunks = []
-    current = []
-    for word in text.split():
-        candidate = " ".join([*current, word])
+    current = ""
+    for match in re.finditer(r"\s*\S+", text):
+        word = match.group()
+        candidate = current + word
         if backend.token_count(candidate) > limit:
             if not current:
                 raise ValueError(f"A single word in {segment['id']} exceeds max_input_tokens.")
-            chunks.append(" ".join(current))
-            current = [word]
+            chunks.append(current)
+            current = word
             if backend.token_count(word) > limit:
                 raise ValueError(f"A single word in {segment['id']} exceeds max_input_tokens.")
         else:
-            current.append(word)
+            current = candidate
     if current:
-        chunks.append(" ".join(current))
+        chunks.append(current)
     total = sum(len(chunk) for chunk in chunks)
     offset = 0
     duration = segment["end"] - segment["start"]
@@ -243,7 +249,7 @@ def run_translation(args) -> int:
             print(format_progress(100, time.monotonic()-started, "Translation",
                                   f"{resumed_units}/{len(units)} units | cached"), file=sys.stderr, flush=True)
         parallel_values = None
-        if threads > 1:
+        if threads > 1 or (args.resume and adapter.name == 'codex'):
             parallel_values, journals = translate_blocks(backend, units, threads=threads,
                 batch_size=batch_size, checkpoint_path=checkpoint_path, signature=signature,
                 resume=args.resume, start=resumed_units, progress_started=started)

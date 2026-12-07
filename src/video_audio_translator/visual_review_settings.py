@@ -96,16 +96,21 @@ def merge_overlap(document):
     saved = document.get("processing", {}).get("visual_review", {}).get("merge_overlap")
     # A former shared threshold does not override the new independent defaults.
     if saved is None or (isinstance(saved, dict) and set(saved) == {"value", "unit"}):
-        saved = {"horizontal": {"value": 20, "unit": "px"}, "vertical": {"value": -5, "unit": "px"}}
+        saved = {"horizontal": {"value": -1.2, "unit": "%"}, "vertical": {"value": -1.2, "unit": "%"}}
     return validate_merge_overlap(saved)
 
 
 def merge_detection_overlap(document):
-    """Keep configured decimals intact, rounding pixels only for detection."""
+    """Resolve frame-relative percentages to pixel thresholds for detection."""
     settings = merge_overlap(document)
-    for setting in settings.values():
-        if setting["unit"] == "px":
-            setting["value"] = int(round(setting["value"]))
+    for axis, setting in settings.items():
+        if setting["unit"] == "%":
+            dimension = document.get("source", {}).get("width" if axis == "horizontal" else "height")
+            if not isinstance(dimension, (int, float)) or isinstance(dimension, bool) or not math.isfinite(dimension) or dimension <= 0:
+                raise ValueError("Frame width and height are required to resolve percentage merge thresholds.")
+            setting["value"] = setting["value"] * dimension / 100
+            setting["unit"] = "px"
+        setting["value"] = int(round(setting["value"]))
     return settings
 
 

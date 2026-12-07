@@ -9,6 +9,8 @@ import typing
 from dataclasses import dataclass
 from difflib import get_close_matches
 
+from .thread_settings import ThreadCount, resolve_thread_count, thread_setting
+
 
 @dataclass(frozen=True)
 class BackendOption:
@@ -20,6 +22,10 @@ class BackendOption:
 
 
 def validate_option_range(name: str, value: object, spec: BackendOption) -> None:
+    if spec.annotation is ThreadCount and isinstance(value, str):
+        value = thread_setting(value)
+        if isinstance(value, str):
+            return  # Percentages are bounded by the CPUs available at runtime.
     if spec.minimum is not None and value < spec.minimum:
         raise ValueError(f"Option {name!r} must be at least {spec.minimum:g}.")
     if spec.maximum is not None and value > spec.maximum:
@@ -27,6 +33,16 @@ def validate_option_range(name: str, value: object, spec: BackendOption) -> None
 
 
 def matches_type(value: object, annotation: object) -> bool:
+    if annotation is ThreadCount:
+        if type(value) is int:
+            return value >= 0
+        if isinstance(value, str) and value.strip().endswith("%"):
+            try:
+                thread_setting(value)
+            except ValueError:
+                return False
+            return True
+        return False
     if annotation is typing.Any:
         return True
     if annotation is type(None):
@@ -49,6 +65,8 @@ def matches_type(value: object, annotation: object) -> bool:
 
 
 def describe_type(annotation: object) -> str:
+    if annotation is ThreadCount:
+        return "an integer count or CPU percentage"
     return str(annotation).replace("typing.", "").replace("<class '", "").replace("'>", "")
 
 
@@ -91,5 +109,5 @@ def parse_options(raw_options: list[str], specs: dict[str, BackendOption]) -> di
                 f"got {text!r}. Use JSON syntax for booleans, numbers, lists and objects."
             )
         validate_option_range(key, value, specs[key])
-        values[key] = value
+        values[key] = resolve_thread_count(value) if specs[key].annotation is ThreadCount and isinstance(value, str) else value
     return values

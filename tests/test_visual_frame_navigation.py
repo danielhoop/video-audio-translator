@@ -159,6 +159,25 @@ class FrameNavigationTests(unittest.TestCase):
         self.assertEqual(browser.tree.focus(),"sample-000001.jpg")
         self.assertFalse(browser.focus_frame("missing.jpg"))
 
+    def test_double_click_returns_to_filtered_frame_and_raises_browser(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        track = self.owner.session.track('text-000001')
+        track['end'] = 2
+        self.owner.set_selected_frames_filter(['sample-000002.jpg'])
+        self.owner._image_selection_context = (self.owner.session, 'text-000001', 'sample-000001.jpg')
+        self.owner.open_frames(name='sample-000001.jpg')
+        browser = self.owner._frame_browser
+        browser.window.lower(self.root)
+        with patch.object(self.owner.tree, 'identify_row', return_value='text-000001'), \
+             patch.object(browser.window, 'lift', wraps=browser.window.lift) as lift, \
+             patch.object(browser.tree, 'focus_set', wraps=browser.tree.focus_set) as focus:
+            self.owner.open_text_frame(SimpleNamespace(y=0))
+        self.assertEqual(browser.tree.focus(), 'sample-000002.jpg')
+        self.assertEqual(browser.tree.selection(), ('sample-000002.jpg',))
+        lift.assert_called_once()
+        focus.assert_called_once()
+
     def test_contains_accepted_text_uses_inclusion_even_when_not_reviewed(self):
         self.owner.open_frames()
         browser = self.owner._frame_browser

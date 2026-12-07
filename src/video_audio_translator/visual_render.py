@@ -281,27 +281,40 @@ def make_patch(track, dimensions, font_path, settings):
         _text_resources.last_recipe = recipe_key, recipe
         return paint_text_recipe(recipe, font_path, font_identity, background, foreground, ratio, fallback)
     draw = ImageDraw.Draw(Image.new("L", (1, 1)))
-    for size in range(max_size, minimum_size-1, -1):
+    best = None
+    low, high = minimum_size, max_size
+    while low <= high:
+        size = (low + high) // 2
         font = render_font(font_path, size, font_identity)
         spacing = max(1, round(size*0.15))
         wrapped = wrap_text(draw, text, font, width-2*pad)
-        if wrapped is None:
-            continue
-        extent = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
+        extent = (draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
+                  if wrapped is not None else None)
+        fits = (extent is not None and extent[2]-extent[0] <= width-2*pad
+                and extent[3]-extent[1] <= height-2*pad)
+        if fits:
+            best = size, font, wrapped, extent
+            low = size+1
+        else:
+            high = size-1
+    if best is not None:
+        size, font, wrapped, extent = best
+        spacing = max(1, round(size*0.15))
         tw, th = extent[2]-extent[0], extent[3]-extent[1]
-        if tw <= width-2*pad and th <= height-2*pad:
-            validate_font_characters(font, text)
-            multiline = "\n" in wrapped
-            left = pad if multiline else (width-tw)/2
-            layout = {"font_size": size, "lines": wrapped.splitlines(), "bbox": box,
-                      "background": background, "foreground": foreground,
-                      "contrast": ratio, "color_fallback": fallback, "enlarged": False}
-            remember_text_recipe(recipe_key, ((width, height), (left-extent[0], (height-th)/2-extent[1]),
-                                 wrapped, size, spacing, "left" if multiline else "center", layout, th, pad))
-            return paint_text_recipe(_text_resources.last_recipe[1], font_path, font_identity,
-                                     background, foreground, ratio, fallback)
+        validate_font_characters(font, text)
+        multiline = "\n" in wrapped
+        left = pad if multiline else (width-tw)/2
+        layout = {"font_size": size, "lines": wrapped.splitlines(), "bbox": box,
+                  "background": background, "foreground": foreground,
+                  "contrast": ratio, "color_fallback": fallback, "enlarged": False}
+        remember_text_recipe(recipe_key, ((width, height), (left-extent[0], (height-th)/2-extent[1]),
+                             wrapped, size, spacing, "left" if multiline else "center", layout, th, pad))
+        return paint_text_recipe(_text_resources.last_recipe[1], font_path, font_identity,
+                                 background, foreground, ratio, fallback)
     # The last attempt always uses the minimum font. Keep it when expanding;
     # retrying a larger font would make the fallback unnecessarily obtrusive.
+    font = render_font(font_path, minimum_size, font_identity)
+    spacing = max(1, round(minimum_size*0.15))
     validate_font_characters(font, text)
     box, wrapped, extent, growth = enlarged_layout(draw, text, font, original_box, dimensions, pad, spacing)
     width, height = box[2]-box[0], box[3]-box[1]

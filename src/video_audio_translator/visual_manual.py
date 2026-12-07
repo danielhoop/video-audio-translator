@@ -4,6 +4,14 @@ import copy
 import uuid
 from pathlib import Path
 
+from .visual_merge_text import UNCERTAIN_READING_ORDER
+
+
+def frame_reference(frame):
+    """Keep frame identity and seek information without copying OCR and membership lists."""
+    return {key: frame[key] for key in ('id', 'name', 'timestamp', 'pts', 'time_base', 'image')
+            if key in frame}
+
 
 def queue_merge_ocr(document, identifier, *, frame_document=None, frame=None):
     """Use rectangle OCR, retaining ordered text only as a fallback."""
@@ -20,12 +28,15 @@ def queue_merge_ocr(document, identifier, *, frame_document=None, frame=None):
     track['_merge_ocr_fallback'] = track['text']
     track['_merge_ocr_translate'] = auto_translate_after_merge(document)
     track['text'] = ''
-    track['review_frame'] = copy.deepcopy(frame)
+    track['review_frame'] = frame_reference(frame)
     track['_manual_ocr_request'] = uuid.uuid4().hex
     track.pop('_translation_request', None)
     if track.get('translated_text'):
         track['translation_outdated'] = True
+    uncertain_order = UNCERTAIN_READING_ORDER in track.get('review_reasons', [])
     track['review_reasons'] = ['merge-ocr-pending']
+    if uncertain_order:
+        track['review_reasons'].append(UNCERTAIN_READING_ORDER)
 
 
 def add_region(document, frame_name, box, rotation=0, scope="Single frame"):
@@ -63,7 +74,7 @@ def add_region(document, frame_name, box, rotation=0, scope="Single frame"):
                  text="", raw_text="", confidence=0.0, line_count=1, lines=[],
                  language=document["source_language"], enabled=True, reviewed=False,
                  review_reasons=["manual-ocr-pending"], observations=[],
-                 review_frame=copy.deepcopy(frame), review_image=frame.get("image"),
+                 review_frame=frame_reference(frame), review_image=frame.get("image"),
                  sample_background=True, style={}, _manual_ocr_request=uuid.uuid4().hex)
     working = dict(document, tracks=[*document["tracks"], track])
     working.pop("frame_text_lengths", None)
@@ -220,9 +231,19 @@ class ManualOCR:
                 if len(self.completed) > 1000:
                     self.completed.pop(next(iter(self.completed)))
             result, error = self.completed[request]
-            if '_merge_ocr_fallback' in original and (error or not result.get('text', '').strip()):
+            fallback = original.get('_merge_ocr_fallback', '')
+            # A multiline crop can occasionally be misread as a short fragment.
+            # Only reject a nonempty result when both signals are poor; different
+            # OCR runs can legitimately produce different text and line breaks.
+            compact = lambda value: sum(char.isalnum() for char in value)
+            poor_merge = (fallback and result.get('text', '').strip()
+                          and result.get('confidence', 1.0) < 0.5
+                          and compact(result['text']) < compact(fallback) * 0.5)
+            used_fallback = fallback and (error or not result.get('text', '').strip() or poor_merge)
+            if used_fallback:
                 result = dict(text=original['_merge_ocr_fallback'])
-                error = error or 'OCR returned no text; used ordered constituent text.'
+                error = error or ('OCR returned a short, low-confidence result; used ordered constituent text.'
+                                  if poor_merge else 'OCR returned no text; used ordered constituent text.')
             track = dict(original, **result)
             track.pop('_merge_ocr_fallback', None)
             translate_merge = track.pop('_merge_ocr_translate', True)
@@ -236,6 +257,8 @@ class ManualOCR:
             track["last_manual_ocr_request"] = request
             track["review_reasons"] = (["manual-ocr-error"] if error else
                                        ["manual-text-required"] if not track["text"] else [])
+            if used_fallback and UNCERTAIN_READING_ORDER in original.get("review_reasons", []):
+                track["review_reasons"].append(UNCERTAIN_READING_ORDER)
             if error:
                 track["manual_ocr_error"] = error
             if (stage == "single" and not error and track["text"].strip() and include is not None

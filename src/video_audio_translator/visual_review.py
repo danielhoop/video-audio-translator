@@ -164,32 +164,59 @@ def frame_index(document):
     return sorted(frames.values(), key=lambda item: (item["timestamp"], item["name"]))
 
 
+class ReviewAction(list):
+    """An action reference retained by the open frame transfer dialog."""
+
+    def __init__(self, undo):
+        super().__init__((key, None) for key, _ in undo)
+        self.applied = True
+
+
 class ReviewSession:
-    def __init__(self, path, review_directory=None, config_path=None):
-        from .video_translation import validate_visual
+    def __init__(self, path, review_directory=None, config_path=None, *, use_sqlite=False):
+        from .video_translation import parse_json_bytes, validate_visual
 
         self.path = Path(path).expanduser().resolve()
         self.config_path = config_path
-        raw = self.path.read_bytes()
-        def reject_constant(value):
-            raise ValueError(f"Nonfinite JSON number: {value}")
-        self.document = json.loads(raw.decode("utf-8-sig"),parse_constant=reject_constant)
+        from .visual_review_store import ReviewStore
+        from .visual_review_serialization import ReviewTimestampCache
+        sqlite_input = self.path.suffix.lower() in (".sqlite", ".sqlite3")
+        self.store = ReviewStore(self.path if sqlite_input else ReviewStore.path_for(self.path)) if use_sqlite or sqlite_input else None
+        fresh = self.store is not None and not sqlite_input and not self.store.path.exists()
+        if self.store is not None and not fresh:
+            self.path, self.fingerprint, self.document = self.store.load()
+            from .visual_review_store import fingerprint
+            current = fingerprint(self.path)
+            if current is not None and current != self.fingerprint:
+                raise ValueError(
+                    f"The source JSON changed after this review workspace was created: {self.path}\n"
+                    f"The workspace and its review edits remain in {self.store.path}. "
+                    "Open a separate copy of the JSON to review the updated text."
+                )
+        else:
+            raw = self.path.read_bytes()
+            self.document = parse_json_bytes(raw)
+            self.fingerprint = hashlib.sha256(raw).hexdigest()
         validate_visual(self.document)
         from .backend_registry import read_config
         from .visual_review_settings import apply_review_defaults
         self.document = apply_review_defaults(self.document, read_config(config_path))
-        self.fingerprint = hashlib.sha256(raw).hexdigest()
-        self.backup_path = self.path.with_name(self.path.stem + ".review-backup.json")
+        self.edit_timestamps = ReviewTimestampCache() if self.store is not None else None
+        if fresh:
+            self.document = self.edit_timestamps.normalize(self.document)
+            validate_visual(self.document)
+            self.store.create(self.path, self.fingerprint, self.document)
+        if self.edit_timestamps is not None:
+            self.edit_timestamps.seed(self.document)
+        self.backup_path = self.path.with_name(self.path.stem + (
+            ".review-backup.json.gz" if self.path.name.lower().endswith(".json.gz") else ".review-backup.json"))
         self.undo_stack = []
+        self._history_entries = {}
         self.save_queue = None
         self.original_frames = {}
-        recorded = self.document.get("processing", {}).get("review_directory")
-        candidates = [Path(recorded)] if recorded else []
-        if recorded:
-            candidates.append(self.path.parent / recorded.replace("\\", "/").rsplit("/",1)[-1])
-        candidates.append(self.path.with_suffix(".review"))
+        from .visual_review_frames import resolve_review_directory
         self.review_directory = (Path(review_directory).expanduser().resolve() if review_directory else
-                                 next((p for p in candidates if p.is_dir()), candidates[0]))
+                                 resolve_review_directory(self.document, self.path))
         self._sample_times = None
 
     def track(self, identifier):
@@ -310,18 +337,27 @@ class ReviewSession:
             self.commit_frame_transfer(working, previous, propagate=False)
         return len(previous)
 
-    def _commit(self):
+    def _commit(self, *, action=None):
+        if self.store is not None:
+            self.document = self.edit_timestamps.normalize(self.document)
+            self.edit_timestamps.seed(self.document)
+            if self.save_queue is None:
+                self.store.save(self.document, action=action)
+                return
         if self.save_queue is not None:
-            self.save_queue.submit(self.document)
+            if action is None:
+                self.save_queue.submit(self.document)
+            else:
+                self.save_queue.submit(self.document, action=action)
             return
-        from .video_translation import save_json, stage_json
+        from .video_translation import parse_json_bytes, save_json, stage_json
         from .synthesis import publish
 
         raw = self.path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != self.fingerprint:
             raise ValueError("The JSON changed outside this window. Reopen it before saving; your external changes were preserved.")
         if not self.backup_path.exists():
-            save_json(self.backup_path, json.loads(raw), False)
+            save_json(self.backup_path, parse_json_bytes(raw), False)
         temporary = stage_json(self.path,self.document)
         try:
             fingerprint = hashlib.sha256(temporary.read_bytes()).hexdigest()
@@ -332,16 +368,37 @@ class ReviewSession:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def _commit_edit(self, undo):
+        if getattr(self, "store", None) is None:
+            self._commit()
+            self.undo_stack.append(undo)
+            return
+        from uuid import uuid4
+        from .visual_review_store import HISTORY_LIMIT
+
+        # Keep lightweight action identities for selection and transfer dialogs.
+        # SQLite owns the actual before and after records.
+        token = uuid4().hex
+        preferred = next((key for key, _ in undo if not key.startswith("__visual_review_")), None)
+        self._commit(action=(token, preferred))
+        entry = ReviewAction(undo)
+        self._history_entries = {key: saved for key, saved in self._history_entries.items() if saved.applied}
+        self._history_entries[token] = entry
+        self.undo_stack.append(entry)
+        if len(self._history_entries) > HISTORY_LIMIT:
+            oldest = self._history_entries.pop(next(iter(self._history_entries)))
+            self.undo_stack[:] = [saved for saved in self.undo_stack if saved is not oldest]
+
     def _begin_edit(self, identifiers=()):
         """Queued snapshots stay immutable; copy only tracks touched by this edit."""
-        if self.save_queue is not None:
+        if self.save_queue is not None or self.store is not None:
             identifiers = set(identifiers)
             self.document = dict(self.document, tracks=[copy.deepcopy(t) if t["id"] in identifiers else t
                                                        for t in self.document["tracks"]])
             if identifiers:
                 self.document.pop("frame_text_lengths", None)
 
-    def propagate_parent_edits(self, identifiers, *, frame_names=None, pairs_only=False):
+    def propagate_parent_edits(self, identifiers, *, frame_names=None, pairs_only=False, inventory=None):
         """Copy changed parent regions into their paired child regions."""
         from .visual_frame_similarity import frame_parent_map
         from .visual_transfer import (LAYOUT_FIELDS, TEXT_FIELDS, frame_regions,
@@ -382,7 +439,8 @@ class ReviewSession:
         if not candidate_parents:
             return []
         relevant_names = {name for parent in candidate_parents for name in (parent, *parents.get(parent, []))}
-        frames = {frame["name"]: frame for frame in frames_for_transfer(self.document, names=relevant_names)}
+        frames = {frame["name"]: frame for frame in frames_for_transfer(
+            self.document, names=relevant_names, inventory=inventory)}
         pairs = {}
         matching = child_track_matching_settings(self.document)
         size = (self.document["source"]["width"], self.document["source"]["height"])
@@ -463,7 +521,7 @@ class ReviewSession:
         self.commit_family_update(working, undo)
 
     @staticmethod
-    def prepare_similar_frame_groups(original, groups, *, sync_parent=None, regroup_settings=None):
+    def prepare_similar_frame_groups(original, groups, *, sync_parent=None, regroup_settings=None, inventory=None):
         """Prepare family metadata and propagation without persistence or Tk access."""
         previous = copy.deepcopy(original.get("processing", {}))
         prepared = ReviewSession.__new__(ReviewSession)
@@ -478,8 +536,11 @@ class ReviewSession:
         propagated = []
         if sync_parent is not None:
             from .video_translation import validate_visual
-            parent = next(frame for frame in frame_index(prepared.document) if frame["name"] == sync_parent)
-            propagated = prepared.propagate_parent_edits(parent["track_ids"], frame_names={sync_parent})
+            if inventory is None:
+                inventory = frame_index(prepared.document)
+            parent = next(frame for frame in inventory if frame["name"] == sync_parent)
+            propagated = prepared.propagate_parent_edits(parent["track_ids"], frame_names={sync_parent},
+                                                          inventory=inventory)
             validate_visual(prepared.document)
         return prepared.document, [("__visual_review_processing__", previous), *propagated]
 
@@ -487,11 +548,10 @@ class ReviewSession:
         original = self.document
         self.document = working
         try:
-            self._commit()
+            self._commit_edit(undo)
         except BaseException:
             self.document = original
             raise
-        self.undo_stack.append(undo)
 
     def set_frame_parent(self, frame_name):
         groups = copy.deepcopy(self.document.get("processing", {}).get("visual_review", {}).get("similar_frame_groups", []))
@@ -522,7 +582,8 @@ class ReviewSession:
         selected = list(dict.fromkeys(name for name in child_names if name != parent_name))
         if not selected:
             raise ValueError("Select at least one child frame other than the chosen parent.")
-        available = {frame["name"] for frame in frame_index(document)}
+        inventory = frame_index(document)
+        available = {frame["name"] for frame in inventory}
         if {parent_name, *selected} - available:
             raise ValueError("A selected frame is no longer available. Start family selection again.")
         _, parents = frame_parent_map(document)
@@ -556,7 +617,8 @@ class ReviewSession:
         destination.update(parent_frame=parent_name, family_id=parent_name,
                            child_frames=children, similar_frames=[parent_name, *children])
         groups.append(destination)
-        working, undo = ReviewSession.prepare_similar_frame_groups(document, groups, sync_parent=parent_name)
+        working, undo = ReviewSession.prepare_similar_frame_groups(
+            document, groups, sync_parent=parent_name, inventory=inventory)
         return working, undo, len(children)
 
     def release_frame_from_parent(self, frame_name):
@@ -733,14 +795,13 @@ class ReviewSession:
             track.pop("dictionary_review", None)
             self._request_translation(track)
             propagated = self.propagate_parent_edits([identifier])
-            self._commit()
+            self._commit_edit([(identifier, previous), *propagated])
         except BaseException:
             for track_id, saved in [(identifier, previous), *propagated]:
                 track = self.track(track_id)
                 track.clear()
                 track.update(saved)
             raise
-        self.undo_stack.append([(identifier, previous), *propagated])
 
     def save_review_thresholds(self, values, child_matching=None, target_font=None, merge_overlap=None, merge_text=None,
                                auto_translate_after_merge=None, ocr_include=..., ocr_include_stage=None):
@@ -789,7 +850,10 @@ class ReviewSession:
                 final_only=self.document["processing"].get("ocr_include_stage", "single") == "merged")
         self.document = apply_ocr_threshold(self.document, values)
         try:
-            self._commit()
+            if getattr(self, "store", None) is not None:
+                self._commit_edit([("__visual_review_processing__", original.get("processing", {}))])
+            else:
+                self._commit()
         except BaseException:
             self.document = original
             raise
@@ -821,14 +885,13 @@ class ReviewSession:
                 "previous_text":previous["text"],"previous_translation":previous.get("translated_text"),
                 "text":track["text"],"translated_text":track["translated_text"],"settings":provenance})
             propagated = self.propagate_parent_edits([identifier])
-            self._commit()
+            self._commit_edit([(identifier, previous), *propagated])
         except BaseException:
             for track_id, saved in [(identifier, previous), *propagated]:
                 track = self.track(track_id)
                 track.clear()
                 track.update(saved)
             raise
-        self.undo_stack.append([(identifier, previous), *propagated])
 
     def transfer_threshold(self, metric="text"):
         import math
@@ -1020,11 +1083,10 @@ class ReviewSession:
                 propagated = self.propagate_parent_edits(previous)
                 previous.update(propagated)
             self.queue_revealed_translations(previous)
-            self._commit()
+            self._commit_edit(list(previous.items()))
         except BaseException:
             self.document = original
             raise
-        self.undo_stack.append(list(previous.items()))
         return len(previous)
 
     def queue_revealed_translations(self, previous):
@@ -1077,14 +1139,13 @@ class ReviewSession:
                 elif auto_translate and not preserve_rejection:
                     self._request_translation(self.track(identifier))
             propagated = self.propagate_parent_edits([identifier])
-            self._commit()
+            self._commit_edit([(identifier, previous), *propagated])
         except BaseException:
             for track_id, saved in [(identifier, previous), *locals().get("propagated", [])]:
                 track = self.track(track_id)
                 track.clear()
                 track.update(saved)
             raise
-        self.undo_stack.append([(identifier, previous), *propagated])
 
     def decide_many(self, identifiers, action, field="text", edits=None, auto_translate=False, propagate=True):
         identifiers = list(dict.fromkeys(identifiers))
@@ -1104,14 +1165,13 @@ class ReviewSession:
             # children. Undo must retain their state before the whole batch.
             original_ids = set(identifiers)
             propagated = [(identifier, saved) for identifier, saved in propagated if identifier not in original_ids]
-            self._commit()
+            self._commit_edit([*previous, *propagated])
         except BaseException:
             for identifier, saved in [*previous, *locals().get("propagated", [])]:
                 track = self.track(identifier)
                 track.clear()
                 track.update(saved)
             raise
-        self.undo_stack.append([*previous, *propagated])
 
     def _apply_decision(self, identifier, action, text=None, field="text", language=None, *, preserve_decision=False):
         if action not in ("accepted", "rejected") or field not in ("text", "translated_text"):
@@ -1164,7 +1224,30 @@ class ReviewSession:
             track.update(previous)
             raise
 
+    def _move_history(self, *, redo=False):
+        move = self.save_queue.move_history if self.save_queue else self.store.move_history
+        result = move(redo=redo)
+        if result is None:
+            return None
+        (token, preferred), self.document = result
+        self.edit_timestamps.seed(self.document)
+        entry = self._history_entries.get(token)
+        if entry is not None:
+            entry.applied = redo
+            if redo:
+                self.undo_stack.append(entry)
+            else:
+                self.undo_stack[:] = [saved for saved in self.undo_stack if saved is not entry]
+        return preferred or "__visual_review_processing__"
+
+    def redo(self):
+        if self.store is not None:
+            return self._move_history(redo=True)
+        return None
+
     def undo(self):
+        if getattr(self, "store", None) is not None:
+            return self._move_history()
         if not self.undo_stack:
             return None
         previous = self.undo_stack[-1]
@@ -1262,7 +1345,8 @@ _review_window_position = None
 
 class ReviewWindow:
     def __init__(self, root, path=None, review_directory=None, field=None, config_path=None, auto_install=False,
-                 dictionary_check=False, async_saves=False, async_loading=False, translation_threads=1):
+                 dictionary_check=False, async_saves=False, async_loading=False, translation_threads=1,
+                 use_sqlite=False):
         import tkinter as tk
         from tkinter import ttk
 
@@ -1281,6 +1365,7 @@ class ReviewWindow:
         self._save_poll = None
         self._opening_check = False
         self.async_loading = async_loading
+        self.use_sqlite = use_sqlite
         self._loading_document = False
         self._load_poll = None
         self._load_generation = 0
@@ -1618,7 +1703,9 @@ class ReviewWindow:
             review_flags, text="Hidden in this frame", variable=self.hidden_in_frame_var,
             command=self.toggle_hidden_in_frame, state="disabled")
         self.hidden_in_frame_box.pack(side="left", padx=(0, 8))
-        ttk.Button(edit_actions, text="Undo last save", command=self.undo).pack(side="left")
+        self.undo_button = ttk.Button(edit_actions, text="Undo", width=6, command=self.undo)
+        self.undo_button.pack(side="left")
+        self.redo_button = None
         self.discard_button = ttk.Button(edit_actions, text="Discard edits", command=self.show_current)
         self.discard_button.pack(side="left", padx=(4, 0))
         navigation = ttk.Frame(buttons)
@@ -1631,7 +1718,8 @@ class ReviewWindow:
         self.next_button.pack(side="left", padx=(4, 0))
         self.next_frame_button = ttk.Button(navigation, text="Next frame", command=lambda: self.navigate_frame(1))
         self.next_frame_button.pack(side="left", padx=(4, 0))
-        self.status = tk.StringVar(value="Each decision is saved immediately. A temporary backup is kept until this window closes.")
+        self.status = tk.StringVar(value=("Each decision is saved as you work. Closing exports compressed JSON."
+                                          if use_sqlite else "Each decision is saved immediately. A temporary backup is kept until this window closes."))
         footer = ttk.Frame(left, padding=(0, 4, 0, 8))
         footer.grid(row=6, column=0, columnspan=2, sticky="ew")
         self.footer = footer
@@ -1750,13 +1838,12 @@ class ReviewWindow:
             "time": datetime.now(timezone.utc).isoformat(),
         })
         try:
-            self.session._commit()
+            self.session._commit_edit([(identifier, previous)])
         except Exception:
             track.clear()
             track.update(previous)
             self.done_var.set(bool(previous.get("done", False)))
             raise
-        self.session.undo_stack.append([(identifier, previous)])
         self.refresh_list(preferred=self.identifier, force=True)
 
     def exclude_selected(self, event=None):
@@ -1827,20 +1914,35 @@ class ReviewWindow:
         if not session or not session.save_queue or session.save_queue.pending:
             return
         path = filedialog.asksaveasfilename(parent=self.root, title="Save pending review to a new JSON",
-                                           defaultextension=".json", filetypes=[("Visual JSON", "*.json")])
+                                           defaultextension=".json", filetypes=[("Visual JSON", "*.json *.json.gz")])
         if not path:
             return
         path = Path(path).expanduser().resolve()
-        if path.suffix.lower() != ".json":
-            messagebox.showerror("Choose a JSON filename", "The review copy must use a .json filename.", parent=self.root)
+        from .video_translation import is_visual_json_path
+        if not is_visual_json_path(path):
+            messagebox.showerror("Choose a JSON filename", "The review copy must use .json or .json.gz.", parent=self.root)
             return
+        if session.store is not None and not path.name.lower().endswith(".json.gz"):
+            path = path.with_name(path.name + ".gz")
         if path.exists():
             messagebox.showerror("Choose a new file", "Choose a filename that does not exist, to preserve existing files.", parent=self.root)
             return
+        if session.store is not None:
+            try:
+                session.store.retarget(path)
+                if session.save_queue.error:
+                    session.save_queue.submit(session.document, retry=True)
+                self.status.set(f"Review will export to {path} on close.")
+            except Exception as error:
+                messagebox.showerror("Could not choose a review export", str(error), parent=self.root)
+            return
         assessor = session.save_queue.assessor
+        from .visual_review_frames import rebase_review_directory
+        session.document = rebase_review_directory(session.document, session.path, path)
         session.save_queue.shutdown(wait=False)
         session.path, session.fingerprint = path, None
-        session.backup_path = path.with_name(path.stem + ".review-backup.json")
+        session.backup_path = path.with_name(path.stem + (
+            ".review-backup.json.gz" if path.name.lower().endswith(".json.gz") else ".review-backup.json"))
         session.enable_background_saves(assessor, self.config_path, self.auto_install,
                                         getattr(self, "translation_threads", 1))
         self._review_backup_paths.add(session.backup_path)
@@ -2851,10 +2953,17 @@ class ReviewWindow:
         if self.session and self.session.save_queue and self.session.save_queue.error:
             self.after_pending_saves(lambda: self.load(path))
             return
+        resolved = Path(path).expanduser().resolve()
+        for candidate in getattr(self, "_sessions", []):
+            if candidate.store is not None and resolved in (candidate.path, candidate.store.path):
+                if self.session is not candidate:
+                    self.install_session(candidate)
+                return
         if self.async_loading:
             self.load_in_background(path)
             return
-        self.install_session(ReviewSession(path, self.review_directory, self.config_path))
+        self.install_session(ReviewSession(path, self.review_directory, self.config_path,
+                                           use_sqlite=getattr(self, "use_sqlite", False)))
 
     def load_in_background(self, path):
         import queue
@@ -2873,7 +2982,8 @@ class ReviewWindow:
         directory = self.review_directory
         def worker():
             try:
-                results.put((ReviewSession(path, directory, self.config_path), None))
+                results.put((ReviewSession(path, directory, self.config_path,
+                                           use_sqlite=getattr(self, "use_sqlite", False)), None))
             except BaseException as error:
                 results.put((None, error if isinstance(error, Exception) else RuntimeError(str(error))))
         threading.Thread(target=worker, daemon=True, name="visual-review-open").start()
@@ -2913,7 +3023,7 @@ class ReviewWindow:
         if similar_texts is not None and similar_texts.window.winfo_exists():
             similar_texts.window.destroy()
         self._text_similarity = None
-        if self.async_saves:
+        if self.async_saves and candidate.save_queue is None:
             assessor = None
             if self.dictionary_check:
                 from .visual_dictionary import DictionaryReview
@@ -2927,6 +3037,13 @@ class ReviewWindow:
                 self._frame_browser.window.destroy()
             self._frame_browser = None
         self.session = candidate
+        if candidate.store is not None and self.redo_button is None:
+            from tkinter import ttk
+            self.redo_button = ttk.Button(self.undo_button.master, text="Redo", width=6, command=self.redo)
+            self.redo_button.pack(side="left", after=self.undo_button)
+        elif candidate.store is None and self.redo_button is not None:
+            self.redo_button.destroy()
+            self.redo_button = None
         self.selected_frames_filter = None
         self.selected_frames_controls.pack_forget()
         filter_options = (*REVIEW_FILTERS, *TRANSLATION_FILTERS) if has_translation_languages(candidate.document) else REVIEW_FILTERS
@@ -2942,16 +3059,18 @@ class ReviewWindow:
         languages = preview_languages(candidate.document)
         selected_language = settings.get("render_language")
         self.render_language.set(selected_language if selected_language in languages else
-                                 candidate.document.get("target_language", ""))
+                                 candidate.document.get("target_language") or next(iter(languages), ""))
         self.render_language_box.configure(values=languages)
-        if languages:
+        if len(languages) > 1:
             self.render_language_box.pack(side="right", before=self.labelled_box, padx=(0, 8), anchor="n")
         else:
             self.render_language_box.pack_forget()
         self.update_details_visibility()
-        self._sessions.append(candidate)
+        if candidate not in self._sessions:
+            self._sessions.append(candidate)
         self._save_message = ""
-        self._review_backup_paths.add(self.session.backup_path)
+        if self.session.store is None:
+            self._review_backup_paths.add(self.session.backup_path)
         self.identifier = None
         self.language_box.configure(values=self.session.languages())
         self.path_label.configure(text=str(self.session.path))
@@ -3025,7 +3144,8 @@ class ReviewWindow:
                 return
         if not self.discard_allowed():
             return
-        path = filedialog.askopenfilename(parent=self.root, title="Open visual-text JSON", filetypes=[("Visual JSON", "*.json")])
+        path = filedialog.askopenfilename(parent=self.root, title="Open visual-text JSON",
+                                          filetypes=[("Visual review files", "*.json *.json.gz *.sqlite *.sqlite3")])
         if path:
             try:
                 self.load(path)
@@ -3060,12 +3180,15 @@ class ReviewWindow:
         if not self.session or self._opening_check or not self.save_edits_before_navigation():
             return
         name = name or self.selected_frame_name()
-        if self._frame_browser is not None and self._frame_browser.window.winfo_exists():
-            self._frame_browser.window.lift()
-        else:
+        if self._frame_browser is None or not self._frame_browser.window.winfo_exists():
             self._frame_browser = FrameReviewWindow(self)
         if name:
             self._frame_browser.focus_frame(name)
+        # Returning from frame review lowers this window beneath the text
+        # window. Raise and focus it after the potentially lengthy refresh.
+        self._frame_browser.window.deiconify()
+        self._frame_browser.window.lift()
+        self._frame_browser.tree.focus_set()
 
     def search_frame_membership(self):
         # Source edits and metric updates replace document snapshots but preserve
@@ -3087,7 +3210,8 @@ class ReviewWindow:
     def selected_frame_name(self, identifier=None):
         identifier = identifier or self.identifier
         context = getattr(self, "_image_selection_context", None)
-        if context and context[:2] == (self.session, identifier):
+        if (context and context[:2] == (self.session, identifier)
+                and (self.selected_frames_filter is None or context[2] in self.selected_frames_filter)):
             return context[2]
         auto = getattr(self, "auto_merge", None)
         if auto and auto.active and auto.plan.frame in auto.plan.membership.get(identifier, set()):
@@ -3175,13 +3299,16 @@ class ReviewWindow:
                                             show_details=self.show_details.get(),
                                             labelled=self.labelled.get(),
                                             framed=self.framed.get(),
-                                            render_language=self.render_language.get() if preview_languages(self.session.document) else None)
+                                            render_language=self.render_language.get() or None)
 
     def change_render_language(self, event=None):
         if not self.session:
             return
-        previous = self.session.document.get("processing", {}).get("visual_review", {}).get(
-            "render_language", self.session.document.get("target_language", ""))
+        document = self.session.document
+        previous = document.get("processing", {}).get("visual_review", {}).get("render_language")
+        languages = preview_languages(document)
+        if previous not in languages:
+            previous = document.get("target_language") or next(iter(languages), "")
         try:
             self.save_review_view_settings()
         except Exception as error:
@@ -3957,13 +4084,43 @@ class ReviewWindow:
         self.decide("rejected")
 
     def undo(self):
+        self.move_history()
+
+    def redo(self):
+        self.move_history(redo=True)
+
+    def move_history(self, *, redo=False):
         from tkinter import messagebox
-        if self.session and self.discard_allowed():
+
+        session = self.session
+        if not session or not self.discard_allowed():
+            return
+
+        def apply():
+            if self.session is not session or not self.discard_allowed():
+                return
+            saver = session.save_queue
+            if getattr(session, "store", None) is not None and saver and (saver.pending or not saver.events.empty()):
+                # Apply older completion events before replacing the document
+                # with the restored snapshot.
+                self._after_saves = apply
+                return
             try:
-                identifier = self.session.undo()
-                self.refresh_list(preferred=identifier, force=True)
+                identifier = session.redo() if redo else session.undo()
+                if identifier is None:
+                    self.status.set("Nothing to redo." if redo else "Nothing to undo.")
+                    return
+                preferred = self.identifier if identifier.startswith("__visual_review_") else identifier
+                self.refresh_list(preferred=preferred, force=True, filters_changed=True)
+                self.status.set("Redid review action." if redo else "Undid review action.")
             except Exception as error:
-                messagebox.showerror("Could not undo", str(error), parent=self.root)
+                messagebox.showerror("Could not redo" if redo else "Could not undo", str(error), parent=self.root)
+
+        if getattr(session, "store", None) is not None:
+            if getattr(self, "_after_saves", None) is None:
+                self.after_pending_saves(apply)
+        else:
+            apply()
 
     def navigate(self, offset):
         if not self.identifier or not self.save_edits_before_navigation():
@@ -4050,6 +4207,8 @@ class ReviewWindow:
         return True
 
     def close(self):
+        if getattr(self, "_exporting_review", False):
+            return
         if getattr(self, "auto_merge", None) and self.auto_merge.active:
             self.auto_merge.cancel()
             if self.auto_merge.active:
@@ -4068,6 +4227,62 @@ class ReviewWindow:
         self.after_pending_saves(self._finish_close)
 
     def _finish_close(self):
+        sessions = [session for session in getattr(self, "_sessions", []) if getattr(session, "store", None) is not None]
+        if sessions:
+            import queue
+            import threading
+            import tkinter as tk
+            from tkinter import messagebox
+
+            self._exporting_review = True
+            self.save_status.set("Exporting compressed visual JSON…")
+            progress = tk.Toplevel(self.root)
+            progress.withdraw()
+            progress.title("Saving visual review")
+            progress.transient(self.root)
+            progress.configure(background="#ffff00")
+            tk.Label(progress, text="Exporting compressed visual JSON…\nPlease do not force-close the program.",
+                     background="#ffff00", foreground="#000000", padx=25, pady=20).pack(fill="both", expand=True)
+            progress.protocol("WM_DELETE_WINDOW", lambda: None)
+            progress.update_idletasks()
+            x = (progress.winfo_screenwidth() - progress.winfo_reqwidth()) // 2
+            y = (progress.winfo_screenheight() - progress.winfo_reqheight()) // 2
+            progress.geometry(f"+{max(0, x)}+{max(0, y)}")
+            progress.deiconify()
+            progress.grab_set()
+            results = queue.Queue()
+
+            def export():
+                try:
+                    for session in sessions:
+                        if session.save_queue and (session.save_queue.pending or session.save_queue.error):
+                            raise ValueError("Finish pending saves before exporting the review.")
+                        path = session.store.export()
+                        session.store = None
+                        print(f"Saved reviewed visual text: {path}", flush=True)
+                except Exception as error:
+                    results.put(error)
+                else:
+                    results.put(None)
+
+            def poll():
+                try:
+                    error = results.get_nowait()
+                except queue.Empty:
+                    self.root.after(100, poll)
+                    return
+                self._exporting_review = False
+                progress.destroy()
+                if error is not None:
+                    self.save_status.set("Export failed. Review changes are retained.")
+                    self.save_copy_button.pack(side="right", padx=4)
+                    messagebox.showerror("Could not export review", str(error), parent=self.root)
+                    return
+                self._finish_close()
+
+            threading.Thread(target=export, daemon=True, name="visual-review-export").start()
+            self.root.after(100, poll)
+            return
         global _review_window_position
         if self._search_refresh_job is not None:
             self.root.after_cancel(self._search_refresh_job)
@@ -4246,7 +4461,7 @@ class FrameReviewWindow:
         self.framed_box = ttk.Checkbutton(render_controls, text="Framed", variable=owner.framed,
                                          command=owner.toggle_framed)
         self.framed_box.pack(side="right", padx=(0, 6), anchor="n")
-        if preview_languages(self.session.document):
+        if len(preview_languages(self.session.document)) > 1:
             self.render_language_box.pack(side="right", before=self.labelled_box, padx=(0, 8), anchor="n")
         self.note = SelectableLabel(right, wraplength=600, padding=8,
             text="Rejecting a frame disables its text tracks for their entire saved durations, including adjacent frames. Double-click the image to enlarge it.")
@@ -4282,7 +4497,9 @@ class FrameReviewWindow:
         self.extension = ExtensionMode(self, buttons)
         self.add_text_tool.extension = self.extension
         ttk.Button(buttons, text="Close", command=self.close).pack(side="right")
-        self.undo_button = ttk.Button(buttons, text="Undo last save", command=owner.undo)
+        if getattr(self.session, "store", None) is not None:
+            ttk.Button(buttons, text="Redo", command=owner.redo).pack(side="right", padx=(0, 8))
+        self.undo_button = ttk.Button(buttons, text="Undo", command=owner.undo)
         self.undo_button.pack(side="right", padx=(0, 8))
         self.window.bind("<Destroy>", self.destroyed, add="+")
         self.window.bind("<Configure>", self.remember_view, add="+")
@@ -4612,7 +4829,7 @@ class FrameReviewWindow:
             self.owner.refresh_list(force=True)
             destination = "family frames (1:1)" if direct else "selected frames"
             review_status = " Source and destination review marked Done." if mode == "replace_layout" else ""
-            self.owner.status.set(f"Copied {source_name} to {len(frames)} {destination}.{review_status} Undo last save reverses this batch.")
+            self.owner.status.set(f"Copied {source_name} to {len(frames)} {destination}.{review_status} Undo reverses this batch.")
 
         options = {"direct": True} if direct else {}
         if mode == "replace_layout":
@@ -5027,10 +5244,12 @@ class FrameReviewWindow:
         if self._navigation_frame is not None:
             self.frames.setdefault(self._navigation_frame["name"],self._navigation_frame)
         if self.similar_names is not None:
-            if self._similar_index_fingerprint != self.session.fingerprint:
+            store = getattr(self.session, "store", None)
+            revision = store.revision if store is not None else self.session.fingerprint
+            if self._similar_index_fingerprint != revision:
                 from .visual_transfer import frames_for_transfer
                 self._similar_frames = {frame["name"]:frame for frame in frames_for_transfer(self.session.document)}
-                self._similar_index_fingerprint = self.session.fingerprint
+                self._similar_index_fingerprint = revision
             self.frames.update({name:self._similar_frames[name] for name in self.similar_names if name in self._similar_frames})
         self.tracks = {track["id"]:track for track in self.session.document["tracks"]}
         for frame in self.frames.values():
@@ -5353,7 +5572,7 @@ def run_visual_review(args):
         window = ReviewWindow(root, args.input, args.review_directory, args.field,
                               config_path=getattr(args,"config_path",None),auto_install=args.auto_install,
                               dictionary_check=getattr(args, "dictionary_check", True), async_saves=True, async_loading=True,
-                              translation_threads=getattr(args, "translation_threads", 1))
+                              translation_threads=getattr(args, "translation_threads", 1), use_sqlite=True)
         root.mainloop()
     finally:
         if window is not None:

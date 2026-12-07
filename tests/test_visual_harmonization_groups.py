@@ -143,11 +143,12 @@ class ReviewGroupTests(unittest.TestCase):
         owner = self.owner
         self.assertTrue(owner.session.document["processing"]["visual_review"]["similar_frame_groups"])
         owner.hide_similar.set(True)
-        for mode, expected in (("Harmonization masters", ("t-0",)), ("Harmonization subordinates", ("t-1", "t-2"))):
+        for mode, expected, label in (("Harmonization masters", ("t-0",), "Master"),
+                                      ("Harmonization subordinates", ("t-1", "t-2"), "Subord.")):
             owner.filter_var.set(mode)
             owner.refresh_list(force=True)
             self.assertEqual(owner.tree.get_children(), expected)
-            self.assertEqual(owner.tree.set(expected[0], "harmonization").split(" · ")[0], mode.split()[-1][:-1].capitalize())
+            self.assertEqual(owner.tree.set(expected[0], "harmonization").split(" · ")[0], label)
 
     def test_selected_group_has_shared_tint_without_altering_status_tags(self):
         from video_audio_translator.visual_harmonization_ui import highlight_group

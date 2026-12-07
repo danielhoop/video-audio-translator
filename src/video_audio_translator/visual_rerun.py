@@ -58,8 +58,8 @@ def recognize_frames(document, names, config_path=None, progress=lambda message:
         ocr_save_review_frames="none", ocr_threads=options.get("threads", 4),
         ocr_backend_option=[f"{key}={json.dumps(value)}" for key, value in options.items()],
         auto_merge=review.get("auto_merge", True), merge_auto_translate=False,
-        merge_horizontal_overlap=review.get("merge_overlap", {}).get("horizontal", "20px"),
-        merge_vertical_overlap=review.get("merge_overlap", {}).get("vertical", "-5px"),
+        ocr_auto_merge_horizontal_overlap=review.get("merge_overlap", {}).get("horizontal", "-1.2%"),
+        ocr_auto_merge_vertical_overlap=review.get("merge_overlap", {}).get("vertical", "-1.2%"),
         merge_remove_hyphen=review.get("merge_text", {}).get("remove_hyphen", True),
         merge_dictionary_check=review.get("merge_text", {}).get("dictionary_check_after_removal", True))
     origin = document["source"].get("time_origin", 0)

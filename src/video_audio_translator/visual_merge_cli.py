@@ -11,8 +11,8 @@ from .visual_review_settings import validate_merge_overlap, validate_merge_text,
 
 def merge_parameters(args):
     overlap = validate_merge_overlap({axis: overlap_argument(
-        getattr(args, f'merge_{axis}_overlap', default))
-        for axis, default in (('horizontal', '20px'), ('vertical', '-5px'))})
+        getattr(args, f'ocr_auto_merge_{axis}_overlap', default))
+        for axis, default in (('horizontal', '-1.2%'), ('vertical', '-1.2%'))})
     text = validate_merge_text({
         'remove_hyphen': getattr(args, 'merge_remove_hyphen', True),
         'dictionary_check_after_removal': getattr(args, 'merge_dictionary_check', True)})
@@ -29,7 +29,8 @@ def recognize_frame_merges(image, tracks, frame, args, engine, settings, results
     overlap, _ = merge_parameters(args)
     groups = groups if groups is not None else {}
     from .visual_review_settings import merge_detection_overlap
-    overlap = merge_detection_overlap({'processing': {'visual_review': {'merge_overlap': overlap}}})
+    overlap = merge_detection_overlap({'source': {'width': image.width, 'height': image.height},
+                                       'processing': {'visual_review': {'merge_overlap': overlap}}})
     contained = contained_merge_candidates({'tracks': tracks})
     remaining = [track for track in tracks if track.get('enabled', True) or track['id'] in contained]
     while remaining:
@@ -56,10 +57,7 @@ def recognize_frame_merges(image, tracks, frame, args, engine, settings, results
 
 
 def auto_merge_document(document, args, *, merge_results=None):
-    from .visual_auto_merge import AutoMergePlan
-    from .visual_merge import finish, merge_regions
-    from .visual_merge_text import LocalMergeDictionary
-    from .language_config import language_config_path
+    from .visual_merge import finish
     from .backend_registry import read_config
     from .visual_review_settings import apply_review_defaults
 
@@ -79,10 +77,8 @@ def auto_merge_document(document, args, *, merge_results=None):
         print(format_progress(percent, time.monotonic() - started, 'Visual merge', detail),
               file=sys.stderr, flush=True)
 
-    if fresh:
-        report(None, 'Preparing track groups')
+    report(None, 'Preparing track groups')
     from .visual_merge_timing import partition_merge_timing
-    from .visual_timeline import display_spans
     result = partition_merge_timing(result)
     from .visual_merge import contained_merge_candidates
     contained = contained_merge_candidates(result)
@@ -91,59 +87,35 @@ def auto_merge_document(document, args, *, merge_results=None):
               if (track.get('enabled', True) or track['id'] in contained)
               and not track.get('merge_hidden') and not track.get('copy_backup')]
     from .visual_containment import hide_regions_inside_merges
-    if fresh:
-        from .visual_merge_workers import merge_fresh_tracks
-        configured_workers = config.get('defaults', {}).get('translate-video-text', {}).get('ocr-merge-workers', 4)
-        workers = getattr(args, 'ocr_merge_workers', configured_workers)
-        if type(workers) is not int or workers < 1:
-            raise ValueError('--ocr-merge-workers must be a positive integer.')
-        last_percent = -1
+    from .visual_merge_workers import merge_fresh_tracks
+    configured_workers = config.get('defaults', {}).get('translate-video-text', {}).get('ocr-merge-workers', '75%')
+    workers = getattr(args, 'ocr_merge_workers', configured_workers)
+    from .thread_settings import thread_setting
+    try:
+        workers = thread_setting(workers)
+    except ValueError as error:
+        raise ValueError(f'--ocr-merge-workers: {error}') from error
+    last_percent = -1
 
-        def progress(checked, total, active_workers):
-            nonlocal last_percent
-            percent = 99 if checked == total else min(98, checked * 100 // total)
-            if percent > last_percent:
-                last_percent = percent
-                detail = f'{checked}/{total} candidate tracks checked | {active_workers} worker(s)'
-                if checked == total:
-                    detail += ' | Finalizing merges'
-                report(percent, detail)
+    def progress(checked, total, active_workers):
+        nonlocal last_percent
+        percent = 99 if checked == total else min(98, checked * 100 // total)
+        if percent > last_percent:
+            last_percent = percent
+            detail = f'{checked}/{total} candidate tracks checked | {active_workers} worker(s)'
+            if checked == total:
+                detail += ' | Finalizing merges'
+            report(percent, detail)
 
-        result, count, fallback = merge_fresh_tracks(result, tracks, merge_results, config, workers,
-                                                     progress=progress)
-        if count:
-            result = finish(result)
-        result = final_inclusion(hide_regions_inside_merges(result))
-        report(100, f'{count} merged elements | {fallback} used constituent text without matching crop OCR')
-        return result
+    result, count, fallback = merge_fresh_tracks(result, tracks, merge_results or {}, config, workers,
+                                                 progress=progress, existing=not fresh,
+                                                 config_path=getattr(args, 'config_path', None))
+    if count:
+        result = finish(result)
+    result = final_inclusion(hide_regions_inside_merges(result))
+    report(100, f'{count} merged elements | {fallback} used constituent text without matching crop OCR')
+    return result
 
-    identifiers = [track['id'] for track in tracks]
-    plan = AutoMergePlan(result, identifiers)
-    checker = LocalMergeDictionary(getattr(args, 'config_path', None), language_config_path(result))
-    from .visual_manual import ManualOCR, queue_merge_ocr
-    recognizer = ManualOCR(getattr(args, 'config_path', None), merge_results=merge_results)
-    inputs = {track['id']: track for track in result['tracks']}
-    count = 0
-    while group := plan.next_group(result):
-        if len({tuple(display_spans(inputs[identifier])) for identifier in group}) != 1:
-            # Existing user-created merges are kept intact rather than split;
-            # do not stretch them automatically over a different lifetime.
-            plan.advance(group)
-            continue
-        frame_document = result
-        result, _, merged_id = merge_regions(result, group, word_checker=checker)
-        queue_merge_ocr(result, merged_id, frame_document=frame_document)
-        merged = next(track for track in result['tracks'] if track['id'] == merged_id)
-        if merged.get('_manual_ocr_request'):
-            # CLI translation follows this stage independently of review requests.
-            merged['_merge_ocr_translate'] = False
-            result = recognizer.apply(result)
-        next(track for track in result["tracks"] if track["id"] == merged_id)["automatic_merge"] = True
-        plan.advance(group)
-        count += 1
-    print(f'Auto merge complete: {count} merged elements created or reactivated.')
-    result = hide_regions_inside_merges(result)
-    return final_inclusion(result)
 
 
 def final_inclusion(document):
@@ -155,7 +127,7 @@ def final_inclusion(document):
 
 def run_merge_existing(args):
     from .output import confirm_overwrite, check_outputs
-    from .video_translation import load_json, validate_visual, save_json
+    from .video_translation import is_visual_json_path, load_json, validate_visual, save_json
 
     if getattr(args, 'regroup', False) or getattr(args, 'mirror_back', False):
         raise ValueError('--merge-existing cannot be combined with --regroup or --mirror-back.')
@@ -166,8 +138,8 @@ def run_merge_existing(args):
     source = Path(args.merge_existing).expanduser().resolve()
     from .output import output_in_directory
     output = output_in_directory(args.output, source).expanduser().resolve()
-    if output.suffix.lower() != '.json':
-        raise ValueError('--merge-existing output must end in .json.')
+    if not is_visual_json_path(output):
+        raise ValueError('--merge-existing output must end in .json or .json.gz.')
     original = source.read_bytes()
     document = validate_visual(load_json(source))
     merge_parameters(args)
@@ -176,10 +148,17 @@ def run_merge_existing(args):
     else:
         overwrite = check_outputs((output,), source, None, args.overwrite)
     result = auto_merge_document(document, args)
+    if getattr(args, 'ocr_intelligent_phrase_merge', True):
+        from .backend_registry import read_config
+        from .visual_phrase_merge import merge_phrases
+        result = merge_phrases(result, read_config(getattr(args, 'config_path', None)),
+                               horizontal_distance=getattr(args, 'ocr_phrase_merge_horizontal_distance', '5%'),
+                               vertical_tolerance=getattr(args, 'ocr_phrase_merge_vertical_tolerance', '1%'),
+                               reject_after_merge=getattr(args, 'ocr_auto_reject', True))
     if source.read_bytes() != original:
         raise ValueError('The input JSON changed during merging; external edits were preserved. Retry with the current file.')
     output.parent.mkdir(parents=True, exist_ok=True)
-    save_json(output, result, overwrite)
+    save_json(output, result, overwrite, review_source=source)
     args.result_ocr_json = output
     print(f'Saved merged visual JSON: {output}')
     return 0

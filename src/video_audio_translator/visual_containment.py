@@ -56,6 +56,7 @@ def hide_regions_inside_merges(document):
 def exclude_contained_regions(document):
     from .visual_review import frame_index
     from .visual_timeline import display_spans, merge_spans, stored_spans, hidden_at
+    from .visual_merge_timing import explicitly_reviewed, has_sample, suppress_unsampled_fragments
     from .visual_ids import next_numbered_id
 
     tracks = {t['id']: t for t in document['tracks']}
@@ -115,6 +116,8 @@ def exclude_contained_regions(document):
             continue
         fragments = []
         for start, end, discard in pieces:
+            if not discard and not explicitly_reviewed(original) and not has_sample(times, start, end):
+                continue
             track = copy.deepcopy(original)
             track.update(id=f't-{number:06d}', start=start, end=end, display_spans=stored_spans([(start, end)]),
                          merge_timing_source=original['id'])
@@ -130,5 +133,4 @@ def exclude_contained_regions(document):
         updated.extend(fragments)
     result = dict(document, tracks=updated)
     result.pop('frame_text_lengths', None)
-    from .visual_merge_timing import suppress_unsampled_fragments
     return suppress_unsampled_fragments(result)

@@ -17,6 +17,8 @@ from video_audio_translator.visual_review import ReviewWindow
 
 def fixture():
     data = base_fixture()
+    data['processing']['visual_review'] = {'merge_overlap': {
+        'horizontal': {'value': 20, 'unit': 'px'}, 'vertical': {'value': -5, 'unit': 'px'}}}
     for index, left in ((1, 60), (3, 70)):
         data['tracks'][index].update(bbox=[left, 55, left + 80, 85],
                                      polygon=[[left, 55], [left + 80, 55], [left + 80, 85], [left, 85]])

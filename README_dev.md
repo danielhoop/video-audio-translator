@@ -434,12 +434,12 @@ for measured results and validation limitations.
 
 ## Visual translation pivots and reverse synchronization
 
-`visual_merge` implements reversible text-region merges. New merges concatenate
-source and target blocks in rows ordered top-to-bottom, then left-to-right.
-Row membership accepts top coordinates within 5% of the first member's top, or
-vertical overlap with any row member of at least 50% of the shorter height.
-Member connections can chain; no common-overlap constraint applies across a row.
-Coordinates and ID provide deterministic tie breakers.
+`visual_merge` implements reversible text-region merges. The source fallback uses
+verified OCR line polygons to split multiline constituents. Each pair of fragments
+in a row must overlap by at least half the shorter height, with vertical centers
+within that distance. Rows are read top to bottom and fragments left to right.
+Multiline blocks without matching line evidence stay intact and receive an
+uncertain reading-order flag. Saved translations still use block ordering.
 This spatial ordering precedes hyphen processing. Saved merges retain their text
 when reactivated. `merged_from` stores ordered
 direct source IDs; `merged_into` links hidden constituents to their active merge.
@@ -469,15 +469,24 @@ summaries exclude synthetic merge observations so original OCR evidence is stabl
 Candidate filters sweep effective time intervals and require signed overlap checks
 on both axes (AND). `processing.visual_review.merge_overlap` stores `horizontal`
 and `vertical` objects, each with finite numeric `value` and `unit` (`%` or `px`). Defaults
-are horizontal `20 px` and vertical `-5 px`. A legacy shared value is ignored in
+are `-1.2%` on each axis. A legacy shared value is ignored in
 favor of these defaults; applying Configuration saves the new structure. Positive
 values specify minimum overlap, negative values specify maximum gap, and zero
-requires positive overlap. Percentage thresholds scale by the smaller rectangle's
-extent on that axis. Settings share the configuration dialog and ordered save queue.
+requires positive overlap. Percentage thresholds scale by the frame width or height.
+Settings share the configuration dialog and ordered save queue.
 Configured decimal values remain unchanged in JSON and in the configuration dialog.
-`merge_detection_overlap` creates detached detection settings with `int(round(value))`
-for pixel units; percentage units retain decimal precision. Both candidate filters
+`merge_detection_overlap` converts percentages to pixels and rounds the detached
+detection settings to whole pixels. Both candidate filters
 and Auto merge use these resolved detection settings.
+The `--ocr-intelligent-phrase-merge` pass finds same-lifetime, single-line elements
+whose top and bottom edges match the leftmost element within the configured
+alignment tolerance and whose adjacent gaps fit the configured maximum. Each
+threshold accepts pixels or a percentage of frame width or height. After
+sorting, candidate checks are linear within each row. Codex receives numbered text;
+its response must partition all IDs, and related groups must be consecutive so a
+merged rectangle cannot span an unrelated item. The pass skips explicitly reviewed
+elements, performs normal merge OCR, and applies OCR rejection afterwards. It is
+enabled by default and uses the configured Codex OCR-correction model settings.
 Before noninteractive automatic merging, `visual_merge_timing.partition_merge_timing`
 finds spatially connected, simultaneously visible inputs and partitions them at
 constituent visibility boundaries. Original tracks remain hidden as history;
@@ -513,9 +522,15 @@ merges and respects the existing pending-save and unsaved-edit handling.
 without Tk. It starts from all enabled, non-hidden regions in chronological order,
 directly after OCR and before frame-family grouping. Both overlap axes (values include `px` or `%` units),
 hyphen removal and dictionary checks are CLI parameters under
-`defaults.translate-video-text`; `--ocr-auto-merge` defaults true. Detection rounds px values
-only in memory. `--merge-existing PATH` is an exclusive JSON-only mode, preserving
-normal overwrite checks, source fingerprints, atomic publication and existing IDs.
+`defaults.translate-video-text`; `--ocr-auto-merge` defaults true. Detection resolves
+and rounds thresholds in memory. Fresh and existing inputs share the independent-component
+worker path. Existing visible merges are candidates in their own right; the new
+merge retains them as nested children, preserving their history. When temporal
+partitioning is needed, slices retain `merge_timing_source` pointing to the hidden
+historical parent. Existing-file workers decode the original video when no cached
+crop reading is available. Reviewed wording is retained, with new OCR recorded as
+`merge_ocr_candidate`. `--merge-existing PATH` preserves overwrite checks, source
+fingerprints and atomic publication.
 The CLI `--merge-auto-translate` persists `auto_translate_after_merge` for subsequent GUI merges; it does not change pipeline stage selection.
 Repeating a pass does not duplicate already active merges. Translation grouping and
 inference include hidden merged constituents and excluded regions, preserving their
@@ -1711,7 +1726,10 @@ Visual export supports `--render-threads` on `translate-video-text`, `mux` with
 `--with-text`, and `run`. The default is 75% of available logical CPUs, rounded
 down with a minimum of one worker. Prefer `os.process_cpu_count()`, then process
 affinity, then `os.cpu_count()` (unknown counts use one). A null configured
-`render-threads` selects this hardware default; positive integers override it.
+`render-threads` selects this hardware default. Explicit counts and CPU percentages
+are accepted. Percentages use the process-available logical CPUs and round to the
+nearest whole thread, with a minimum of one. OCR, merge workers, and text request
+concurrency use the same percentage calculation.
 Run inherits the visual command's validated default. Values above one select
 spawned worker processes that independently seek, decode, composite and encode
 video-only MP4 chunks. One worker retains sequential rendering with automatic
@@ -1865,11 +1883,12 @@ context images from crop modification times. Review falls back to source-video
 context, or a visible unavailable-image message while retaining text controls.
 
 `progress.format_progress` gives console progress a shared prefix:
-`PPP% | HH:MM | elapsed SSSSs | ETA SSSSs`, followed by the stage and its own counters.
-`HH:MM` is the current local wall-clock time in 24-hour format, read for each update.
+`PPP% | HH:MM | elapsed SSSSs | ETA SSSSs, HH:MM`, followed by the stage and its own counters.
+Both times are local and use 24-hour format. The first is the update time and the
+second is the estimated finish time.
 Fields reserve three percentage digits and four second digits, right-aligned;
 larger times expand rather than saturating. Unknown progress/remaining time uses
-`---%`/`----s`. ETA is ceil(elapsed*(100-percent)/(percent-initial_percent));
+`---%`/`----s, --:--`. ETA is ceil(elapsed*(100-percent)/(percent-initial_percent));
 zero/newly resumed work has unknown ETA and completion has zero ETA. Initial
 resumed percentages are excluded from the current-run processing rate. Each
 translation language pair has its own timer. Wall-clock elapsed time is distinct
@@ -1955,9 +1974,11 @@ different cutoff can reuse inference. Existing final JSON is not filtered by a
 skipped OCR stage. Content-hashed crop names and explicit `review_crop` /
 `review_image` fields make references direct and preserve old crops when IDs shift.
 Image references store filenames only; `processing.review_directory` stores their
-shared root directory once. Review and thumbnail loading resolve images from that root.
+shared root directory once, relative to the JSON where possible. Copies written
+to another directory rebase that reference. Review still accepts older absolute roots.
 Each OCR track also records `review_frame` with the sample timestamp, source PTS,
-time base and context image path. The GUI shows a sortable Frame column, so tracks
+time base and context image path. New merges and manual regions store only the
+frame reference and seek fields. The GUI shows a sortable Frame column, so tracks
 from the same analyzed sample can be selected together and rejected in one batch.
 
 `defaults.translate-video-text.ocr-rotation` is a string (`"90,270"` by default,
@@ -2084,13 +2105,25 @@ analysis, translation and rendering are outside this profile. cProfile adds
 overhead, so compare equally instrumented runs, not profiled versus normal runs.
 For a primary/secondary comparison use the same preview, interval, thresholds,
 thread count and separate fresh output/cache paths, with OCR-only execution and
-alternating run order. The isolated local runner is `.tmp/profile_visual_ocr.py`.
+alternating run order. Use `--ocr-scan-workers 1` to profile inference in the
+main process. The isolated local runner is `.tmp/profile_visual_ocr.py`.
 
-`translate-video-text --ocr-threads N` defaults to 4 via its command defaults.
-Resolve the effective count as `min(requested, available)` before model setup,
+`translate-video-text --ocr-scan-workers N|PERCENT` defaults to 75% of available logical CPUs.
+Each scans a contiguous range with its own decoder, local OCR engine, and tracking state.
+Short ranges use fewer workers. A single process is used if the stream start time
+or duration cannot be established. Worker checkpoints and OCR caches are stored
+under `.ocr-parts` beside the output and can be resumed independently. Workers
+write uniquely named images into the shared review directory.
+The orchestrator assembles samples in timeline order and compares adjacent probes
+for scene cuts. When samples meet at a split, it joins unambiguous continuing
+tracks that match in text, language, orientation, inclusion and position. The
+normal merge pipeline then processes the combined tracks for the whole video.
+
+`translate-video-text --ocr-threads N|PERCENT` defaults to 75% of available logical CPUs.
+Resolve the available count before model setup,
 using `os.process_cpu_count()` when present, then process affinity on supported
-systems, then `os.cpu_count()`, with a final fallback of 1. It controls native
-inference threads only, preserving sequential frames/tracking/cache writes.
+systems, then `os.cpu_count()`, with a final fallback of 1. Cap native inference
+threads to the logical CPUs available per scan worker.
 The existing `--ocr-backend-option threads=N` overrides the configured command
 default; an explicitly supplied dedicated flag takes precedence in either order.
 Record requested/available/effective counts in `processing.ocr_threads` and print
@@ -2856,13 +2889,11 @@ Already-target-language constituents receive literal passthrough. The ordinary
 ordered CPU review translation queue executes these requests.
 
 Timing partitions must not turn overlapping OCR end-padding boundaries into
-independent visible detections. `suppress_unsampled_fragments` rejects generated
-`merge_timing_source` pieces whose effective display spans contain no recorded
-sample timestamp. Original detections, manual regions and explicit review/show
-decisions are preserved. Partitioning, containment fragmentation and merge/split
-finalization enforce this invariant. The rejected fragment retains its raw text,
-geometry, intervals and lineage with `automatic_discard.reason` set to
-`unsampled-timing-fragment`, allowing existing JSON to be repaired idempotently.
+independent visible detections. When a generated interval has no recorded sample,
+partitioning omits the redundant fragment and preserves its evidence on the original
+track. Manual regions and explicit review/show decisions are preserved.
+`suppress_unsampled_fragments` still disables legacy or newly unsampled tracks
+encountered after timing edits, retaining their lineage for review.
 
 `visual_ocr_quality` runs after the normal OCR/merge/harmonization/family pass,
 before translation. `--ocr-auto-reject` and `--ocr-auto-correct` default true;
@@ -3101,7 +3132,7 @@ Delete and reject-before-similarity actions use each text's displayed context
 frame or the active selected-frames scope. Inclusion exclusions saved on navigation
 also use the guard. Cancel preserves decisions; local hides preserve editor drafts.
 The frame browser's
-Undo last save button, immediately left of Close, invokes the shared session undo.
+Undo and Redo beside Close use the same SQLite history as the text reviewer.
 Original batch snapshots take precedence over propagation snapshots for tracks
 included explicitly and also reached through parent-to-child propagation.
 Right-clicking an unselected row

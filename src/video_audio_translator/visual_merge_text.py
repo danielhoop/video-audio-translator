@@ -1,10 +1,70 @@
 """Hyphen-aware joining at visual block boundaries, with local dictionary lookup."""
 
 import unicodedata
+from math import isfinite
 from pathlib import Path
 
 
 HYPHEN_CHARACTERS = frozenset("-‐‑‒–—−﹘﹣－~∼〜～")
+UNCERTAIN_READING_ORDER = "merge-reading-order-uncertain"
+
+
+def source_reading_rows(tracks, field):
+    """Place source fragments using line geometry verified against the saved OCR."""
+    from .visual_text import bounds
+
+    def line_box(line):
+        try:
+            box = bounds(line["polygon"])
+            if all(isfinite(value) for value in box) and box[0] < box[2] and box[1] < box[3]:
+                return box
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+        return None
+
+    fragments, unplaced = [], []
+    for track in tracks:
+        parts = [line.strip() for line in (track.get(field) or "").splitlines() if line.strip()]
+        if len(parts) < 2:
+            if parts:
+                fragments.append(track)
+            continue
+        lines = track.get("lines") or []
+        raw = [" ".join(line.split()) for line in (track.get("raw_text") or "").splitlines() if line.strip()]
+        if (len(parts) == len(lines) and all(isinstance(line, dict) for line in lines)
+                and raw == [" ".join((line.get("text") or "").split()) for line in lines]):
+            boxes = [line_box(line) for line in lines]
+            if all(boxes):
+                fragments.extend(dict(track, bbox=box, **{field: part}) for part, box in zip(parts, boxes))
+                continue
+        # Keep unlocatable text together. Its tall rectangle must not define a row.
+        unplaced.append([track])
+
+    def position(fragment):
+        left, top, _, bottom = fragment["bbox"]
+        return (top + bottom) / 2, left, fragment["id"]
+
+    def same_row(box, other):
+        shorter = min(box[3] - box[1], other[3] - other[1])
+        overlap = min(box[3], other[3]) - max(box[1], other[1])
+        center_difference = abs((box[1] + box[3]) - (other[1] + other[3])) / 2
+        return shorter > 0 and overlap >= shorter / 2 and center_difference <= shorter / 2
+
+    rows = []
+    for fragment in sorted(fragments, key=position):
+        # Require agreement with the whole row. A tall or skewed intermediate
+        # box cannot connect two fragments that are vertically incompatible.
+        row = next((row for row in rows if all(same_row(fragment["bbox"], item["bbox"]) for item in row)), None)
+        if row is None:
+            rows.append([fragment])
+        else:
+            row.append(fragment)
+    # Unplaced blocks appear at their top edge, with their saved text intact.
+    rows.extend(unplaced)
+    rows.sort(key=lambda row: min((item["bbox"][1], item["bbox"][0], item["id"]) for item in row))
+    for row in rows:
+        row.sort(key=lambda item: (item["bbox"][0], item["bbox"][1], item["id"]))
+    return rows, bool(unplaced)
 
 
 class LocalMergeDictionary:

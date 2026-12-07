@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
 from video_audio_translator.render_threads import ordered_render_map, render_thread_count, default_render_threads
-from video_audio_translator.cli import build_parser, run
+from video_audio_translator.cli import build_parser
 
 
 class RenderThreadsTests(unittest.TestCase):
@@ -84,16 +84,15 @@ class RenderThreadsTests(unittest.TestCase):
                 ("translate-video-text", ["--input", "movie.mp4", "--target-language", "ru"]),
                 ("run", ["--input", "movie.mp4", "--target-language", "ru"])):
             self.assertEqual(parser.parse_args([command, *arguments, "--render-threads", "8"]).render_threads, 8)
-            args = parser.parse_args([command, *arguments, "--render-threads", "0"])
-            with self.assertRaisesRegex(ValueError, "positive integer"):
-                run(args, parser)
+            with self.assertRaises(SystemExit):
+                parser.parse_args([command, *arguments, "--render-threads", "0"])
 
     def test_configured_defaults_inherit_and_explicit_values_win(self):
         from video_audio_translator.backend_registry import read_config
         from video_audio_translator.cli_defaults import command_parsers
         from video_audio_translator.config_validation import validate_defaults
         config = read_config()
-        config["defaults"]["translate-video-text"]["render-threads"] = 4
+        config["defaults"]["translate-video-text"]["render-threads"] = "75%"
         config["defaults"]["mux"]["render-threads"] = 8
         validate_defaults(config)
         with tempfile.TemporaryDirectory() as folder:
@@ -101,7 +100,11 @@ class RenderThreadsTests(unittest.TestCase):
             path.write_text(json.dumps(config), encoding="utf-8")
             parser = build_parser(path)
             children = command_parsers(parser)
-            self.assertEqual(children["run"].get_default("render_threads"), 4)
+            self.assertEqual(children["run"].get_default("render_threads"), "75%")
+            with patch("os.process_cpu_count", return_value=6, create=True):
+                self.assertEqual(render_thread_count(children["run"].get_default("render_threads")), 5)
+                self.assertEqual(render_thread_count("100%"), 6)
+                self.assertEqual(render_thread_count("0%"), 1)
             self.assertEqual(children["mux"].get_default("render_threads"), 8)
             args = parser.parse_args(["run", "--input", "movie.mp4", "--target-language", "ru", "--render-threads", "6"])
             self.assertEqual(args.render_threads, 6)

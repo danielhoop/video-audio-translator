@@ -58,8 +58,8 @@ class ConfigMirrorTests(unittest.TestCase):
         config = read_config(self.output)
         args = build_parser(self.output).parse_args(['translate-visual-text', '--input', 'next.mp4'])
         self.assertFalse(args.auto_merge)
-        self.assertEqual(args.merge_horizontal_overlap, {'value': 12.5, 'unit': '%'})
-        self.assertEqual(args.merge_vertical_overlap, {'value': -8, 'unit': 'px'})
+        self.assertEqual(args.ocr_auto_merge_horizontal_overlap, {'value': 12.5, 'unit': '%'})
+        self.assertEqual(args.ocr_auto_merge_vertical_overlap, {'value': -8, 'unit': 'px'})
         self.assertFalse(args.merge_remove_hyphen)
         self.assertFalse(args.merge_dictionary_check)
         self.assertEqual(config['visual-review']['thresholds']['ocr_confidence_percent'], 72)
@@ -104,7 +104,7 @@ class ConfigMirrorTests(unittest.TestCase):
 
     def test_system_defaults_can_be_mirrored_into_older_visual_json(self):
         config = read_config()
-        config['defaults']['translate-video-text']['merge-vertical-overlap'] = -15
+        config['defaults']['translate-video-text']['ocr-auto-merge-vertical-overlap'] = -15
         destination = fixture()
         result, _ = mirror_settings(config, destination)
         self.assertEqual(result['processing']['visual_review']['merge_overlap']['vertical']['value'], -15)

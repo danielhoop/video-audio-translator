@@ -2,27 +2,18 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-import os
+from .thread_settings import available_logical_cpus, resolve_thread_count
 
 
 def default_render_threads():
     """Use 75% of process-available logical CPUs, rounded down, at least one."""
-    count = getattr(os, "process_cpu_count", lambda: None)()
-    if count is None and hasattr(os, "sched_getaffinity"):
-        try:
-            count = len(os.sched_getaffinity(0))
-        except (OSError, NotImplementedError):
-            pass
-    count = max(1, count or os.cpu_count() or 1)
-    return max(1, count * 3 // 4)
+    return max(1, available_logical_cpus() * 3 // 4)
 
 
 def render_thread_count(value):
     if value is None:
         return default_render_threads()
-    if type(value) is not int or value < 1:
-        raise ValueError("--render-threads must be a positive integer.")
-    return value
+    return resolve_thread_count(value)
 
 
 def ordered_render_map(function, jobs, threads):

@@ -86,7 +86,11 @@ def strict_json(text):
 
 
 def read_json(path):
-    return strict_json(Path(path).read_text(encoding="utf-8-sig"))
+    raw = Path(path).read_bytes()
+    if raw.startswith(b"\x1f\x8b"):
+        import gzip
+        raw = gzip.decompress(raw)
+    return strict_json(raw.decode("utf-8-sig"))
 
 
 def parse_context(value):

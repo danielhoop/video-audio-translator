@@ -1,6 +1,32 @@
 """Save selected review pictures after OCR family membership is known."""
 
+import os
+from pathlib import Path
+
 from .visual_profiling import measured
+
+
+def resolve_review_directory(document, path):
+    from .video_translation import visual_sidecar
+    recorded = document.get("processing", {}).get("review_directory")
+    if not recorded:
+        return visual_sidecar(path, ".review")
+    root = path.parent / Path(recorded).expanduser()
+    sibling = path.parent / recorded.replace("\\", "/").rsplit("/", 1)[-1]
+    return next((candidate for candidate in (root, sibling, visual_sidecar(path, ".review"))
+                 if candidate.is_dir()), root)
+
+
+def rebase_review_directory(document, source, destination):
+    processing = document.get("processing", {})
+    if not processing.get("review_directory"):
+        return document
+    root = resolve_review_directory(document, source)
+    try:
+        reference = os.path.relpath(root, destination.parent)
+    except ValueError:  # Windows paths on different drives.
+        reference = str(root.resolve())
+    return dict(document, processing=dict(processing, review_directory=reference))
 
 
 def save_review_image(image, path, *, overwrite):

@@ -1,7 +1,7 @@
 """Bounded, read-only filesystem suggestions for the desktop launcher."""
 
-import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,36 +27,42 @@ class Inventory:
     errors: int
 
 
+# Default artifacts have a language and purpose, optionally followed by a range.
+# Legacy language-only names are ambiguous and are offered to both text roles.
+_LANGUAGE = r"[a-z]{2,3}(?:-[a-z]{2,8})?"
+_RANGE = r"(?:\.\d+(?:,\d+)?-\d+(?:,\d+)?)?"
+_TEXT_NAME = re.compile(rf"^(.+)\.({_LANGUAGE})(?:\.(transcript|translation|translated))?{_RANGE}$", re.I)
+_VISUAL_NAME = re.compile(rf"^(.+)\.({_LANGUAGE})\.visuals?{_RANGE}$|^(.+)\.visual\.({_LANGUAGE}){_RANGE}$", re.I)
+
+
 def classify(path):
+    name = path.name.lower()
     suffix = path.suffix.lower()
     if suffix in VIDEO | AUDIO:
         return Candidate(path, "narration" if ".voices" in path.stem and suffix in AUDIO else "media")
     if suffix == ".srt":
         return Candidate(path, "subtitle")
-    if suffix != ".json" or path.name.endswith(".partial.json"):
+    workspace = name.endswith(".review.sqlite")
+    if workspace:
+        name = name[:-len(".review.sqlite")]
+    if name.endswith(".json.gz"):
+        stem = name[:-len(".json.gz")]
+    elif name.endswith(".json"):
+        stem = name[:-len(".json")]
+    else:
         return None
-    try:
-        # Arbitrary config/checkpoint JSONs must never be suggested as transcripts.
-        with path.open(encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-        if not isinstance(data, dict):
-            return None
-        source = data.get("source") or {}
-        source = source.get("path", "") if isinstance(source, dict) else ""
-        language = data.get("language") or data.get("target_language") or ""
-        if data.get("kind") == "visual-text":
-            kind = "visual-translated" if data.get("stage") == "translated" else "visual"
-        elif data.get("task") == "synthesize":
-            return None  # Timing reports also contain segments, but are not transcripts.
-        elif data.get("schema_version") == "1.0" and isinstance(data.get("segments"), list):
-            processing = data.get("processing") or {}
-            kind = "translated" if ("original_transcription" in data or
-                                    (isinstance(processing, dict) and processing.get("task") == "translate")) else "transcript"
-        else:
-            return None
-        return Candidate(path, kind, str(source), str(language))
-    except (OSError, ValueError, RecursionError):
+    visual = _VISUAL_NAME.fullmatch(stem)
+    if visual:
+        source, language = (visual.group(1), visual.group(2)) if visual.group(1) else (visual.group(3), visual.group(4))
+        return Candidate(path, "visual-review-workspace" if workspace else "visual", source, language)
+    if workspace:
         return None
+    match = _TEXT_NAME.fullmatch(stem)
+    if not match:
+        return None
+    source, language, purpose = match.groups()
+    kind = "transcript" if purpose == "transcript" else "translated" if purpose in {"translation", "translated"} else "text"
+    return Candidate(path, kind, source, language)
 
 
 def discover(selection: Path, *, limit=12000, cancelled=None):
@@ -88,12 +94,13 @@ def discover(selection: Path, *, limit=12000, cancelled=None):
 
 def suggestions(inventory, role, selection, *, anchor=None, language=""):
     kinds = {"media": {"media"}, "narration": {"narration"}, "subtitle": {"subtitle"},
-             "transcript": {"transcript"}, "translated": {"translated"},
-             "speech-text": {"translated", "transcript"}, "any-transcript": {"transcript", "translated"},
-             "visual": {"visual", "visual-translated"}, "visual-translated": {"visual-translated"},
+             "transcript": {"transcript", "text"}, "translated": {"translated", "text"},
+             "speech-text": {"translated", "transcript", "text"}, "any-transcript": {"transcript", "translated", "text"},
+             "visual": {"visual", "visual-translated"}, "visual-translated": {"visual", "visual-translated"},
+             "visual-review": {"visual", "visual-translated", "visual-review-workspace"},
              "visual-or-media": {"media", "visual", "visual-translated"}}
-    kinds["translation-assessment"] = {"translated", "transcript", "visual", "visual-translated"}
-    kinds["assessment-target"] = {"translated", "visual-translated"}
+    kinds["translation-assessment"] = {"translated", "transcript", "text", "visual", "visual-translated"}
+    kinds["assessment-target"] = {"translated", "text", "visual", "visual-translated"}
     selection = Path(selection)
     anchor = Path(anchor) if anchor else selection
 
@@ -101,7 +108,7 @@ def suggestions(inventory, role, selection, *, anchor=None, language=""):
         value = 0
         if item.path == selection:
             value += 1000
-        if item.source and Path(item.source).name.casefold() == anchor.name.casefold():
+        if item.source and item.source.casefold() == anchor.stem.casefold():
             value += 500
         if anchor.is_file() and (item.path.stem == anchor.stem or item.path.stem.startswith(anchor.stem + ".")):
             value += 200
@@ -110,6 +117,8 @@ def suggestions(inventory, role, selection, *, anchor=None, language=""):
         if language and item.language.casefold() == language.casefold():
             value += 80
         if role == "speech-text" and item.kind == "translated":
+            value += 30
+        if role == "visual-review" and item.kind == "visual-review-workspace":
             value += 30
         return -value, str(item.path).casefold()
 

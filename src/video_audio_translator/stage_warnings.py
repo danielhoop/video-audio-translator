@@ -59,7 +59,8 @@ def document_warnings(document):
 
 def file_warnings(path):
     try:
-        return document_warnings(json.loads(Path(path).read_text(encoding='utf-8-sig')))
+        from .video_translation import load_json
+        return document_warnings(load_json(Path(path)))
     except (OSError, ValueError, UnicodeError, TypeError):
         return {}
 
@@ -71,7 +72,7 @@ def input_warnings(args):
         if not raw:
             continue
         path = Path(raw).expanduser().resolve()
-        candidates = [path] if path.suffix.lower() == '.json' else [path.with_suffix('.json'), path.with_suffix('.render.json')]
+        candidates = [path] if path.name.lower().endswith(('.json', '.json.gz')) else [path.with_suffix('.json'), path.with_suffix('.render.json')]
         maps.extend(file_warnings(candidate) for candidate in candidates if candidate.is_file())
     return merge_warnings(*maps)
 
@@ -118,15 +119,19 @@ def persist_warnings(path):
     """Catch late warnings after publication without rewriting subtitles or audio."""
     path = Path(path)
     before = path.read_bytes()
-    document = json.loads(before.decode('utf-8-sig'))
+    from .video_translation import parse_json_bytes
+    document = parse_json_bytes(before)
     original = copy.deepcopy(document)
     attach_warnings(document)
     if original == document:
         return
-    content = json.dumps(document, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n'
+    content = (json.dumps(document, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+    if path.name.lower().endswith('.json.gz'):
+        import gzip
+        content = gzip.compress(content, compresslevel=1, mtime=0)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+        with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent,
                                          prefix='.' + path.name + '.', suffix='.tmp', delete=False) as handle:
             temporary = Path(handle.name)
             handle.write(content)

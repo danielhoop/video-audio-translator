@@ -21,7 +21,7 @@ def merge_cli_values(review):
     for axis, settings in review.get('merge_overlap', {}).items():
         if axis in ('horizontal', 'vertical'):
             if 'value' in settings:
-                values[f'merge-{axis}-overlap'] = f"{settings['value']:g}{settings.get('unit', 'px')}"
+                values[f'ocr-auto-merge-{axis}-overlap'] = f"{settings['value']:g}{settings.get('unit', 'px')}"
     for key, option in (('remove_hyphen', 'merge-remove-hyphen'),
                         ('dictionary_check_after_removal', 'merge-dictionary-check')):
         if key in review.get('merge_text', {}):
@@ -38,7 +38,7 @@ def review_from_cli(values):
     if 'merge-auto-translate' in values:
         review['auto_translate_after_merge'] = values['merge-auto-translate']
     for axis in ('horizontal', 'vertical'):
-        option = f'merge-{axis}-overlap'
+        option = f'ocr-auto-merge-{axis}-overlap'
         if option in values:
             from .visual_review_settings import overlap_argument
             review.setdefault('merge_overlap', {})[axis] = overlap_argument(values[option])
@@ -187,7 +187,11 @@ def _load(path):
         return result
     def reject(value):
         raise ValueError(f'Nonfinite JSON number: {value}')
-    result = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=unique, parse_constant=reject)
+    raw = path.read_bytes()
+    if raw.startswith(b'\x1f\x8b'):
+        import gzip
+        raw = gzip.decompress(raw)
+    result = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=unique, parse_constant=reject)
     if not isinstance(result, dict):
         raise ValueError('Configuration mirroring requires JSON objects.')
     return result
@@ -236,8 +240,11 @@ def run_mirror_config(args):
         # Visual documents contain large OCR/track histories; match their compact
         # serialization without normalizing or otherwise changing content.
         formatting = {'separators': (',', ':')} if _visual(result) else {'indent': 2}
-        with temporary.open('w', encoding='utf-8', newline='\n') as handle:
-            handle.write(json.dumps(result, ensure_ascii=False, allow_nan=False, **formatting) + '\n')
+        payload = (json.dumps(result, ensure_ascii=False, allow_nan=False, **formatting) + '\n').encode('utf-8')
+        if destination.name.lower().endswith('.json.gz'):
+            import gzip
+            payload = gzip.compress(payload, compresslevel=1, mtime=0)
+        temporary.write_bytes(payload)
         if destination.read_bytes() != before:
             raise ValueError('Output JSON changed during mirroring; external edits were preserved. Retry with the current file.')
         publish(temporary, destination, overwrite)

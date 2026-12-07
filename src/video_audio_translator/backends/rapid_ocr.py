@@ -1,9 +1,16 @@
 """Local PP-OCR ONNX adapter. Every model path is explicit; no engine downloads."""
 
+import logging
 from pathlib import Path
 
 from ..backend_registry import mapped_parameters
 from ..models import model_filenames
+from ..thread_settings import resolve_thread_count
+
+
+def _show_rapidocr_message(record):
+    return not (record.levelno == logging.WARNING and
+                record.getMessage() == "The text detection result is empty")
 
 
 class RapidOCRBackend:
@@ -23,6 +30,9 @@ class RapidOCRBackend:
         from rapidocr import RapidOCR
         from rapidocr.utils.typings import OCRVersion, LangRec, LangDet, LangCls, ModelType, EngineType
 
+        logger = logging.getLogger("RapidOCR")
+        if _show_rapidocr_message not in logger.filters:
+            logger.addFilter(_show_rapidocr_message)
         self.validate_model(path)
         model = self.configuration["model"]
         values = {"model_root": str(path), "detection_path": str(path/model["detection_file"]),
@@ -30,6 +40,8 @@ class RapidOCRBackend:
                   "classification_path": str(path/model["classification_file"])}
         params = dict(model["parameters"])
         params.update(mapped_parameters(self.configuration, "initialize", values))
+        if isinstance(options.get("threads"), str):
+            options = dict(options, threads=resolve_thread_count(options["threads"]))
         params.update(mapped_parameters(self.configuration, "options", options))
         for key, value in list(params.items()):
             field = key.split(".")[-1]

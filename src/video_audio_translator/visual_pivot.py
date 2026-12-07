@@ -58,7 +58,7 @@ def select_translation_source(document, language):
             # this text to a model for the selected pivot language.
             track["pivot_source_missing"] = True
             track.pop(field, None)
-            if track["enabled"]:
+            if track["enabled"] and not track.get("merge_hidden"):
                 missing.append(track["id"])
             retained_languages.add(track.get("language", original))
             continue
@@ -232,7 +232,7 @@ def confirm_region_replacement(source, destination):
 
 
 def run_mirror_back(args):
-    from .video_translation import load_json, save_json
+    from .video_translation import is_visual_json_path, load_json, save_json
     from .output import check_outputs
 
     if args.output is None:
@@ -242,7 +242,7 @@ def run_mirror_back(args):
     output = output_in_directory(args.output, source)
     if source == output:
         raise ValueError("Mirror-back input and output must differ.")
-    if not source.is_file() or not output.is_file() or output.suffix.lower() != ".json":
+    if not source.is_file() or not output.is_file() or not is_visual_json_path(output):
         raise ValueError("Mirror-back requires existing input and output visual JSON files.")
     fingerprint = output.read_bytes()
     source_document, destination_document = load_json(source), load_json(output)

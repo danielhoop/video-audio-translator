@@ -84,6 +84,57 @@ class CorrectionTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_restore_correction_input_uses_saved_layout_and_preserves_manual_edits(self):
+        from video_audio_translator.visual_ocr_quality import restore_correction_input
+
+        record = dict(backend='codex', outcome='corrected', original_text='Title\nAuthor', result='Title Author')
+        self.data['tracks'][0].update(text=record['result'], ocr_correction=record)
+        self.data['tracks'][1].update(text='My edit', ocr_correction=record)
+        self.data['tracks'][2].update(text=record['result'], ocr_correction=record, reviewed=True)
+        restored = restore_correction_input(self.data)
+        self.assertEqual(restored['tracks'][0]['text'], 'Title\nAuthor')
+        self.assertNotIn('ocr_correction', restored['tracks'][0])
+        self.assertEqual(restored['tracks'][1:], self.data['tracks'][1:])
+        self.assertEqual(self.data['tracks'][0]['text'], 'Title Author')
+
+    def test_codex_reprocesses_legacy_multiline_corrections_only_once(self):
+        from video_audio_translator.video_translation import digest
+        from video_audio_translator.visual_ocr_quality import (
+            correction_cache, correction_key, matches_legacy_correction_checkpoint,
+        )
+
+        source = "Title\nAuthor"
+        self.data['tracks'] = self.data['tracks'][:2]
+        self.data['tracks'][0]['text'] = source
+        self.args.ocr_auto_reject = False
+        self.path.touch()
+        with patch.object(FakeCorrection, 'name', 'codex'):
+            cache = correction_cache(self.path, self.data, FakeCorrection, {}, False)
+            cache.put(correction_key('de', source, None), 'Title Author')
+            cache.put(correction_key('de', 'junk', None), JUNK)
+            cache.put(digest(['de', source, 'line-break-protocol']), 'Title\nAuthor')
+            cache.finish()
+            with patch.object(FakeCorrection, 'correct_batch', return_value=['Title\nBy the author']) as correct:
+                for _ in range(2):
+                    self.assertTrue(matches_legacy_correction_checkpoint(self.data, self.args, self.path, {}))
+                    result = auto_correct(self.data, self.args, self.path, {})
+                    self.assertEqual(result['tracks'][0]['text'], 'Title\nBy the author')
+                    self.assertFalse(result['tracks'][1]['enabled'])
+                correct.assert_called_once_with([source], 'de')
+
+    def test_oversized_passage_is_split_and_cached_as_one_result(self):
+        text = ("large OCR passage\n" * 400).strip()
+        self.data['tracks'] = self.data['tracks'][:1]
+        self.data['tracks'][0].update(text=text, raw_text=text)
+        with patch.object(FakeCorrection, 'correct_batch', return_value=[ORIGINAL]) as correct:
+            result = auto_correct(self.data, self.args, self.path, {})
+            self.assertEqual(result['tracks'][0]['text'], text)
+            self.assertGreater(correct.call_count, 1)
+            self.assertTrue(all(len(call.args[0][0]) <= 4096 for call in correct.call_args_list))
+            count = correct.call_count
+            auto_correct(self.data, self.args, self.path, {})
+            self.assertEqual(correct.call_count, count)
+
     def test_results_use_manual_text_preserve_raw_geometry_and_resume(self):
         before = copy.deepcopy(self.data)
         result = auto_correct(self.data, self.args, self.path, {})
@@ -294,14 +345,26 @@ class CodexCorrectionTests(unittest.TestCase):
         with patch('video_audio_translator.backends.codex.executable_command', return_value=['codex']):
             engine = adapter(Path('.'), {'context': 'Ancient history documentary'})
         prompts = []
+        efforts = []
+        answers = iter([
+            f'1: First corrected\n2: {ORIGINAL} trailing text\n3: Third\ncorrected',
+            '3: Third. Corrected',
+            f'2: {ORIGINAL} trailing text',
+        ])
         def run(command, **kwargs):
             prompts.append(kwargs['input'])
-            answer = 'bad format' if len(prompts) == 1 else f'2: Better text\n1: {ORIGINAL}'
-            Path(command[command.index('--output-last-message') + 1]).write_text(answer, encoding='utf-8')
+            efforts.append(next(value for value in command if value.startswith('model_reasoning_effort=')))
+            Path(command[command.index('--output-last-message') + 1]).write_text(next(answers), encoding='utf-8')
             return SimpleNamespace(returncode=0)
         with patch('video_audio_translator.backends.codex.subprocess.run', side_effect=run):
-            self.assertEqual(engine.correct_batch(['Real text', 'Err0r'], 'de'), [ORIGINAL, 'Better text'])
+            self.assertEqual(engine.correct_batch(['First source', 'Err0r', 'Third\nsource'], 'de'),
+                             ['First corrected', ORIGINAL, 'Third. Corrected'])
         self.assertIn('source language de', prompts[0])
         self.assertIn('Ancient history documentary', prompts[0])
-        self.assertIn('previous response', prompts[1])
-        self.assertIn('1: result', prompts[1])
+        self.assertIn('ID 2: Use a status marker on its own', prompts[1])
+        self.assertIn('ID 3: Return this result on one physical line', prompts[1])
+        self.assertEqual(prompts[1].split('\nInput:\n')[1], '2: Err0r\n3: Third. source')
+        self.assertIn('ID 2: Return a nonempty numbered result', prompts[2])
+        self.assertEqual(prompts[2].split('\nInput:\n')[1], '2: Err0r')
+        self.assertEqual(efforts, ['model_reasoning_effort="low"', 'model_reasoning_effort="medium"',
+                                   'model_reasoning_effort="high"'])

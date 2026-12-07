@@ -17,6 +17,8 @@ class ContainedMergeTests(unittest.TestCase):
                                   (inner, [10, 30, 40, 50], 'middle')):
             x, y, r, b = box
             track.update(bbox=box, polygon=[[x, y], [r, y], [r, b], [x, b]], text=text, raw_text=text)
+        outer.update(reviewed=False)
+        outer.pop('review_status', None)
         inner.update(enabled=False, reviewed=True, review_status='rejected',
                      review_history=[{'action': 'rejected', 'field': 'text'}])
         return doc

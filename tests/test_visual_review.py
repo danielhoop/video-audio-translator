@@ -59,6 +59,43 @@ class ReviewTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_gzip_review_edits_persist_and_backup_remains_readable(self):
+        from video_audio_translator.video_translation import load_json, save_json
+
+        path = self.path.with_name("visual.de.json.gz")
+        save_json(path, self.original, False)
+        session = ReviewSession(path)
+        session.decide("text-000001", "accepted", "Sonne")
+        self.assertEqual(ReviewSession(path).track("text-000001")["text"], "Sonne")
+        self.assertEqual(load_json(session.backup_path)["tracks"][0]["text"], "S0nne")
+        self.assertEqual(path.read_bytes()[:2], b"\x1f\x8b")
+
+    def test_sqlite_review_recovers_edits_and_exports_before_removing_workspace(self):
+        from video_audio_translator.video_translation import load_json
+
+        original = self.path.read_bytes()
+        session = ReviewSession(self.path, use_sqlite=True)
+        database = session.store.path
+        session.enable_background_saves()
+        session.decide("text-000001", "accepted", "Sonne")
+        session.save_queue.shutdown()
+        self.assertIsNone(session.save_queue.error)
+        self.assertEqual(self.path.read_bytes(), original)
+        reopened = ReviewSession(database)
+        self.assertEqual(reopened.track("text-000001")["text"], "Sonne")
+        destination = reopened.store.export()
+        self.assertEqual(destination.name, "visual.de.json.gz")
+        self.assertEqual(load_json(destination)["tracks"][0]["text"], "Sonne")
+        self.assertFalse(database.exists())
+
+    def test_sqlite_review_retains_edits_if_source_changes_before_export(self):
+        session = ReviewSession(self.path, use_sqlite=True)
+        session.decide("text-000001", "accepted", "Sonne")
+        self.path.write_bytes(self.path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "source or export path changed"):
+            session.store.export()
+        self.assertEqual(ReviewSession(session.store.path).track("text-000001")["text"], "Sonne")
+
     def test_done_excludes_flagged_and_unclear_tracks_from_needs_review(self):
         for evidence in ({"review_reasons": ["low-confidence"]},
                          {"review_reasons": [], "unclear": True}):

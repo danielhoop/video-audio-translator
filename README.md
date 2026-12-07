@@ -10,6 +10,8 @@ For architecture and contributor information, see [README_dev.md](README_dev.md)
 
 ## Desktop GUI
 
+See [GUI screenshots and video preview](doc/screenshots.md).
+
 **Easy start:** on Windows, double-click **`start_gui.bat`** in the main project
 folder. On Linux/macOS, run **`start_gui.sh`** in a terminal (file managers may offer
 **Run in Terminal**). These launchers create/reuse `.venv`, install missing Python
@@ -43,9 +45,12 @@ at the bottom. The **Command history** section below Utilities contains the
 **Show command history...** button. A folder is a
 search scope: each launch processes one selected input, rather than a batch.
 Search includes subfolders and skips model, environment, Git and clip-cache
-directories. Suggestions identify transcript/translation JSON, visual-text JSON,
-subtitles and narration, prioritizing related source metadata and names such as
+directories. Suggestions identify files by their standard names without reading
+their contents, prioritizing related names such as
 `<stem>_generated/<stem>.<language>.transcript.json` and `<stem>.<language>.voices.m4a`.
+Legacy language-only JSON names appear for both transcript and translation inputs;
+visual filenames alone do not distinguish source from translated text. For custom
+names, use **Browse…** or type the path.
 Use the editable input dropdown, **Suggestions…**, or **Browse…** to choose a file.
 Output fields do not offer existing-file suggestions. Leave them blank to use
 the command's standard output location and naming (or configured overrides),
@@ -697,7 +702,7 @@ Select the output language with `--target-language`, or configure a default for
 | `--target-language CODE` | Requested output language. Required unless configured in defaults or listing backend options/backends. No automatic target detection. | None |
 | `--device DEVICE` | `cpu` or `cuda`. Required GPU dependencies are checked during setup. | `cuda` |
 | `--batch-size N` | Number of grouped text units per batch; lower it if memory is limited. | `4` |
-| `--text-correction-translation-threads N` | Maximum concurrent text requests. Marian processes one batch at a time. | `1` |
+| `--text-correction-translation-threads N\|PERCENT` | Maximum concurrent text requests. Marian processes one batch at a time. | `1` |
 | `--resume` / `--no-resume` | Reuse completed batches from a matching checkpoint, or start again. | Enabled |
 | `--backend-option KEY=VALUE` | Repeatable translation setting, such as `num_beams=5`. | Backend defaults |
 | `--list-backend-options` | List settings, types, and defaults without loading weights. No input required. | Disabled |
@@ -1619,7 +1624,7 @@ updates only when the completed integer percentage increases.
 | `--white-noise [VOLUME]` | Add white noise to digital silence, at most five minutes per continuous pause. Linear peak amplitude from 0 to 1; bare flag uses the configured default. Re-encodes narration. Also available on `run`, inheriting `defaults.mux.white-noise`. | `defaults.mux.white-noise` (`0.00001`); `0` disables |
 | `--audio PATH` | Replacement AAC audio in M4A, normally produced by `synthesize`. | Required |
 | `--with-text PATH` | Prepared translated visual JSON to render while replacing audio. Must match the input video and `--language`. Writes an adjacent `.render.json` report. | None |
-| `--render-threads N` | Independent video-chunk processes with `--with-text`; try `4` or `8`. Each process decodes, paints and encodes with one native codec thread. `1` uses sequential rendering with automatic codec threading. | 75% of available logical CPUs, rounded down; minimum 1 |
+| `--render-threads N\|PERCENT` | Independent video-chunk processes with `--with-text`; try `4` or `75%`. Each process decodes, paints and encodes with one native codec thread. `1` uses sequential rendering with automatic codec threading. | 75% of available logical CPUs, rounded down; minimum 1 |
 | `--font NAME_OR_PATH` | Configured font name or file for visual text when using `--with-text`. | Visual rendering configuration, then system font |
 | `--text-background-sampling single\|grouped` | Sample overlapping rendered text backgrounds together on each frame, or independently with `single`. Used with `--with-text`. | `grouped` |
 | `--text-motion-distance-percent N` | With `--with-text`, maximum relative text distance for motion matching between consecutive OCR samples. At `0`, compare normalized strings directly. | `video-translation.text_motion_distance_percent` (`3`) |
@@ -1697,7 +1702,8 @@ Merge an existing OCR or translated JSON without running OCR, translation or ren
 
 ```powershell
 python -m video_audio_translator translate-visual-text --merge-existing movie.en.visuals.json --overwrite
-python -m video_audio_translator translate-visual-text --merge-existing movie.en.visuals.json --output merged.json --merge-horizontal-overlap 15px --merge-vertical-overlap=-8px
+python -m video_audio_translator translate-visual-text --merge-existing movie.en.visuals.json --output merged.json --ocr-auto-merge-horizontal-overlap 15px --ocr-auto-merge-vertical-overlap=-8px
+python -m video_audio_translator translate-visual-text --merge-existing movie.de.visuals.json --output phrases.json --ocr-intelligent-phrase-merge --ocr-phrase-merge-horizontal-distance 5% --ocr-phrase-merge-vertical-tolerance 1%
 ```
 
 The first form updates the input in place; `--output` selects another JSON. Standard
@@ -1707,7 +1713,9 @@ sample is in memory. Before frame families are built, workers check each distinc
 set of co-visible candidate tracks once. Six samples with the same candidates
 therefore need one merge decision. The merge uses the earliest sample with a
 captured reading for the final rectangle. If none exists, it uses the
-constituent text in reading order. Use `--ocr-auto-merge false` to disable merging.
+constituent text in reading order. Existing-file merges use the same workers and
+read new crops from the original video. Existing visible merged elements participate
+as candidates; their constituent history is retained. Use `--ocr-auto-merge false` to disable merging.
 For each sampled frame, an OCR element more than 95% contained in a larger active
 element is excluded for that interval before merging. It remains available for
 review and can be accepted again. The context menus offer Accept, Reject, Hide and
@@ -1794,11 +1802,14 @@ distribution alongside one already used for synthesis.
 | `--to TIME` | Exclusive end time; stop at input end if larger. Cannot combine with `--sequence-length`. | Input end |
 | `--sequence-length TIME` | Duration from `--from`, in seconds or `HH:MM:SS`. Cannot combine with `--to`. | None |
 | `--input PATH` | Original video or saved visual JSON. JSON input automatically skips OCR; rendering uses the recorded video path. | Required unless `--merge-existing` is used |
-| `--merge-existing PATH` | Merge an existing visual JSON in one pass, in place or into `--output`. No OCR, translation or rendering. | Disabled |
+| `--merge-existing PATH` | Merge an existing visual JSON in place or into `--output`. New merge crops use OCR from the original video; no translation or rendering is performed. | Disabled |
 | `--ocr-auto-merge [true\|false]` | Automatically merge matching regions immediately after OCR. | `true` |
-| `--ocr-merge-workers N` | Worker processes for merging fresh OCR tracks. Use `1` for serial processing. The `run` command inherits `defaults.translate-video-text.ocr-merge-workers`, with local project settings overriding global settings by default. | `4`, capped by available CPUs and independent groups |
-| `--merge-horizontal-overlap NUMBERpx\|NUMBER%` | Minimum horizontal overlap, e.g. `20px` or `20%` of the smaller rectangle width. Negative values allow gaps; decimals accepted. Bare numbers use pixels. | `20px` |
-| `--merge-vertical-overlap NUMBERpx\|NUMBER%` | Minimum vertical overlap; `%` uses the smaller rectangle height. Use `--merge-vertical-overlap=-5px` for negative gaps. Bare numbers use pixels. | `-5px` |
+| `--ocr-merge-workers N\|PERCENT` | Worker processes for merging OCR tracks, including existing JSON. Use `1` for serial processing. The `run` command inherits `defaults.translate-video-text.ocr-merge-workers`, with local project settings overriding global settings by default. | `75%`, capped by available CPUs and independent groups |
+| `--ocr-auto-merge-horizontal-overlap NUMBERpx\|NUMBER%` | Minimum horizontal overlap; `%` uses frame width. Negative values allow gaps; bare numbers use pixels. | `-1.2%` |
+| `--ocr-auto-merge-vertical-overlap NUMBERpx\|NUMBER%` | Minimum vertical overlap; `%` uses frame height. Negative values allow gaps; bare numbers use pixels. | `-1.2%` |
+| `--ocr-intelligent-phrase-merge [true\|false]` | Ask Codex to group eligible same-line text across wider gaps and automatically merge accepted groups. Set false to skip Codex. | `true` |
+| `--ocr-phrase-merge-horizontal-distance NUMBERpx\|NUMBER%` | Maximum gap between neighboring elements, in pixels or as a percentage of frame width. Bare numbers use pixels. | `5%` |
+| `--ocr-phrase-merge-vertical-tolerance NUMBERpx\|NUMBER%` | Maximum top and bottom edge differences from the leftmost element, in pixels or as a percentage of frame height. Bare numbers use pixels. | `1%` |
 | `--merge-remove-hyphen [true\|false]` | Remove attached trailing hyphens during merging. | `true` |
 | `--merge-dictionary-check [true\|false]` | Require dictionary acceptance before removing a hyphen; includes the movie language config. | `true` |
 | `--merge-auto-translate [true\|false]` | Save the GUI auto-translate-after-merge setting in visual JSON. Pipeline translation follows stage selection. | `true` |
@@ -1807,10 +1818,10 @@ distribution alongside one already used for synthesis.
 | `--mirror-back` | Sync shared source text for matching track IDs from `--input` into existing `--output`. Authorizes replacement without prompting. No inference; cannot combine with `--regroup`. | Disabled |
 | `--mirror-attributes` | With `--mirror-back`, also sync inclusion (Incl.), review/layout attributes and parent/child frame families. Region IDs must still match. | Disabled |
 | `--mirror-added-deleted-regions` | Explicitly allow added/deleted region IDs to follow the input's layout. Requires `--mirror-back --mirror-attributes`; otherwise mismatches abort before saving. | Disabled |
-| `--ocr-output PATH` | Output path for editable source visual-text JSON when running OCR. | Same folder, `<stem>.<source>.visuals.json` |
-| `--translation-output PATH` | Editable translated visual-text JSON. | Same folder, `<stem>.<target>.visuals.json` |
+| `--ocr-output PATH` | Output path for editable source visual-text JSON when running OCR. | Same folder, `<stem>.<source>.visuals.json.gz` |
+| `--translation-output PATH` | Editable translated visual-text JSON. | Same folder, `<stem>.<target>.visuals.json.gz` |
 | `--translated-audio PATH` | Optional AAC/M4A narration to replace the selected original audio track during rendering. Other audio tracks are copied. | None; copy original audio |
-| `--render-threads N` | Independent video-chunk processes; try `4` or `8`. Chunks are concatenated without another video encode; audio is attached once. `1` uses sequential rendering. | 75% of available logical CPUs, rounded down; minimum 1 |
+| `--render-threads N\|PERCENT` | Independent video-chunk processes; try `4` or `75%`. Chunks are concatenated without another video encode; audio is attached once. `1` uses sequential rendering. | 75% of available logical CPUs, rounded down; minimum 1 |
 | `--audio-stream N` | Zero-based original audio track to replace; requires `--translated-audio`. | Narration report's `source.audio_stream`, otherwise `0` |
 | `--source-language CODE` | Explicit OCR language, or the primary source/saved target language to read from reused JSON. The shipped OCR model declares `de`, `en`, `fr`, `it`, `es`, `pt`, `nl`. | `de` |
 | `--secondary-source-language CODE` | Optional second source language. Select the more plausible language per block using dictionary evidence. Must differ from primary. | None |
@@ -1827,12 +1838,13 @@ distribution alongside one already used for synthesis.
 | `--ocr-auto-reject [true\|false]` | After merging/suppression, reject OCR below 80% confidence with dictionary coverage below 20%; coverage from 10% to below 20% remains flagged for review. Missing dictionary scores do not trigger rejection. Bare/blank enables. Also available on `run`. | `true` |
 | `--ocr-auto-correct [true\|false]` | Send remaining unreviewed, included text to a correction backend. Corrections use the manual-edit text field; original OCR stays unchanged. Bare/blank enables. Also available on `run`. | `true` |
 | `--ocr-correction-backend NAME` | Registered correction adapter, independent of the translation backend. Also available on `run`. | `codex` |
-| `--ocr-correction-backend-option KEY=VALUE` | Repeatable typed correction settings: `context`, `model`, `effort`, `executable`, `timeout`, `max_input_tokens`. Also available on `run`. | Backend configuration |
+| `--ocr-correction-backend-option KEY=VALUE` | Repeatable typed correction settings include `context`, `model`, `effort`, `retry_effort_1`, `retry_effort_2`, `executable`, `timeout`, `max_input_tokens`. Also available on `run`. | Initial effort `low`, retries `medium` and `high` |
 | `--ocr-model-path PATH` | Local OCR model directory. | `models/pp-ocrv5-latin` |
-| `--ocr-threads N` | Positive CPU inference thread count, capped at runtime to available logical CPUs. Frames and cache writes remain sequential. | `4`, configured under `defaults.translate-video-text.ocr-threads` |
+| `--ocr-scan-workers N\|PERCENT` | Processes that decode and scan separate time ranges in parallel. Use `1` for a single scan process. Also available on `run`. | `75%`, capped by available CPUs and the number of samples |
+| `--ocr-threads N\|PERCENT` | CPU inference threads per OCR process, capped by the CPU budget per worker. Also available on `run`. | `75%`, configured under `defaults.translate-video-text.ocr-threads` |
 | `--ocr-rotation ANGLES` | Extra recognition for tall detected text crops. Use `"90,270"` (equivalently `"90,-90"`), a single direction, or `none` to disable. Horizontal/vertical regions stay separate; translated overlays preserve the selected orientation. | `"90,270"`, configured under `defaults.translate-video-text.ocr-rotation` |
 | `--ocr-auto-concat [true\|false]` | Join leading/trailing single-letter OCR fragments when dictionary evidence supports the combined word, for all orientations. Preserve digits, punctuation boundaries and common intact words. Keep raw OCR and correction evidence. | `true`, configured under `defaults.translate-video-text.ocr-auto-concat` |
-| `--ocr-backend-option KEY=VALUE` | Repeatable typed OCR settings: `text_score` and `box_thresh` (fractions, default `0.5`). The existing `threads=N` spelling (1–64) remains supported; an explicit `--ocr-threads` wins. | None |
+| `--ocr-backend-option KEY=VALUE` | Repeatable typed OCR settings: `text_score` and `box_thresh` (fractions, default `0.5`). `threads` accepts a count (1–64) or a CPU percentage. An explicit `--ocr-threads` wins. | None |
 | `--ocr-review-confidence FRACTION` | Confidence below which OCR needs review or a confirming higher-confidence crop retry. Accepts `0`–`1`; e.g. `0.9` means 90%. | `video-translation.ocr_review_confidence` (`0.85`) |
 | `--ocr-save-review-frames all\|parent\|none` | Save full-frame review JPEGs: `all` saves each actual OCR event; `parent` saves family parents and ungrouped samples; `none` saves no full frames. Text crops are retained. | `all`, configurable under `defaults.translate-video-text.ocr-save-review-frames` |
 | `--ocr-min-length N` | Automatically discard blocks with fewer than N letters/digits, retaining JSON entries and review images; `0` disables. Whitespace/punctuation do not count. | `3` |
@@ -1843,7 +1855,7 @@ distribution alongside one already used for synthesis.
 | `--translation-backend-option KEY=VALUE` | Repeatable translation settings, as in `translate`. | None |
 | `--translation-device cpu\|cuda` | Text translation hardware. | `cuda` |
 | `--batch-size N` | Maximum translation batch size. | `4` |
-| `--text-correction-translation-threads N` | Maximum concurrent OCR correction or visual translation requests. | `1` |
+| `--text-correction-translation-threads N\|PERCENT` | Maximum concurrent OCR correction or visual translation requests. | `1` |
 | `--translate-rejected [true\|false]` | Include rejected/disabled visual elements in translation; available in `run` too. | `false` |
 | `--font NAME_OR_PATH` | Configured font name or file with glyphs for the target language. | Configured font, then Arial/DejaVu Sans |
 | `--text-background-sampling single\|grouped` | Share one median background across the corners and border midpoints of overlapping rendered elements on each frame. Chains of overlaps form one group. `single` retains independent sampling. | `grouped` |
@@ -1902,7 +1914,7 @@ python -m video_audio_translator correct-visual-text --input "media/documentary_
 | `--auto-install [true\|false]` | Package setup consent. Codex CLI installation remains manual. | Ask interactively |
 | `--pause-on-error auto\|never` | Error pause behavior. | `auto` |
 | `--global-config PATH` | Application configuration and `defaults.correct-visual-text`. | Packaged configuration |
-| `--text-correction-translation-threads N` | Maximum concurrent OCR correction requests. | `1` |
+| `--text-correction-translation-threads N\|PERCENT` | Maximum concurrent OCR correction requests. | `1` |
 | `--verbose` | Debug logging. | Disabled |
 
 This command runs neither OCR nor translation nor automatic threshold rejection.
@@ -2101,7 +2113,7 @@ In **Review frames**, use **Regroup families…** at the bottom left. It is hidd
 while **Copy -> selected** mode is active. Its dialog exposes the method, parent
 position, lookahead, minimum frame count (enabled only for static), position/count
 tolerances, and start/end times. Regrouping runs in the background, saves through
-the review save queue, and supports **Undo last save**. The dialog remembers its
+the review save queue, and supports **Undo**. The dialog remembers its
 settings in the reviewed JSON.
 
 In **Copy OCR to similar frames**, open the similarity settings to select
@@ -2129,7 +2141,7 @@ reasons. Its adjacent `.review` directory contains annotated sampled images and
 text crops. If OCR was interrupted before writing its JSON, rerun with the same
 settings. The default `--resume` uses the matching OCR cache, keeps existing review
 images, and writes any missing images without `--overwrite`. When the video duration
-is known, the app updates a single `.ocr-scan.json` checkpoint after crossing each
+is known, the app updates a single `.ocr-scan.json.gz` checkpoint after crossing each
 3% mark. A restart can continue scanning from the last saved sample. The app also
 saves the completed scan before merging, so an interruption after OCR can skip the
 scan altogether. If there is no usable scan checkpoint, the app rebuilds tracks from
@@ -2259,7 +2271,8 @@ Default outputs go beside the input JSON, named from its recorded video and targ
 Commands print progress only when the completed integer percentage increases,
 including cached work. Unknown totals show one progress line and then completion.
 Each progress line includes the current local time in 24-hour `HH:MM` format
-immediately after the percentage, followed by elapsed time and ETA.
+immediately after the percentage, followed by elapsed time and ETA. The ETA shows
+remaining seconds and the estimated local finish time, for example `2342s, 14:05`.
 OCR, text translation and rendering each report percentage progress. OCR/rendering
 use video timestamps relative to the picture start and the analyzed video duration;
 previews use the shorter preview range. OCR also shows calls, tracks and reused
@@ -2307,6 +2320,20 @@ end at packet boundaries. Continuous motion/perspective tracking, inpainting, HD
 and exact style reconstruction require further work.
 
 ### review-video-text
+
+Visual review accepts plain `.json`, compressed `.json.gz`, and the app's
+`.review.sqlite` workspaces. Edits save to SQLite while the reviewer is open.
+On normal close, the app exports gzip JSON at level 1 and removes the workspace
+after verifying the export. If review is interrupted, reopen the original file
+or select its workspace to recover committed edits. When reviewing an older
+plain JSON file, the app writes a compressed sibling. If that name already
+exists, it chooses a separate `.reviewed.json.gz` name.
+
+Use **Undo** and **Redo** in the text or frame reviewer to step through the
+last 20 saved review actions. A merge or an edit propagated to child frames
+counts as one action. Making a new edit after undoing clears the actions
+available to redo. Reopening an interrupted review recovers the history.
+Closing normally exports the current state and clears the history.
 
 Open a local desktop GUI to review completed visual OCR or translated JSON. It
 uses Python's cross-platform Tk interface and Pillow, with no server or account.
@@ -2357,14 +2384,15 @@ coverage** and **Low coverage in either** also let you inspect previously review
 items without changing their decisions. Details below the text references show
 counts and unknown words; click a coverage detail to inspect the complete evidence.
 
-Dictionary assessment and JSON serialization/writing run in one ordered background
+Dictionary assessment and SQLite writes run in one ordered background
 save queue. The header shows **Saving…** / **Saved**. You can navigate and continue
 editing while a save runs. Closing or opening another JSON waits for pending saves.
 Startup shows an animated activity indicator while opening the JSON and performing
 the initial checks. During translation, it explains backend setup, model loading
 and translation progress. Ordinary saving keeps its text status without an indicator.
-A failed save keeps your edits in memory and the backup, and exposes **Retry save**
-and **Save copy…** (a new filename). External file changes are preserved. An edited
+A failed save keeps pending edits in memory and committed edits in SQLite.
+**Retry save** retries the pending edits. **Save copy…** selects a separate
+compressed export path. External file changes are preserved. An edited
 source keeps the previous translation visible with an outdated notice. If you keep
 that translation, previews and video export continue to render it; the notice
 remains available until retranslation or target acceptance.
@@ -2423,7 +2451,7 @@ explains that it leaves its family. If a selected frame is a parent, an unselect
 member takes its role; selecting the whole family removes the old group. Fresh
 text tracking, merging, harmonization and family detection run among the selected
 frames using the movie pipeline. New text is translated through the usual save
-queue. A progress dialog supports cancellation, and **Undo last save** restores
+queue. A progress dialog supports cancellation, and **Undo** restores
 the entire rerun. Model/dependency failures leave existing frame content intact.
 To increase sampling density, select two or more rows in Review frames and choose
 **Add frames between selected frames**. It adds one unused native video frame near
@@ -2470,7 +2498,7 @@ and the source language without undoing saved decisions.
 the selected text in the displayed sample's interval (up to the next sample,
 capped by the sampling interval). Other frames and the global Included setting
 are preserved. The change saves immediately without discarding editor drafts;
-uncheck it to restore the text, or use **Undo last save**. Hidden text remains
+uncheck it to restore the text, or use **Undo**. Hidden text remains
 available in the frame's review list. Preview and video export use this setting.
 The translation editor is available throughout translated files, including entries
 with no saved translation yet. The **ⓘ** button at the top right provides hover
@@ -2526,17 +2554,16 @@ navigation starts a new range. Right-click opens **Accept all selected** / **Rej
 Both act immediately without confirmation and save the stored text
 and decision for every selected row as one operation. Unsaved editor changes
 are not included in bulk actions; discard them or save them individually first.
-Accepted/rejected filters show completed decisions; **Undo last save** reverses
+Accepted/rejected filters show completed decisions. **Undo** reverses
 the last decision or whole batch in this session.
 Select multiple text rows and right-click **Merge selected** below **Copy -> selected**
 to combine their rectangles and text. Source text and available translations are
 joined in spatial order with single spaces, except at attached trailing hyphens.
-Rows read top to bottom, with blocks within each row read left to right. Blocks
-join a row when their top is within 5% of the row's first top coordinate, or when
-they vertically overlap an existing row member by at least 50% of the shorter
-block's height. Overlap can connect successive members without a common overlap
-across the entire row. Automatic merge eligibility still uses the configured
-horizontal and vertical overlap thresholds.
+When merged-area OCR is unavailable, the source text uses saved OCR line positions
+to place fragments in rows. Each fragment must align with every other fragment in
+its row. Rows read top to bottom and fragments within a row read left to right.
+Multiline text with missing line positions stays together and is flagged for review.
+Automatic merge eligibility still uses the configured overlap thresholds.
 Manual merges keep the current filters and replace the selected rows at the first
 selected row's position. The merged row stays visible, even if it no longer matches
 the filters, until you explicitly accept/save it; filtering then applies normally.
@@ -2565,15 +2592,20 @@ existing numbered ID, including hidden merges. Reactivated merges keep their ID.
 The **Merged** filter lists active merged regions. Both **Merge candidates (vertical)**
 and **Merge candidates (horizontal)** require the horizontal and vertical conditions
 to match together. Candidates must appear at overlapping times. In
-**Configuration → Merging**, set **Horizontal overlap** (default **20 px**) and
-**Vertical overlap** (default **-5 px**), each with a decimal input and **%** / **px**
-dropdown. Decimal points or commas are accepted. Pixel values are rounded to whole
-pixels for detection; saved values and percentage thresholds keep their decimals.
+**Configuration → Merging**, set **Horizontal overlap** and **Vertical overlap**
+(each defaults to **-1.2%**), each with a decimal input and **%** / **px**
+dropdown. Decimal points or commas are accepted. Percentages use the full frame width
+or height respectively. Detection thresholds are rounded to whole pixels; saved values keep their decimals.
 Positive values specify minimum overlap; negative values
 specify maximum distance between elements, for example **-5 px** allows a gap of
-up to 5 pixels. Percentages use the smaller rectangle's height for vertical
-candidates or width for horizontal candidates. Zero requires positive overlap.
+up to 5 pixels. Zero requires positive overlap.
 Both settings are saved with this JSON. Other table filters still apply.
+
+For wider gaps, `--ocr-intelligent-phrase-merge` asks the configured Codex OCR
+correction backend to group single-line, same-time text elements. It merges accepted
+groups automatically and does not change explicitly reviewed elements. This sends
+candidate OCR text to Codex and can make many calls; set the flag to `false` to disable it.
+The gap and alignment options select candidates before the model is called.
 
 Automatic merge OCR during initial processing reuses the clean image already in
 memory. Later merges in review read the original video, so keep it available.
@@ -2731,9 +2763,9 @@ previous frame/family filters and search, sets Status to All and resets confiden
 filtering to show every associated text.
 Rejection immediately disables all associated tracks together, including confident
 and already accepted detections. A shared track is changed once. Rejection applies
-to its entire saved duration, including adjacent frames. **Undo last save** restores
-the whole batch. In **Review frames**, **Undo last save** is immediately to the left
-of **Close**. The existing single-crop editing workflow remains available in
+to its entire saved duration, including adjacent frames. **Undo** restores
+the whole batch. In **Review frames**, **Undo** and **Redo** are beside
+**Close**. The existing single-crop editing workflow remains available in
 the main window; rerun translation/rendering with OCR skipped to apply saved decisions.
 
 In **Review frames**, **Contains accepted text** shows frames containing at least
@@ -2785,7 +2817,7 @@ stored style as a baseline. Child propagation and **Transfer everything 1:1**
 sample background and contrasting foreground colors separately from each destination
 picture in both preview and video export, including newly created regions and shared tracks.
 Unmatched tracks keep their attributes.
-The family declaration and propagated edits can be undone together with **Undo last save**
+The family declaration and propagated edits can be undone together with **Undo**
 in the main review window. The family-selection buttons appear only in this mode.
 
 For JSON files with source and target languages, **Missing translation** shows
@@ -2828,6 +2860,8 @@ For translated JSON, the language dropdown immediately left of **Render text**
 chooses which saved language to preview. The target language is selected initially;
 source-language previews use corrected source text. Both review windows share
 the selection, saved per JSON, without changing text or video export settings.
+For OCR-only JSON, **Render text** previews the saved source text. The language
+dropdown appears when there is more than one language to choose from.
 
 **Labelled**, to the left of the render controls in both review windows, adds a
 small track ID at the lower-right of each rendered text box. Enable **Render text**
@@ -3005,7 +3039,7 @@ The source can be a parent or child. Every other family member receives the
 children and members outside the similarity lookahead. It uses the same shared,
 gapped display spans and hidden destination backups as **Copy -> selected** in
 full 1:1 mode. Automatic saving of a parent text remains a separate operation:
-it updates only matching child elements. Your preferred copy mode is preserved, and **Undo last save**
+it updates only matching child elements. Your preferred copy mode is preserved, and **Undo**
 reverses the batch. The action is disabled for frames without a family.
 
 Ordinary frame search, selected-frame filtering, frame counts and rendering use
@@ -3360,8 +3394,8 @@ media/documentary_generated/
   documentary.en.voices.m4a             Narration
   documentary.en.voices.json            Timing/encoding report
   documentary.en.voices.clips/          Reusable FLAC clips
-  documentary.de.visuals.json           Source visual text (optional)
-  documentary.en.visuals.json           Translated visual text (optional)
+  documentary.de.visuals.json.gz        Source visual text (optional)
+  documentary.en.visuals.json.gz        Translated visual text (optional)
   documentary.en.visuals.mp4            Video with translated visuals (optional)
   documentary.en.video.mp4              Final video with replacement audio
 ```
@@ -3516,7 +3550,9 @@ see [README_dev.md](README_dev.md).
 
 Set `defaults.translate.text-correction-translation-threads` in your config to change the shared default of `1`. The CLI flag takes precedence. The setting limits concurrent requests for transcript translation, visual translation, OCR correction, and retranslation of changed subtitles. Review can also use it when a visual passage splits into multiple requests. Marian processes one batch at a time and uses `--batch-size` to control how many passages it groups in each batch.
 
-Parallel Codex translation processes contiguous blocks and combines results in source order. Keep the thread count unchanged when resuming a failed parallel translation to reuse its block journals. OCR correction can resume from the same correction cache even when the thread count changes.
+Thread and worker settings accept an absolute count such as `8` or a percentage such as `75%`. In JSON, write a percentage as a string. Explicit percentages are rounded to the nearest whole thread, with a minimum of one and a maximum of the logical CPUs available to the process. For example, `75%` gives 15 on a machine with 20 available logical CPUs. This also applies to the Faster Whisper `cpu_threads` and `num_workers` backend options.
+
+Parallel Codex translation processes contiguous blocks and combines results in source order. On resume, compatible speech translation journals are reused even if the thread count changes. OCR correction also resumes from the same correction cache when the thread count changes.
 
 ```powershell
 .\.venv\Scripts\python.exe -m video_audio_translator translate --input media/documentary_generated/documentary.de.json --target-language en --backend codex --text-correction-translation-threads 4

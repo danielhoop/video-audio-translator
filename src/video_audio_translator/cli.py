@@ -20,6 +20,7 @@ from .visual_orientation import rotation_argument
 from .visual_text import ocr_include_argument, DEFAULT_OCR_INCLUDE
 from .visual_review_settings import overlap_argument
 from .render_threads import default_render_threads
+from .thread_settings import thread_setting
 from .time_range import add_range_arguments, requested_range, selected_range, has_range, range_metadata, time_argument
 
 
@@ -46,6 +47,13 @@ class OCRThreadsAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
         namespace.ocr_threads_explicit = True
+
+
+def thread_argument(value):
+    try:
+        return thread_setting(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def audio_bitrate_argument(value: str) -> int:
@@ -104,13 +112,20 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     add_dependency_arguments(visual_review)
     visual = commands.add_parser("translate-video-text", help="OCR, translate and overlay sampled video text; preserve audio.")
     visual.add_argument("--input", type=Path, help="Original video or saved visual JSON. JSON input automatically skips OCR; rendering uses its recorded video path. Required unless --merge-existing is used.")
-    visual.add_argument("--merge-existing", type=Path, help="Merge an existing visual JSON in one pass, without OCR/translation/rendering. Updates it in place unless --output selects another JSON.")
+    visual.add_argument("--merge-existing", type=Path, help="Merge an existing visual JSON; new regions can require crop OCR from the original video. Updates in place unless --output selects another JSON.")
     visual.add_argument("--ocr-auto-merge", "--auto-merge", dest="auto_merge", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
                         help="Automatically merge matching text regions immediately after OCR (default: true).")
-    visual.add_argument("--ocr-merge-workers", type=int, default=4, metavar="N",
-                        help="Worker processes for merging fresh OCR tracks; 1 runs serially (default: 4).")
-    visual.add_argument("--merge-horizontal-overlap", type=overlap_argument, default="20px", metavar="NUMBERpx|NUMBER%", help="Minimum horizontal overlap, e.g. 20px or 20%; negative means maximum gap. Bare numbers use px (default: 20px).")
-    visual.add_argument("--merge-vertical-overlap", type=overlap_argument, default="-5px", metavar="NUMBERpx|NUMBER%", help="Minimum vertical overlap, e.g. 20px or 20%; use =-5px for negative gaps. Bare numbers use px (default: -5px).")
+    visual.add_argument("--ocr-merge-workers", type=thread_argument, default="75%", metavar="N|PERCENT",
+                        help="Worker processes for merging OCR tracks, as a count or CPU percentage (default: 75%%).")
+    visual.add_argument("--ocr-auto-merge-horizontal-overlap", type=overlap_argument, default="-1.2%", metavar="NUMBERpx|NUMBER%", help="Minimum horizontal overlap; negative allows a gap. Percent uses frame width, bare numbers use px (default: -1.2%%).")
+    visual.add_argument("--ocr-auto-merge-vertical-overlap", type=overlap_argument, default="-1.2%", metavar="NUMBERpx|NUMBER%", help="Minimum vertical overlap; negative allows a gap. Percent uses frame height, bare numbers use px (default: -1.2%%).")
+    from .visual_phrase_merge import distance_argument
+    visual.add_argument('--ocr-intelligent-phrase-merge', nargs='?', const=True, default=True, type=boolean_argument,
+                        metavar='true|false', help='Use Codex to merge likely phrases across wider gaps (default: true).')
+    visual.add_argument('--ocr-phrase-merge-horizontal-distance', type=distance_argument, default='5%', metavar='NUMBERpx|NUMBER%',
+                        help='Maximum gap; percent of frame width or pixels. Bare numbers use pixels (default: 5%%).')
+    visual.add_argument('--ocr-phrase-merge-vertical-tolerance', type=distance_argument, default='1%', metavar='NUMBERpx|NUMBER%',
+                        help='Top and bottom alignment tolerance; percent of frame height or pixels. Bare numbers use pixels (default: 1%%).')
     visual.add_argument("--merge-remove-hyphen", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
                         help="Remove attached trailing hyphens when joining merged text (default: true).")
     visual.add_argument("--merge-dictionary-check", nargs="?", const=True, default=True, type=boolean_argument, metavar="true|false",
@@ -167,13 +182,15 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     visual.add_argument("--ocr-auto-concat", nargs="?", const=True, default=True,
                         type=boolean_argument, metavar="true|false",
                         help="Join dictionary-supported single-letter OCR fragments (default: true).")
-    visual.add_argument("--ocr-threads", type=int, default=4, action=OCRThreadsAction,
-                        help="CPU inference threads per OCR operation (default: 4); capped to available CPUs at runtime.")
+    visual.add_argument("--ocr-scan-workers", type=thread_argument, default="75%", metavar="N|PERCENT",
+                        help="Processes for scanning independent ranges of the video (default: 75%%).")
+    visual.add_argument("--ocr-threads", type=thread_argument, default="75%", action=OCRThreadsAction, metavar="N|PERCENT",
+                        help="CPU inference threads per OCR process, as a count or CPU percentage (default: 75%%).")
     visual.add_argument("--translation-backend", help="Reuse a registered text translation adapter.")
     visual.add_argument("--translation-model-path", type=Path)
     visual.add_argument("--translation-backend-option", action="append", default=[], metavar="KEY=VALUE")
     visual.add_argument("--translation-device", choices=["cpu", "cuda"], default="cuda")
-    visual.add_argument("--render-threads", type=int, default=default_render_threads(),
+    visual.add_argument("--render-threads", type=thread_argument, default=default_render_threads(), metavar="N|PERCENT",
                         help="Independent video-chunk processes; 1 uses sequential rendering (default: 75%% of available logical CPUs, rounded down; minimum 1).")
     visual.add_argument("--translate-rejected", nargs="?", const=True, default=False, type=boolean_argument, metavar="true|false", help="Include rejected visual text in translation (default: false).")
     visual.add_argument("--batch-size", type=int, default=4)
@@ -319,7 +336,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     mux.add_argument("--audio", type=Path, required=True, help="Synthesized AAC/M4A narration.")
     mux.add_argument("--with-text", type=Path,
                      help="Render an existing translated visual JSON while replacing audio; no OCR or translation.")
-    mux.add_argument("--render-threads", type=int, default=default_render_threads(),
+    mux.add_argument("--render-threads", type=thread_argument, default=default_render_threads(), metavar="N|PERCENT",
                      help="Independent video-chunk processes for --with-text; 1 uses sequential rendering (default: 75%% of available logical CPUs; minimum 1).")
     mux.add_argument("--font", metavar="NAME_OR_PATH", help="Configured font name or file for --with-text; default from visual rendering configuration.")
     mux.add_argument("--text-background-sampling", choices=["single", "grouped"],
@@ -537,7 +554,7 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--transcription-device", choices=["cpu", "cuda"], default="cuda",
                           help="Override --device for transcription (stage default: cuda).")
     pipeline.add_argument("--translation-device", choices=["cpu", "cuda"], default="cuda")
-    pipeline.add_argument("--render-threads", type=int, default=default_render_threads(),
+    pipeline.add_argument("--render-threads", type=thread_argument, default=default_render_threads(), metavar="N|PERCENT",
                           help="Independent visual video-chunk processes; 1 uses sequential rendering (default: inherited from translate-video-text; 75%% of available logical CPUs).")
     pipeline.add_argument("--synthesis-device", choices=["cpu", "cuda"], default="cuda",
                           help="Synthesis device (default: cuda).")
@@ -548,6 +565,10 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
     pipeline.add_argument("--initial-prompt")
     pipeline.add_argument("--give-transcription-details", action="store_true")
     pipeline.add_argument("--translate-rejected", nargs="?", const=True, default=False, type=boolean_argument, metavar="true|false", help="Include rejected visual text in translation (default: false).")
+    pipeline.add_argument("--ocr-scan-workers", type=thread_argument, metavar="N|PERCENT",
+                          help="Processes for scanning independent video ranges (default: inherited from translate-video-text).")
+    pipeline.add_argument("--ocr-threads", type=thread_argument, action=OCRThreadsAction, metavar="N|PERCENT",
+                          help="CPU inference threads per OCR process (default: inherited from translate-video-text).")
     pipeline.add_argument('--ocr-auto-reject', nargs='?', const=True, default=True, type=enabled_unless_false, metavar='true|false')
     pipeline.add_argument('--ocr-auto-correct', nargs='?', const=True, default=True, type=enabled_unless_false, metavar='true|false')
     pipeline.add_argument('--ocr-correction-backend')
@@ -582,8 +603,8 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
                                help="Precedence order, each once: arguments, metadata, project, global (default: arguments-metadata-project-global).")
     for text_command in (translate, visual, correct, pipeline, visual_review, sync):
         text_command.add_argument("--text-correction-translation-threads", "--translation-threads",
-                                  dest="translation_threads", type=int, default=1, metavar="N",
-                                  help="Maximum concurrent text correction or translation requests (default: 1).")
+                                  dest="translation_threads", type=thread_argument, default=1, metavar="N|PERCENT",
+                                  help="Concurrent text requests, as a count or CPU percentage (default: 1).")
     if use_config_defaults:
         from .cli_defaults import apply_config_defaults
 
@@ -596,8 +617,9 @@ def build_parser(config_path: Path | None = None, *, use_config_defaults: bool =
 
 @warning_stage('transcribe', enabled=lambda args: args.command == 'transcribe')
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if hasattr(args, "translation_threads") and args.translation_threads < 1:
-        raise ValueError("--text-correction-translation-threads must be a positive integer.")
+    if hasattr(args, "translation_threads"):
+        from .parallel_translation import validate_threads
+        args.translation_threads = validate_threads(args)
     if args.command == "assess-translation":
         from .translation_assessment import run_assessment
         return run_assessment(args)

@@ -292,9 +292,12 @@ def run_pipeline(args, parser) -> int:
             if not visual.translation_backend_option:
                 visual.translation_backend_option = list(args.translation_backend_option)
         visual.translate_rejected = args.translate_rejected
-        for key in ('ocr_auto_reject', 'ocr_auto_correct', 'ocr_correction_backend', 'ocr_correction_backend_option'):
+        for key in ('ocr_scan_workers', 'ocr_threads', 'ocr_auto_reject', 'ocr_auto_correct',
+                    'ocr_correction_backend', 'ocr_correction_backend_option'):
             if run_override(key.replace('_', '-')):
                 setattr(visual, key, getattr(args, key))
+        if getattr(args, "ocr_threads_explicit", False):
+            visual.ocr_threads_explicit = True
         if run_override("render-text-motion"):
             visual.render_text_motion = args.render_text_motion
         if run_override("resume"):
@@ -712,7 +715,7 @@ def run_pipeline(args, parser) -> int:
 
         def find_ocr_checkpoint():
             from .checkpoints import file_identity
-            from .video_translation import load_visual, matches_visual_range_request
+            from .video_translation import load_visual, matches_visual_range_request, visual_sidecar
             from .visual_ocr_quality import matches_legacy_correction_checkpoint
 
             path = visual_paths[0]
@@ -730,7 +733,7 @@ def run_pipeline(args, parser) -> int:
                 elif state.has(completed_key) or completed_key in state.data.get("pending_reruns", []):
                     return
                 elif (not visual.glossary and getattr(visual, "ocr_auto_correct", True)
-                      and path.with_suffix(".correction-cache.jsonl").is_file()):
+                      and visual_sidecar(path, ".correction-cache.jsonl").is_file()):
                     document = load_visual(path, input_path, visual.source_language)
                     matches = (
                         document["stage"] == "ocr"
@@ -1023,7 +1026,9 @@ def run_pipeline(args, parser) -> int:
             protected.add(mux.output)
         locations = outputs
         if "ocr" not in visual.skip:
-            locations = (*locations, visual_paths[0].with_suffix('.ocr-scan.json').resolve())
+            from .video_translation import visual_sidecar
+            locations = (*locations, visual_sidecar(visual_paths[0], '.ocr-scan.json.gz').resolve(),
+                         visual_sidecar(visual_paths[0], '.ocr-scan.json').resolve())
         conflicts = protected.intersection(locations)
         if conflicts:
             raise ValueError("Visual outputs must differ from other pipeline artifacts: " +

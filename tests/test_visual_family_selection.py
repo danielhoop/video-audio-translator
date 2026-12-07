@@ -265,8 +265,12 @@ class FamilySelectionWindowTests(unittest.TestCase):
             browser.window.update()
             x, y, width, height = browser.tree.bbox(name(index))
             browser.tree.event_generate("<ButtonPress-1>", x=x + 20, y=y + height // 2, state=state)
-            browser.tree.event_generate("<ButtonRelease-1>", x=x + 20, y=y + height // 2, state=state)
             browser.window.update()
+            browser.tree.event_generate("<ButtonRelease-1>", x=x + 20, y=y + height // 2, state=state)
+            deadline = time.monotonic() + 2
+            while name(index) not in browser.caption.cget("text") and time.monotonic() < deadline:
+                browser.window.update()
+                time.sleep(.01)
             self.assertIn(name(index), browser.caption.cget("text"))
             self.assertEqual(browser.family_parent, (self.owner.session, name(1)))
             self.assertEqual(browser.tree.focus(), name(1))

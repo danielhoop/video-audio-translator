@@ -3,6 +3,16 @@
 from .output import millisecond_timestamps
 
 
+def normalize_track(track):
+    formatted = millisecond_timestamps(track)
+    intervals = [(track, formatted)] if "start" in track and "end" in track else []
+    for key in ("display_spans", "hidden_spans"):
+        intervals.extend(zip(track.get(key, ()), formatted.get(key, ())))
+    if any(old["end"] > old["start"] and new["end"] <= new["start"] for old, new in intervals):
+        return track  # Preserve a valid interval that is shorter than the storage precision.
+    return formatted
+
+
 class ReviewTimestampCache:
     """Keep only the preceding snapshot's sections and individual tracks.
 
@@ -15,6 +25,11 @@ class ReviewTimestampCache:
         self.sections = {}
         self.tracks = {}
 
+    def seed(self, document):
+        """Remember a document whose timestamps already follow export precision."""
+        self.sections = {key: (value, value) for key, value in document.items() if key != "tracks"}
+        self.tracks = {track["id"]: (track, track) for track in document["tracks"]}
+
     def normalize(self, document):
         sections, tracks, result = {}, {}, {}
         for key, value in document.items():
@@ -23,7 +38,7 @@ class ReviewTimestampCache:
                 for track in value:
                     cached = self.tracks.get(track["id"])
                     formatted = (cached[1] if cached is not None and cached[0] is track
-                                 else millisecond_timestamps(track))
+                                 else normalize_track(track))
                     tracks[track["id"]] = (track, formatted)
                     normalized.append(formatted)
                 result[key] = normalized

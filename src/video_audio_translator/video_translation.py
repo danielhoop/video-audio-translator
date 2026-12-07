@@ -2,12 +2,14 @@
 
 import base64
 import copy
+import gzip
 import hashlib
 import json
 import math
 import os
 import sys
 import time
+import zlib
 from collections import deque
 from importlib.metadata import version, PackageNotFoundError
 from pathlib import Path
@@ -22,6 +24,8 @@ from .output import check_outputs, json_safe, millisecond_timestamps
 from .synthesis import publish, temporary_path
 from .visual_progress import VideoProgress, video_duration
 from .progress import format_progress
+from .thread_settings import available_logical_cpus as available_ocr_threads
+from .thread_settings import resolve_thread_count, thread_setting
 from .visual_profiling import profile_ocr, measured, measured_frames
 from .visual_orientation import rotation_angles, upright_vertical_lines
 from .visual_review_frames import save_review_image
@@ -36,16 +40,33 @@ def digest(value):
                                      allow_nan=False).encode("utf-8")).hexdigest()
 
 
+def is_visual_json_path(path):
+    return path.name.lower().endswith((".json", ".json.gz"))
+
+
+def visual_sidecar(path, suffix):
+    path = Path(path)
+    if path.name.lower().endswith(".json.gz"):
+        path = path.with_suffix("")
+    return path.with_suffix(suffix)
+
+
 def stage_json(path, document, *, timestamp_cache=None, exact_timestamps=False):
     temporary = temporary_path(path)
     try:
-        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        with temporary.open("wb") as handle:
             normalized = document if exact_timestamps else (
                 timestamp_cache.normalize(document) if timestamp_cache is not None else millisecond_timestamps(document))
             # dumps uses the accelerated encoder; dump iterates millions of
             # small Python chunks even though the file itself is compact.
-            handle.write(json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
-            handle.write("\n")
+            payload = json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            if path.name.lower().endswith(".json.gz"):
+                with gzip.GzipFile(filename="", fileobj=handle, mode="wb", compresslevel=1, mtime=0) as compressed:
+                    compressed.write(payload)
+                    compressed.write(b"\n")
+            else:
+                handle.write(payload)
+                handle.write(b"\n")
             handle.flush()
             os.fsync(handle.fileno())
         return temporary
@@ -54,18 +75,30 @@ def stage_json(path, document, *, timestamp_cache=None, exact_timestamps=False):
         raise
 
 
-def save_json(path, document, overwrite):
-    temporary = stage_json(path, document)
+def save_json(path, document, overwrite, *, review_source=None, exact_timestamps=False):
+    if review_source is not None:
+        from .visual_review_frames import rebase_review_directory
+        document = rebase_review_directory(document, review_source, path)
+    temporary = stage_json(path, document, exact_timestamps=exact_timestamps)
     try:
         publish(temporary, path, overwrite)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def load_json(path):
+def parse_json_bytes(raw):
     def reject(value):
         raise ValueError(f"Nonfinite JSON number: {value}")
-    return json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=reject)
+    if raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error) as error:
+            raise ValueError(f"Invalid compressed visual JSON: {error}") from error
+    return json.loads(raw.decode("utf-8-sig"), parse_constant=reject)
+
+
+def load_json(path):
+    return parse_json_bytes(path.read_bytes())
 
 
 class VisualCache(_CheckpointJournal):
@@ -182,23 +215,14 @@ def scene_changed(a, b, threshold):
     return sum(abs(x-y) for x, y in zip(a_bins, b_bins))/2 > threshold
 
 
-def available_ocr_threads():
-    count = getattr(os, "process_cpu_count", lambda: None)()
-    if count is None and hasattr(os, "sched_getaffinity"):
-        try:
-            count = len(os.sched_getaffinity(0))
-        except OSError:
-            pass
-    return max(1, count or os.cpu_count() or 1)
-
-
 def ocr_options(args, adapter):
     options = {key: spec.default for key, spec in adapter.options.items()}
     overrides = parse_options(args.ocr_backend_option, adapter.options)
     options.update(overrides)
-    requested = getattr(args, "ocr_threads", 4)
-    if type(requested) is not int or requested <= 0:
-        raise ValueError("--ocr-threads must be a positive integer.")
+    try:
+        requested = thread_setting(getattr(args, "ocr_threads", "75%"))
+    except ValueError as error:
+        raise ValueError(f"--ocr-threads: {error}") from error
     if "threads" not in adapter.options:
         return options, None
     # Preserve the existing backend-option spelling, with an explicit dedicated
@@ -206,7 +230,7 @@ def ocr_options(args, adapter):
     if "threads" in overrides and not getattr(args, "ocr_threads_explicit", False):
         requested = overrides["threads"]
     available = available_ocr_threads()
-    effective = min(requested, available)
+    effective = min(resolve_thread_count(requested, available=available), available)
     options["threads"] = effective
     return options, {"requested": requested, "available": available, "effective": effective}
 
@@ -278,16 +302,13 @@ def save_ocr_scan(path, identity, document, merge_results, *, resume_state=None)
 @profile_ocr
 def analyze_video(args, media, path, model, model_path, settings, glossary, *, review_samples=None,
                   review_origin=None, adapter_override=None, merge_results=None, preserve_review_images=False,
-                  scan_checkpoint=False):
+                  scan_checkpoint=False, _scan_part=None):
     from .visual_text import ocr_include_pattern, ocr_include_argument, ocr_include_stage, DEFAULT_OCR_INCLUDE
     include_value = ocr_include_argument(getattr(args, "ocr_include", DEFAULT_OCR_INCLUDE))
     include_pattern = ocr_include_pattern(include_value)
     include_stage = ocr_include_stage(getattr(args, "ocr_include_stage", "single"))
     adapter = adapter_override or backend_class("ocr", model["backend"], args.config_path, model=model)
     options, thread_settings = ocr_options(args, adapter)
-    if thread_settings:
-        print(f"OCR inference threads: {thread_settings['effective']} (requested {thread_settings['requested']}; available {thread_settings['available']})",
-              file=sys.stderr, flush=True)
     ensure_packages(adapter.dependencies, args.auto_install)
     import av
     from PIL import ImageDraw
@@ -309,13 +330,17 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
     save_review_frames = getattr(args, "ocr_save_review_frames", "all")
     if save_review_frames not in ("all", "parent", "none"):
         raise ValueError("--ocr-save-review-frames must be all, parent or none.")
-    review_dir = path.with_suffix(".review")
+    review_dir = _scan_part.review_dir if _scan_part else visual_sidecar(path, ".review")
+    image_prefix = _scan_part.prefix if _scan_part else ""
     partial = None
     if scan_checkpoint:
         from .visual_merge_cli import merge_parameters
+        from .visual_scan_workers import scan_in_parallel, scan_plan
 
-        checkpoint = path.with_suffix('.ocr-scan.json')
-        identity = digest(json_safe({
+        checkpoint = visual_sidecar(path, '.ocr-scan.json.gz')
+        legacy_checkpoint = visual_sidecar(path, '.ocr-scan.json')
+        plan = scan_plan(args, media) if _scan_part is None and review_samples is None and adapter_override is None else None
+        identity_settings = {
             'version': 1, 'ocr': ocr_cache_signature(signature), 'settings': settings,
             'dictionary': dictionary_review.settings, 'glossary': glossary, 'angles': angles,
             'languages': [args.source_language, args.secondary_source_language],
@@ -324,18 +349,49 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
             'include': [include_value, include_stage], 'review_frames': save_review_frames,
             'auto_concat': getattr(args, 'ocr_auto_concat', True),
             'merge': merge_parameters(args)[0] if getattr(args, 'auto_merge', True) else None,
-        }))
-        if args.resume and checkpoint.is_file():
-            restored = restore_ocr_scan(checkpoint, identity, review_dir)
+            **({'scan_part': image_prefix, 'scan_version': 1} if _scan_part else {}),
+        }
+
+        def scan_identity(candidate_plan):
+            return digest(json_safe({**identity_settings,
+                **({'scan_ranges': candidate_plan[1], 'scan_version': 1} if candidate_plan else {})}))
+
+        identity = scan_identity(plan)
+        if args.resume and _scan_part is None and review_samples is None and adapter_override is None:
+            from .visual_scan_workers import choose_saved_plan
+            plan = choose_saved_plan(args, media, path, plan, scan_identity, signature, identity_settings, review_dir)
+            identity = scan_identity(plan)
+        if args.resume and (checkpoint.is_file() or legacy_checkpoint.is_file()):
+            restored = None
+            for candidate in (checkpoint, legacy_checkpoint):
+                if candidate.is_file():
+                    restored = restore_ocr_scan(candidate, identity, review_dir)
+                    if restored is not None:
+                        break
             if restored is not None:
                 document, evidence, partial = restored
                 if merge_results is not None:
                     merge_results.update(evidence)
                 if partial is None:
+                    document["processing"]["review_directory"] = review_dir.name
                     print(f'Resumed completed OCR scan: {len(document["tracks"])} tracks. Continuing with visual processing.',
                           file=sys.stderr, flush=True)
                     return document
-    cache = VisualCache(path.with_suffix(".ocr-cache.jsonl"), signature, args.resume, ocr_cache_signature)
+        if plan:
+            if dictionary_review.settings["enabled"]:
+                for language in (args.source_language, args.secondary_source_language):
+                    if language in dictionary_review.settings["dictionaries"]:
+                        dictionary_review.dictionary(language)
+            document, evidence = scan_in_parallel(args, media, path, model, model_path, settings, glossary, plan,
+                                                 review_dir, thread_settings, preserve_review_images)
+            save_ocr_scan(checkpoint, identity, document, evidence)
+            if merge_results is not None:
+                merge_results.update(evidence)
+            return document
+    if thread_settings and _scan_part is None:
+        print(f"OCR inference threads: {thread_settings['effective']} (requested {thread_settings['requested']}; available {thread_settings['available']})",
+              file=sys.stderr, flush=True)
+    cache = VisualCache(visual_sidecar(path, ".ocr-cache.jsonl"), signature, args.resume, ocr_cache_signature)
     if scan_checkpoint and cache.records and partial is None:
         print(f'Rebuilding visual tracks with {len(cache.records)} cached OCR records.', file=sys.stderr, flush=True)
     engine = None
@@ -362,10 +418,25 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
             stats["ocr_calls"] += 1
         validate_lines(recognized, crop.width, crop.height)
         return recognized
+
+    def recognize_merge_crop(crop):
+        nonlocal engine
+        key = digest({"merge_multiline_crop": 1, "size": crop.size,
+                      "pixels": hashlib.sha256(crop.tobytes()).hexdigest()})
+        if key in cache.records:
+            return copy.deepcopy(cache.records[key])
+        if engine is None:
+            engine = measured("ocr_model_load", adapter, model_path, options)
+        recognized = measured("ocr_merge_crop", engine.recognize, crop)
+        validate_lines(recognized, crop.width, crop.height)
+        cache.put(key, recognized)
+        stats["ocr_calls"] += 1
+        return recognized
     tracks, active, recent = [], [], deque(maxlen=128)
     frame_records = []
     merge_groups = {}
     previous_thumb, previous_ocr_thumb, previous_lines = None, None, []
+    first_probe = last_probe_time = None
     last_ocr_time = -math.inf
     next_sample, next_probe, last_t, origin = 0.0, 0.0, 0.0, None
     cuts = []
@@ -375,6 +446,8 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
             if not container.streams.video:
                 raise ValueError("--input must contain video.")
             stream = container.streams.video[getattr(args, "video_stream", 0)]
+            if _scan_part:
+                stream.codec_context.thread_count = 1
             width, height = stream.width, stream.height
             if stream.metadata.get("rotate", "0") not in ("0", "", None):
                 raise ValueError("Rotated video metadata is unsupported; normalize orientation first.")
@@ -389,18 +462,25 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
             # Keep the container timeline for encoding; OCR times are relative to picture start.
             if stream.start_time is not None:
                 origin = float(stream.start_time * stream.time_base) + range_start
+            if _scan_part:
+                origin = _scan_part.origin
             if review_samples is not None:
                 origin = review_origin
             def scan_document(saved_tracks):
+                covered_duration = last_t
+                if range_end is not None:
+                    remaining = range_end - (range_start + covered_duration)
+                    if 0 < remaining <= nominal_step + 1e-6:
+                        covered_duration += remaining
                 return {"schema_version": "1.0", "kind": "visual-text", "stage": "ocr",
                         "source": {**file_identity(media), "width": width, "height": height,
-                                   "video_stream": 0, "time_origin": origin, "duration": last_t,
+                                   "video_stream": getattr(args, "video_stream", 0), "time_origin": origin, "duration": covered_duration,
                                    "media_duration_seconds": full_duration,
                                    "range_request": {"start": range_start, "end": requested_range(args)[1]},
-                                   "time_range": {"start": range_start, "end": range_start + last_t,
-                                                  "duration": last_t,
+                                   "time_range": {"start": range_start, "end": range_start + covered_duration,
+                                                  "duration": covered_duration,
                                                   "is_partial": range_start > 0 or (full_duration is not None and
-                                                      round(range_start + last_t, 3) < round(full_duration, 3))}},
+                                                      round(range_start + covered_duration, 3) < round(full_duration, 3))}},
                         "source_language": args.source_language,
                         "secondary_source_language": args.secondary_source_language,
                         "frame_ocr": {"version": 1, "sort": "casefold_then_original",
@@ -415,7 +495,9 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                                        "ocr_auto_concat": getattr(args, "ocr_auto_concat", True),
                                        "dictionary_review": dictionary_review.settings,
                                        "ocr_identity": signature, "stats": stats, "scene_cuts": cuts,
-                                       "glossary": glossary, "review_directory": str(review_dir)},
+                                       "glossary": glossary, "review_directory": review_dir.name,
+                                       **({"edge_probes": [first_probe, [last_probe_time, encode_thumb(previous_thumb)]
+                                                           if last_probe_time is not None else None]} if _scan_part else {})},
                         "tracks": saved_tracks}
 
             milestone = 0
@@ -431,6 +513,9 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 recent = deque(partial['recent'], maxlen=128)
                 previous_thumb = partial['previous_thumb']
                 previous_ocr_thumb = partial['previous_ocr_thumb']
+                if _scan_part:
+                    first_probe, last_probe = document['processing']['edge_probes']
+                    last_probe_time = last_probe[0]
                 previous_lines = partial['previous_lines']
                 last_ocr_time = partial['last_ocr_time']
                 next_sample, next_probe = partial['next_sample'], partial['next_probe']
@@ -445,7 +530,15 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 saved_time = frame_records[-1]['timestamp']
                 if progress.duration:
                     progress.initial_percent = min(99, int(saved_time * 100 / progress.duration))
-                progress.update(saved_time, f'Resumed checkpoint | {len(tracks)} tracks')
+                report = _scan_part.report if _scan_part else progress.update
+                report(saved_time, f'Resumed checkpoint | {len(tracks)} tracks')
+            elif _scan_part and range_start > 0:
+                try:
+                    container.seek(math.floor(origin / float(stream.time_base)), stream=stream, backward=True)
+                except av.error.FFmpegError:
+                    print("Could not seek to the OCR range. Decoding up to its start.", file=sys.stderr, flush=True)
+
+            report = _scan_part.report if _scan_part else progress.update
 
             def encode_thumb(thumb):
                 return [thumb.size, base64.b64encode(thumb.tobytes()).decode('ascii')] if thumb is not None else None
@@ -453,6 +546,8 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
             decoded = container.decode(stream) if review_samples is None else review_samples
             previous_sample_end = None
             for frame in measured_frames(decoded):
+                if _scan_part and _scan_part.cancelled.is_set():
+                    raise RuntimeError("Parallel OCR scan cancelled.")
                 if frame.pts is None or frame.time_base is None:
                     raise ValueError("Video frames need presentation timestamps.")
                 stamp = float(frame.pts * frame.time_base)
@@ -461,9 +556,10 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 if origin is None:
                     origin = stamp + range_start
                 t = stamp - origin if review_samples is None else frame.review_timestamp
-                if t < -1e-6:
+                if t < (0 if _scan_part else -1e-6):
                     continue
-                if range_end is not None and t >= range_end - range_start:
+                if (_scan_part and stamp >= _scan_part.end_stamp) or (
+                        not _scan_part and range_end is not None and t >= range_end - range_start):
                     break
                 last_t = t + nominal_step if review_samples is None else frame.review_end
                 if review_samples is not None:
@@ -482,6 +578,10 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 image = measured("frame_to_image", frame.to_image)
                 thumb = image.convert("L")
                 thumb.thumbnail((settings["probe_width"], settings["probe_width"]))
+                if _scan_part:
+                    if first_probe is None:
+                        first_probe = [t, encode_thumb(thumb)]
+                    last_probe_time = t
                 scene_cut = previous_thumb is not None and scene_changed(thumb, previous_thumb, settings["scene_threshold"])
                 stats["probes"] += 1
                 if scene_cut:
@@ -543,8 +643,9 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 retry_budget = settings["max_ocr_retries_per_sample"] if not unchanged else 0
                 annotated = image.copy() if not unchanged and save_review_frames == "all" else None
                 draw = ImageDraw.Draw(annotated) if annotated is not None else None
+                context_image = f"f-{image_prefix}{stats['samples']:06d}.jpg"
                 sample_image = (frame.review_name if review_samples is not None else
-                                f"f-{stats['samples']:06d}.jpg" if annotated is not None else None)
+                                context_image if annotated is not None else None)
                 groups = group_lines(lines)
                 for group in groups:
                     raw = group["raw_text"]
@@ -665,7 +766,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                         crop = image.crop(tuple(map(int, box)))
                         crop_hash = hashlib.sha256(crop.tobytes()).hexdigest()[:12]
                         # Keep historical crops usable when filtering changes track IDs.
-                        track["review_crop"] = f"{track['id']}-{crop_hash}.png"
+                        track["review_crop"] = f"t-{image_prefix}{track['id'][2:]}-{crop_hash}.png"
                         track["review_image"] = sample_image
                         measured("save_crop", save_review_image, crop, review_dir / track["review_crop"],
                                  overwrite=not preserve_review_images)
@@ -696,7 +797,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                     from .visual_merge_cli import recognize_frame_merges
                     recognize_frame_merges(image, [track for track in active if track['id'] in matched],
                         {'timestamp': t, 'pts': frame.pts, 'time_base': str(frame.time_base)}, args,
-                        SimpleNamespace(recognize=lambda crop: recognize_rotated(crop, 0)), settings,
+                        SimpleNamespace(recognize=recognize_merge_crop), settings,
                         merge_results, merge_groups)
                 for old in active:
                     if old["id"] not in matched:
@@ -711,7 +812,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                 # One review image per actual OCR event, no full frame dump.
                 if annotated is not None:
                     annotated.thumbnail((1280, 1280))
-                    measured("save_context", save_review_image, annotated, review_dir / f"f-{stats['samples']:06d}.jpg",
+                    measured("save_context", save_review_image, annotated, review_dir / context_image,
                              overwrite=not preserve_review_images)
                 if scan_checkpoint and progress.duration:
                     reached = min(99, int(t * 100 / progress.duration)) // 3 * 3
@@ -729,8 +830,8 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
                             'merge_groups': list(merge_groups.items()),
                         })
                         milestone = reached
-                progress.update(t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples")
-            if origin is None or last_t <= 0:
+                report(t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples")
+            if origin is None or (last_t <= 0 and _scan_part is None):
                 raise ValueError("The selected range contains no decoded video frames.")
             if range_end is not None:
                 last_t = min(last_t, range_end - range_start)
@@ -742,7 +843,7 @@ def analyze_video(args, media, path, model, model_path, settings, glossary, *, r
         cache.finish()
         if scan_checkpoint:
             save_ocr_scan(checkpoint, identity, document, merge_results)
-        progress.update(last_t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples", complete=True)
+        report(last_t, f"{stats['ocr_calls']} calls | {len(tracks)} tracks | {stats['cached_samples']} cached samples", complete=True)
         return document
     except BaseException:
         cache.preserve_pending()
@@ -873,6 +974,8 @@ def validate_visual(document, media=None, source_language=None, target_language=
 
 
 def secondary_translation_path(path, language, target):
+    if path.name.lower().endswith(".json.gz"):
+        path = path.with_suffix("")
     return path.with_name(f"{path.stem}.{language}-{target}{path.suffix}")
 
 
@@ -1012,11 +1115,18 @@ def _translate_track_group(args, document, path, model, model_path):
     if model['backend'] == 'codex':
         identity['terminology'] = {key: movie_config.get(key, [])
                                    for key in ('translation_extension', 'translation_suggestions')}
-    cache = VisualCache(path.with_suffix(".translation-cache.jsonl"), identity, args.resume)
+    cache = VisualCache(visual_sidecar(path, ".translation-cache.jsonl"), identity, args.resume)
     from .translation_diagnostics import set_translation_contexts, report_translation_split
+    from .backends.codex import LINE_BREAK, PUNCTUATION_FORMAT
+
+    def translation_text(text):
+        if model['backend'] == 'codex':
+            return "\n".join(normalized_text(line) for line in LINE_BREAK.split(text)).strip()
+        return normalized_text(text)
+
     tracks_by_text = {}
     for track in eligible:
-        tracks_by_text.setdefault(normalized_text(track["text"]), []).append(track)
+        tracks_by_text.setdefault(translation_text(track["text"]), []).append(track)
 
     def split_context(text):
         matches = tracks_by_text[text]
@@ -1028,7 +1138,7 @@ def _translate_track_group(args, document, path, model, model_path):
 
     split_diagnostics = {}
     backend = None
-    unique = {normalized_text(t["text"]): None for t in eligible}
+    unique = {translation_text(t["text"]): None for t in eligible}
     from .language_config import load_language_config, language_config_path, remembered_translation, apply_translation_suggestions
     remembered_blocks = 0
     remembered_texts = set()
@@ -1040,7 +1150,10 @@ def _translate_track_group(args, document, path, model, model_path):
             remembered_texts.add(text)
             remembered_blocks += 1
             continue
-        key = digest({"text": text, "identity": identity})
+        cache_key = {"text": text, "identity": identity}
+        if model['backend'] == 'codex' and ("\n" in text or "<br>" in text):
+            cache_key["input_format"] = PUNCTUATION_FORMAT
+        key = digest(cache_key)
         if key in cache.records:
             value = cache.records[key]
             if isinstance(value, dict) and set(value) == {"text", "translation_splits"}:
@@ -1061,6 +1174,19 @@ def _translate_track_group(args, document, path, model, model_path):
             unique[text] = value
         else:
             missing.append((text, key))
+    if args.resume and missing:
+        from .parallel_translation import recover_visual_journals
+        journal_path = visual_sidecar(path, '.translation-cache.jsonl')
+        recovered = recover_visual_journals(journal_path, identity)
+        remaining = []
+        for text, key in missing:
+            if text in recovered:
+                unique[text] = recovered[text]
+                cache.put(key, recovered[text])
+            else:
+                remaining.append((text, key))
+        missing = remaining
+        cache.flush(force=True)
     reused = len(unique)-len(missing)
     try:
         if missing:
@@ -1087,7 +1213,7 @@ def _translate_track_group(args, document, path, model, model_path):
         if threads > 1:
             parallel_values, block_journals = translate_blocks(backend,
                 [{'source_text': unit[2]} for unit in units], threads=threads,
-                batch_size=batch_size, checkpoint_path=path.with_suffix('.translation-cache.jsonl'),
+                batch_size=batch_size, checkpoint_path=visual_sidecar(path, '.translation-cache.jsonl'),
                 signature=identity, resume=args.resume, visual=True,
                 progress_label=progress_label, progress_started=progress_started)
         from .translation_batching import translation_batches
@@ -1114,7 +1240,7 @@ def _translate_track_group(args, document, path, model, model_path):
                                       initial_percent=initial_percent), file=sys.stderr, flush=True)
                 last_percent = percent
         for track in eligible:
-            key = normalized_text(track['text'])
+            key = translation_text(track['text'])
             raw = unique[key]
             if key in remembered_texts:
                 track['translated_text'] = raw
@@ -1157,9 +1283,13 @@ def visual_output_paths(args, media):
     visual_input = getattr(args, "visual_input_path", None)
     folder = visual_input.parent if visual_input else media.parent / f"{media.stem}_generated"
     from .output import output_in_directory
+    def default_visual(language):
+        plain = folder / f"{artifact_stem(media.stem, language, 'visuals', source)}.json"
+        compressed = plain.with_name(plain.name + ".gz")
+        return plain if plain.is_file() else compressed
     return tuple(path.expanduser().resolve() for path in (
-        args.ocr_output or folder / f"{artifact_stem(media.stem, args.source_language, 'visuals', source)}.json",
-        args.translation_output or folder / f"{artifact_stem(media.stem, args.target_language, 'visuals', source)}.json",
+        args.ocr_output or default_visual(args.source_language),
+        args.translation_output or default_visual(args.target_language),
         output_in_directory(args.output, folder / f"{artifact_stem(media.stem, args.target_language, 'visuals', source)}.mp4")))
 
 
@@ -1186,7 +1316,7 @@ def run_video_translation(args):
     visual_input = None
     input_document = None
     input_path = args.input.expanduser().resolve()
-    if input_path.suffix.lower() == ".json":
+    if is_visual_json_path(input_path):
         visual_input = input_path
         input_document = load_visual(visual_input, None, None)
         recorded_media = input_document["source"].get("path")
@@ -1232,10 +1362,11 @@ def run_video_translation(args):
     if args.ocr_min_length < 0:
         raise ValueError("--ocr-min-length must be nonnegative (0 disables filtering).")
     rotation_angles(getattr(args, "ocr_rotation", "90,270"))
-    if type(args.ocr_threads) is not int or args.ocr_threads <= 0:
-        raise ValueError("--ocr-threads must be a positive integer.")
-    if type(args.ocr_merge_workers) is not int or args.ocr_merge_workers < 1:
-        raise ValueError("--ocr-merge-workers must be a positive integer.")
+    for name in ("ocr_threads", "ocr_scan_workers", "ocr_merge_workers"):
+        try:
+            thread_setting(getattr(args, name, 1))
+        except ValueError as error:
+            raise ValueError(f"--{name.replace('_', '-')}: {error}") from error
     parent_position = getattr(args, "similar_frame_parent_position", None)
     if parent_position is not None and parent_position < 1:
         raise ValueError("--similar-frame-parent-position must be a positive integer.")
@@ -1269,21 +1400,33 @@ def run_video_translation(args):
         settings_for(args, config)  # Reject invalid thresholds before setup/inference.
     settings = settings_from_config(config, ocr_review_confidence=args.ocr_review_confidence)
     ocr_path, translated_path, output = visual_output_paths(args, media)
-    if output.suffix.lower() != ".mp4" or any(p.suffix.lower() != ".json" for p in (ocr_path, translated_path)):
-        raise ValueError("Visual output requires .mp4; OCR/translation outputs require .json.")
+    if output.suffix.lower() != ".mp4" or not all(map(is_visual_json_path, (ocr_path, translated_path))):
+        raise ValueError("Visual video output requires .mp4; OCR/translation outputs require .json or .json.gz.")
     if len({ocr_path, translated_path, output}) != 3:
         raise ValueError("Visual output paths must be distinct.")
     preserve_review_images = False
     review_images = ()
     quality_resume = getattr(args, "_ocr_quality_resume", None) if "ocr" in stages else None
+    if (quality_resume is None and "ocr" in stages and args.resume
+            and args.overwrite is not True and ocr_path.is_file()
+            and visual_sidecar(ocr_path, ".correction-cache.jsonl").is_file()):
+        from .visual_ocr_quality import matches_legacy_correction_checkpoint
+        saved_identity = file_identity(ocr_path)
+        saved_document = load_visual(ocr_path, media, args.source_language)
+        if (matches_visual_range_request(args, saved_document["source"])
+                and matches_legacy_correction_checkpoint(saved_document, args, ocr_path, config)):
+            if file_identity(ocr_path) != saved_identity:
+                raise ValueError("Saved OCR checkpoint changed during preflight. Restart to check the current file.")
+            quality_resume = saved_identity
     scan_ocr = "ocr" in stages and quality_resume is None
     if scan_ocr:
-        review_dir = ocr_path.with_suffix(".review")
+        review_dir = visual_sidecar(ocr_path, ".review")
         if review_dir.exists() and not review_dir.is_dir():
             raise ValueError(f"Review image path is not a directory: {review_dir}")
         requested_overwrite = getattr(args, "pipeline_requested_overwrite", args.overwrite)
         preserve_review_images = (requested_overwrite is not True and args.resume and not ocr_path.exists()
-                                  and ocr_path.with_suffix(".ocr-cache.jsonl").is_file())
+                                  and (visual_sidecar(ocr_path, ".ocr-cache.jsonl").is_file()
+                                       or visual_sidecar(ocr_path, ".ocr-parts").is_dir()))
         if args.overwrite is not True and not preserve_review_images and any(path.is_file() for path in review_dir.rglob("*")):
             raise ValueError(f"Review image folder already contains files: {review_dir}\n"
                              "Use --overwrite true to continue, or choose another --ocr-output path.")
@@ -1341,21 +1484,25 @@ def run_video_translation(args):
         raise ValueError("Visual JSON, video and render report paths must be distinct.")
     # Skipped artifacts are protected inputs, never overwritten by another stage.
     protected.extend(p for s, p in (("ocr", ocr_path), ("translate", translated_path)) if s not in stages)
-    translation_caches = [translated_path.with_suffix(".translation-cache.jsonl")]
+    translation_caches = [visual_sidecar(translated_path, ".translation-cache.jsonl")]
     translation_caches.extend(secondary_translation_path(translated_path, language, args.target_language)
                               .with_suffix(".translation-cache.jsonl")
                               for language in plans if language != args.source_language)
-    cache_paths = [ocr_path.with_suffix(".ocr-cache.jsonl"), *translation_caches]
+    cache_paths = [visual_sidecar(ocr_path, ".ocr-cache.jsonl"), *translation_caches]
     if "ocr" in stages:
-        correction_path = ocr_path.with_suffix('.correction-cache.jsonl').resolve()
+        correction_path = visual_sidecar(ocr_path, '.correction-cache.jsonl').resolve()
         if correction_path in outputs:
             raise ValueError(f"OCR correction cache must be distinct from visual outputs: {correction_path}")
         cache_paths.append(correction_path)
-        scan_path = ocr_path.with_suffix('.ocr-scan.json').resolve()
+        scan_path = visual_sidecar(ocr_path, '.ocr-scan.json.gz').resolve()
         if scan_path in outputs:
             raise ValueError(f"OCR scan checkpoint must be distinct from visual outputs: {scan_path}")
-        cache_paths.append(scan_path)
-    extra_locations = [ocr_path.with_suffix(".review").resolve()] if "ocr" in stages else []
+        cache_paths.extend((scan_path, visual_sidecar(ocr_path, '.ocr-scan.json').resolve()))
+    extra_locations = [visual_sidecar(ocr_path, suffix).resolve() for suffix in (".review", ".ocr-parts")] if "ocr" in stages else []
+    if scan_ocr:
+        part_dir = visual_sidecar(ocr_path, ".ocr-parts").resolve()
+        if any(item.is_relative_to(part_dir) for item in (*protected, *outputs, model_path)):
+            raise ValueError("Input and output paths must be outside the OCR worker checkpoint directory.")
     for candidate in (*outputs, *review_images, *cache_paths, *extra_locations):
         if candidate in protected:
             raise ValueError(f"Visual output/cache must not replace an input: {candidate}")
@@ -1393,6 +1540,11 @@ def run_video_translation(args):
         from .visual_merge_cli import auto_merge_document
         document = auto_merge_document(document, args, merge_results=merge_results)
         merge_results.clear()
+        if getattr(args, 'ocr_intelligent_phrase_merge', True):
+            from .visual_phrase_merge import merge_phrases
+            document = merge_phrases(document, config, horizontal_distance=getattr(args, 'ocr_phrase_merge_horizontal_distance', '5%'),
+                                     vertical_tolerance=getattr(args, 'ocr_phrase_merge_vertical_tolerance', '1%'),
+                                     reject_after_merge=getattr(args, 'ocr_auto_reject', True))
         if getattr(args, "harmonize_text", True):
             from .visual_harmonization import harmonize_document, settings_for
             print("Harmonizing text boxes...", file=sys.stderr, flush=True)
@@ -1420,7 +1572,9 @@ def run_video_translation(args):
             from .visual_review_frames import save_parent_review_frames
             save_parent_review_frames(document, media, review_dir, preserve_existing=preserve_review_images)
         # Publish completed OCR before external correction, retaining it on failure.
-        save_json(ocr_path, attach_warnings(document), args.overwrite)
+        from .visual_review_serialization import ReviewTimestampCache
+        document = ReviewTimestampCache().normalize(document)
+        save_json(ocr_path, attach_warnings(document), args.overwrite, exact_timestamps=True)
     if "ocr" in stages:
         args.active_command, args.active_device = "ocr", "cpu"
         if resumed_ocr is not None:
@@ -1434,7 +1588,7 @@ def run_video_translation(args):
                 nonlocal checkpoint_identity
                 if file_identity(ocr_path) != checkpoint_identity:
                     raise ValueError("Saved OCR checkpoint changed during correction. Restart to check the current file.")
-                save_json(ocr_path, attach_warnings(completed), True)
+                save_json(ocr_path, attach_warnings(completed), True, exact_timestamps=True)
                 checkpoint_identity = file_identity(ocr_path)
 
             def save_rejection_checkpoint(completed):
@@ -1465,7 +1619,10 @@ def run_video_translation(args):
             document = assessor.assess_document(document)
         from .visual_frame_text import update_frame_text_lengths
         document = update_frame_text_lengths(document)
-        save_json(translated_path, attach_warnings(document), args.overwrite)
+        from .visual_review_serialization import ReviewTimestampCache
+        document = ReviewTimestampCache().normalize(document)
+        save_json(translated_path, attach_warnings(document), args.overwrite,
+                  review_source=visual_input or ocr_path, exact_timestamps=True)
         args.result_translation_json = translated_path
         if getattr(args, "pipeline_artifact_complete", None):
             args.pipeline_artifact_complete("translate", (ocr_path, translated_path, output))
@@ -1500,8 +1657,8 @@ def run_group_similar_frames(args):
     output = output_in_directory(args.output, source).expanduser().resolve()
     if not source.is_file():
         raise ValueError(f"Visual JSON not found: {source}")
-    if output.suffix.lower() != ".json":
-        raise ValueError("--output must end in .json.")
+    if not is_visual_json_path(output):
+        raise ValueError("--output must end in .json or .json.gz.")
     document = load_json(source)
     validate_visual(document)
     parent_position = getattr(args, "similar_frame_parent_position", None)
@@ -1525,7 +1682,7 @@ def run_group_similar_frames(args):
         overwrite = confirm_overwrite((output,), args.overwrite)
     else:
         overwrite = check_outputs((output,), source, None, args.overwrite)
-    save_json(output, updated, overwrite)
+    save_json(output, updated, overwrite, review_source=source)
     groups = updated["processing"]["visual_review"]["similar_frame_groups"]
     children = sum(len(group["child_frames"]) for group in groups)
     print(f"Saved {len(groups)} similar-frame groups ({children} child frames): {output}")

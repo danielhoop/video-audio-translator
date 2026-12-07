@@ -28,13 +28,15 @@ class MergeCliTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.document), encoding='utf-8')
 
     def args(self, *flags):
-        return build_parser().parse_args(['translate-visual-text', '--merge-existing', str(self.path), *flags])
+        return build_parser().parse_args(['translate-visual-text', '--merge-existing', str(self.path),
+                                          '--ocr-intelligent-phrase-merge', 'false', *flags])
 
     def test_defaults_and_whole_file_pass_are_reversible_and_repeatable(self):
         args = self.args('--overwrite')
         overlap, text = merge_parameters(args)
-        self.assertEqual(overlap, {'horizontal': {'value': 20, 'unit': 'px'}, 'vertical': {'value': -5, 'unit': 'px'}})
+        self.assertEqual(overlap, {'horizontal': {'value': -1.2, 'unit': '%'}, 'vertical': {'value': -1.2, 'unit': '%'}})
         self.assertEqual(text, {'remove_hyphen': True, 'dictionary_check_after_removal': True})
+        args = self.args('--overwrite', '--ocr-auto-merge-horizontal-overlap', '20px', '--ocr-auto-merge-vertical-overlap=-5px')
         before = copy.deepcopy(self.document)
         merged = auto_merge_document(self.document, args)
         self.assertEqual(self.document, before)
@@ -46,7 +48,8 @@ class MergeCliTests(unittest.TestCase):
         with (patch('video_audio_translator.video_translation.ensure_model', side_effect=AssertionError('model setup')),
               redirect_stdout(io.StringIO())):
             self.assertEqual(main(['translate-visual-text', '--merge-existing', str(self.path),
-                                   '--overwrite', '--pause-on-error', 'never']), 0)
+                                   '--overwrite', '--pause-on-error', 'never', '--ocr-intelligent-phrase-merge', 'false', '--ocr-auto-merge-horizontal-overlap', '20px',
+                                   '--ocr-auto-merge-vertical-overlap=-5px']), 0)
         result = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertEqual(len(result['tracks']), 6)
 
@@ -55,7 +58,8 @@ class MergeCliTests(unittest.TestCase):
         video.write_bytes(b'video')
         output = self.root / 'ocr.json'
         args = build_parser().parse_args(['translate-video-text', '--input', str(video), '--stop-after', 'ocr',
-                                         '--ocr-output', str(output), '--overwrite'])
+                                         '--ocr-output', str(output), '--overwrite', '--ocr-intelligent-phrase-merge', 'false', '--ocr-auto-merge-horizontal-overlap', '20px',
+                                         '--ocr-auto-merge-vertical-overlap=-5px'])
         data = copy.deepcopy(self.document)
         data['source']['path'] = str(video)
         received = []
@@ -73,8 +77,8 @@ class MergeCliTests(unittest.TestCase):
 
     def test_existing_output_and_configured_thresholds(self):
         output = self.root / 'merged.json'
-        args = self.args('--output', str(output), '--merge-horizontal-overlap', '30.6',
-                         '--merge-vertical-overlap', '-5.4', '--merge-remove-hyphen', 'false')
+        args = self.args('--output', str(output), '--ocr-auto-merge-horizontal-overlap', '30.6',
+                         '--ocr-auto-merge-vertical-overlap', '-5.4', '--merge-remove-hyphen', 'false')
         with redirect_stdout(io.StringIO()):
             self.assertEqual(run_video_translation(args), 0)
         result = json.loads(output.read_text(encoding='utf-8'))
@@ -98,24 +102,24 @@ class MergeCliTests(unittest.TestCase):
         self.assertTrue(self.args().merge_auto_translate)
 
     def test_overlap_units_are_embedded_in_values(self):
-        overlap, _ = merge_parameters(self.args('--merge-horizontal-overlap', '20%',
-                                                '--merge-vertical-overlap=-5.4px'))
+        overlap, _ = merge_parameters(self.args('--ocr-auto-merge-horizontal-overlap', '20%',
+                                                '--ocr-auto-merge-vertical-overlap=-5.4px'))
         self.assertEqual(overlap['horizontal'], {'value': 20, 'unit': '%'})
         self.assertEqual(overlap['vertical'], {'value': -5.4, 'unit': 'px'})
         for invalid in ('nan', 'inf', '20em', 'px', '20%%'):
             with self.subTest(value=invalid), self.assertRaises(SystemExit):
-                self.args('--merge-horizontal-overlap', invalid)
+                self.args('--ocr-auto-merge-horizontal-overlap', invalid)
         with self.assertRaises(SystemExit):
             self.args('--merge-horizontal-unit', '%')
 
     def test_disable_and_invalid_thresholds(self):
         self.assertEqual(auto_merge_document(self.document, self.args('--auto-merge', 'false'))['tracks'], self.document['tracks'])
         with self.assertRaises(SystemExit):
-            merge_parameters(self.args('--merge-horizontal-overlap', 'nan'))
+            merge_parameters(self.args('--ocr-auto-merge-horizontal-overlap', 'nan'))
 
     def test_configured_merge_options_are_applied(self):
         config = read_config()
-        config['defaults']['translate-video-text'].update({'merge-horizontal-overlap': '12.5%', 'ocr-auto-merge': False})
+        config['defaults']['translate-video-text'].update({'ocr-auto-merge-horizontal-overlap': '12.5%', 'ocr-auto-merge': False})
         path = self.root / 'config.json'
         path.write_text(json.dumps(config), encoding='utf-8')
         args = build_parser(path).parse_args(['translate-visual-text', '--merge-existing', str(self.path)])

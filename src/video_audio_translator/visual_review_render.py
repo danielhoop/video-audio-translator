@@ -7,17 +7,17 @@ from types import SimpleNamespace
 
 
 def preview_languages(document):
-    if not document.get("source_language") or not document.get("target_language"):
-        return ()
     return tuple(dict.fromkeys(language for language in (
-        document["source_language"], document.get("secondary_source_language"), document["target_language"])
+        document.get("source_language"), document.get("secondary_source_language"), document.get("target_language"))
                               if language))
 
 
 def preview_tracks(document, language=None):
     """Select saved source or target text without modifying the document."""
     tracks = [dict(track) for track in document["tracks"]]
-    if language is None or language == document.get("target_language"):
+    target = document.get("target_language")
+    language = language or target or document.get("source_language")
+    if language == target:
         return tracks
     if language not in preview_languages(document):
         raise ValueError("Preview language is absent from this visual JSON.")

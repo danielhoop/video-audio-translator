@@ -77,12 +77,13 @@ class MarianBackend:
             raise ValueError(f"max_new_tokens must be less than the model's {model_limit}-token limit.")
 
     def token_count(self, text: str) -> int:
-        return len(self.tokenizer.encode(self.target_prefix + text, add_special_tokens=True))
+        return len(self.tokenizer.encode(self.target_prefix + " ".join(text.split()), add_special_tokens=True))
 
     def set_translation_contexts(self, contexts):
         self._translation_contexts = contexts
 
     def translate_batch(self, texts: list[str]) -> list[str]:
+        texts = [" ".join(text.split()) for text in texts]
         self.last_translation_splits = []
         contexts = getattr(self, "_translation_contexts", [])
         self._translation_contexts = []

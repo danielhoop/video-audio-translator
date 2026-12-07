@@ -88,8 +88,8 @@ class NamingTests(unittest.TestCase):
                                           "--from", "100.123", "--to", "120"])
         args.range_naming_source = self.source
         paths = visual_output_paths(args, self.media)
-        self.assertEqual([p.name for p in paths], ["documentary.de.visuals.100,123-120.json",
-                         "documentary.en.visuals.100,123-120.json", "documentary.en.visuals.100,123-120.mp4"])
+        self.assertEqual([p.name for p in paths], ["documentary.de.visuals.100,123-120.json.gz",
+                         "documentary.en.visuals.100,123-120.json.gz", "documentary.en.visuals.100,123-120.mp4"])
         args.ocr_output, args.translation_output, args.output = map(Path, ("custom.ocr.json", "custom.text.json", "custom.mp4"))
         self.assertEqual([p.name for p in visual_output_paths(args, self.media)], ["custom.ocr.json", "custom.text.json", "custom.mp4"])
         self.assertEqual(synthesis_paths(Path("documentary.en.json"), Path("custom.m4a"), "m", "v", False, self.source)[0].name,

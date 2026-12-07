@@ -7,11 +7,17 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from video_audio_translator.backend_registry import read_config
-from video_audio_translator.visual_dictionary import DictionaryReview, dictionary_settings, dictionary_words
+from video_audio_translator.visual_dictionary import DictionaryReview, SpyllsDictionary, dictionary_settings, dictionary_words
 from video_audio_translator.visual_review import needs_review
 
 
 class CoverageTests(unittest.TestCase):
+    def test_spylls_capitalization_failure_marks_the_word_unknown(self):
+        dictionary = SpyllsDictionary.__new__(SpyllsDictionary)
+        dictionary.dictionary = Mock()
+        dictionary.dictionary.lookup.side_effect = IndexError("invalid capitalization")
+        self.assertFalse(dictionary._accepts("word"))
+
     def setUp(self):
         self.config = copy.deepcopy(read_config())
         self.review = DictionaryReview(self.config, auto_install=False)

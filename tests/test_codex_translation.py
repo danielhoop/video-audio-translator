@@ -8,6 +8,66 @@ from video_audio_translator.backend_registry import backend_class
 from video_audio_translator.models import model_config, ensure_model
 
 class CodexTranslationTests(unittest.TestCase):
+    def test_multiline_correction_and_translation_requests(self):
+        model = model_config('translate', source_language='de', target_language='en', backend='codex')
+        with patch('video_audio_translator.backends.codex.executable_command', return_value=['codex']):
+            translator = backend_class('translate', 'codex', model=model)(Path('.'), {'context': 'none', 'text_kind': 'visual'})
+            corrector = backend_class('ocr-correction', 'codex')(Path('.'), {'context': 'none'})
+        source = 'Die Geschichte\nEine Erzählung von Markus\nAugust 1989'
+        answers = iter([
+            '1: %$%original%$%',
+            '1: The history. A story by Markus. August 1989',
+            '1: This is one continuous sentence.',
+            '1: A label with <br>. Author',
+        ])
+        prompts = []
+
+        def run(command, **kwargs):
+            prompts.append(kwargs['input'])
+            Path(command[command.index('--output-last-message') + 1]).write_text(next(answers), encoding='utf-8')
+            return SimpleNamespace(returncode=0, stderr='', stdout='')
+
+        with patch('video_audio_translator.backends.codex.subprocess.run', side_effect=run):
+            self.assertEqual(corrector.correct_batch([source], 'de'),
+                             ['Die Geschichte. Eine Erz\u00e4hlung von Markus. August 1989'])
+            self.assertEqual(translator.translate_batch([source]), ['The history. A story by Markus. August 1989'])
+            self.assertEqual(translator.translate_batch(['Dies ist ein\nfortlaufender Satz.']),
+                             ['This is one continuous sentence.'])
+            self.assertEqual(translator.translate_batch(['Ein Titel mit <br>\nAutor']),
+                             ['A label with <br>. Author'])
+        self.assertEqual(len(prompts), 4)
+        self.assertIn('Die Geschichte. Eine Erz\u00e4hlung', prompts[0].split('\nInput:\n')[1])
+        self.assertIn('Dies ist ein. fortlaufender Satz.', prompts[2].split('\nInput:\n')[1])
+        self.assertIn('Ein Titel mit <br>. Autor', prompts[3].split('\nInput:\n')[1])
+
+    def test_policy_rejection_stops_without_format_retries_for_translation_and_correction(self):
+        from video_audio_translator.backends.codex import CodexPromptRejected
+
+        model = model_config('translate', source_language='de', target_language='en', backend='codex')
+        adapters = (backend_class('translate', 'codex', model=model),
+                    backend_class('ocr-correction', 'codex'))
+        message = ('ERROR: Invalid prompt: your prompt was flagged as potentially violating '
+                   'our usage policy. Please try again with a different prompt.')
+        for adapter in adapters:
+            with self.subTest(operation=adapter.operation), \
+                    patch('video_audio_translator.backends.codex.executable_command', return_value=['codex']):
+                engine = adapter(Path('.'), {'context': 'none'})
+                for returncode, channel in ((1, 'stderr'), (0, 'stdout'), (0, 'answer')):
+                    def run(command, **kwargs):
+                        if channel == 'answer':
+                            Path(command[command.index('--output-last-message') + 1]).write_text(message, encoding='utf-8')
+                        return SimpleNamespace(returncode=returncode,
+                                               stderr=message if channel == 'stderr' else '',
+                                               stdout=message if channel == 'stdout' else '')
+                    with patch('video_audio_translator.backends.codex.subprocess.run', side_effect=run) as process:
+                        with self.assertRaises(CodexPromptRejected) as caught:
+                            if adapter.operation == 'translation':
+                                engine.translate_batch(['Beispiel'])
+                            else:
+                                engine.correct_batch(['Beispiel'], 'de')
+                    self.assertIn('1: Beispiel', str(caught.exception))
+                    process.assert_called_once()
+
     def test_partial_prefix_continues_as_new_block_and_saves(self):
         model = model_config('translate', source_language='de', target_language='en', backend='codex')
         adapter = backend_class('translate', 'codex', model=model)

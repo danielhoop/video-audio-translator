@@ -61,6 +61,7 @@ class MergeTimingTests(unittest.TestCase):
         self.assertEqual(merged['display_spans'], [{'start': 10, 'end': 16}])
         self.assertEqual(merged['text'], 'Crop at 12')
         self.assertEqual(merged['review_frame']['timestamp'], 12)
+        self.assertFalse({'track_ids', 'raw_texts'} & merged['review_frame'].keys())
         for t, observation in zip(range(10, 16), merged['observations'], strict=True):
             self.assertEqual((observation['timestamp'], observation['sample_image']), (t, f'sample-{t}.jpg'))
             self.assertEqual(observation['raw_text'], '10,000 First caption')
@@ -69,6 +70,8 @@ class MergeTimingTests(unittest.TestCase):
         from video_audio_translator.visual_merge_workers import merge_fresh_tracks
 
         data = changing_labels()
+        data['processing']['visual_review'] = {'merge_overlap': {
+            'horizontal': {'value': 20, 'unit': 'px'}, 'vertical': {'value': -5, 'unit': 'px'}}}
         first, shared, third = data['tracks']
         first['end'] = shared['end'] = 4
         third['start'], third['end'] = 1, 2
@@ -118,20 +121,20 @@ class MergeTimingTests(unittest.TestCase):
         args = self.args()
         with patch('video_audio_translator.visual_transfer_ui.original_frame_image',
                    side_effect=AssertionError('Fresh merges must use captured OCR only')), \
-                patch('video_audio_translator.video_translation.available_ocr_threads', return_value=4):
+                patch('video_audio_translator.visual_merge_workers.available_logical_cpus', return_value=8):
             args.ocr_merge_workers = 1
             with redirect_stderr(io.StringIO()) as serial_progress:
                 serial = auto_merge_document(data, args, merge_results=evidence)
-            args.ocr_merge_workers = 4
+            args.ocr_merge_workers = '50%'
             with redirect_stderr(io.StringIO()) as parallel_progress:
                 parallel = auto_merge_document(data, args, merge_results=evidence)
         for workers, output in ((1, serial_progress), (4, parallel_progress)):
             lines = output.getvalue().splitlines()
             self.assertIn('Visual merge | Preparing track groups', lines[0])
-            self.assertRegex(lines[1], rf'^  0% \| \d\d:\d\d \| elapsed +\d+s \| ETA +----s '
+            self.assertRegex(lines[1], rf'^  0% \| \d\d:\d\d \| elapsed +\d+s \| ETA +----s, --:-- '
                              rf'\| Visual merge \| 0/16 candidate tracks checked \| {workers} worker')
             self.assertTrue(any('Finalizing merges' in line for line in lines))
-            self.assertRegex(lines[-1], r'^100% \| \d\d:\d\d \| elapsed +\d+s \| ETA +0s \| Visual merge \| 8 merged elements')
+            self.assertRegex(lines[-1], r'^100% \| \d\d:\d\d \| elapsed +\d+s \| ETA +0s, \d\d:\d\d \| Visual merge \| 8 merged elements')
         self.assertEqual(snapshot(serial), snapshot(parallel))
         for offset in range(0, 12, 3):
             self.assertEqual([t['text'] for t in self.visible(parallel, offset + .5)],
@@ -147,9 +150,9 @@ class MergeTimingTests(unittest.TestCase):
         data['tracks'][1]['end'] = 2
         result = partition_merge_timing(data)
         tails = [t for t in result['tracks'] if t.get('merge_timing_source') and t['start'] == 1.1]
-        self.assertTrue(tails)
-        self.assertTrue(all(not t['enabled'] for t in tails))
-        self.assertTrue(all(t['automatic_discard']['reason'] == 'unsampled-timing-fragment' for t in tails))
+        self.assertEqual(tails, [])
+        original = next(t for t in result['tracks'] if t['id'] == 'shared')
+        self.assertEqual(original['observations'], data['tracks'][1]['observations'])
 
     def test_repair_preserves_sampled_fragments_originals_and_explicit_decisions(self):
         data = changing_labels()
@@ -177,8 +180,8 @@ class MergeTimingTests(unittest.TestCase):
         self.assertEqual(suppress_unsampled_fragments(repaired), repaired)
 
     def args(self):
-        return SimpleNamespace(config_path=None, auto_merge=True, merge_horizontal_overlap="20px",
-                               merge_vertical_overlap="-5px", merge_dictionary_check=False)
+        return SimpleNamespace(config_path=None, auto_merge=True, ocr_auto_merge_horizontal_overlap="20px",
+                               ocr_auto_merge_vertical_overlap="-5px", merge_dictionary_check=False)
 
     def visible(self, data, stamp):
         return [track for track in data["tracks"] if track.get("enabled", True) and active_at(track, stamp)]

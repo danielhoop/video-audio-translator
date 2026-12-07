@@ -118,7 +118,7 @@ class IncludePatternTests(unittest.TestCase):
         from video_audio_translator.visual_timeline import active_at
         data = changing_labels()
         data["processing"].update(ocr_include="[a-zA-Z]", ocr_include_stage="merged")
-        args = SimpleNamespace(config_path=None, auto_merge=True, merge_horizontal_overlap="20px", merge_vertical_overlap="-5px")
+        args = SimpleNamespace(config_path=None, auto_merge=True, ocr_auto_merge_horizontal_overlap="20px", ocr_auto_merge_vertical_overlap="-5px")
         merged = auto_merge_document(data, args)
         for stamp in (.5, 1.5):
             visible = [track for track in merged["tracks"] if track.get("enabled") and active_at(track, stamp)]

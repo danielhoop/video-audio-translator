@@ -474,7 +474,14 @@ class CandidateReview:
     def refresh_states(self):
         changed = False
         for name, transaction in list(self.accepted_transactions.items()):
-            if not any(entry is transaction for entry in self.browser.session.undo_stack):
+            if hasattr(transaction, "applied"):
+                if transaction.applied and name not in self.states:
+                    self.states[name] = "Accepted"
+                    changed = True
+                elif not transaction.applied and self.states.get(name) == "Accepted":
+                    self.states.pop(name)
+                    changed = True
+            elif not any(entry is transaction for entry in self.browser.session.undo_stack):
                 self.states.pop(name,None)
                 self.applied_counts.pop(name,None)
                 del self.accepted_transactions[name]
@@ -503,7 +510,8 @@ class CandidateReview:
         excluded = sum(value.startswith("Excluded") for value in self.states.values())
         pending = len(self.candidates)-accepted-excluded
         end = " · Review complete" if pending == 0 else " · End of list; select a pending frame" if self.position == len(self.candidates)-1 else ""
-        detail = f" · {self.applied_counts[frame['name']]} tracks changed" if frame["name"] in self.applied_counts else ""
+        detail = (f" · {self.applied_counts[frame['name']]} tracks changed"
+                  if state == "Accepted" and frame["name"] in self.applied_counts else "")
         ambiguity = " · Ambiguous duplicate labels: inspect positions before accepting" if self.plan["ambiguous"] else ""
         self.caption.configure(text=f"{self.position+1}/{len(self.candidates)} · {frame['name']} · {frame['distance_percent']:.3f}% · {state}{detail}\n{MODES[self.mode]}{ambiguity}\n{accepted} accepted · {excluded} excluded · {pending} pending{end}")
         for position,candidate in enumerate(self.candidates):
@@ -585,6 +593,8 @@ class CandidateReview:
                     self.applied_counts[frame["name"]] = count
                     if count:
                         self.accepted_transactions[frame["name"]] = self.browser.session.undo_stack[-1]
+                    else:
+                        self.accepted_transactions.pop(frame["name"], None)
                 if self.window.winfo_exists():
                     if error is None and self.finish_if_complete():
                         return
@@ -600,6 +610,8 @@ class CandidateReview:
             self.applied_counts[frame["name"]] = count
             if count:
                 self.accepted_transactions[frame["name"]] = self.browser.session.undo_stack[-1]
+            else:
+                self.accepted_transactions.pop(frame["name"], None)
             self.browser.owner.refresh_list(force=True)
             if not self.finish_if_complete():
                 self.navigate(1)
@@ -639,7 +651,9 @@ class CandidateReview:
                 self.states[name] = "Accepted"
                 if count:
                     self.accepted_transactions[name] = self.browser.session.undo_stack[-1]
+                    self.applied_counts.pop(name, None)
                 else:
+                    self.accepted_transactions.pop(name, None)
                     self.applied_counts[name] = 0
             self.browser.owner.refresh_list(force=True)
             if self.window.winfo_exists():

@@ -29,7 +29,15 @@ class SpyllsDictionary:
             dic = readers.read_dic(ManagedReader(str(path) + ".dic", encoding=context.encoding),
                                    aff=aff, context=context)
             self.dictionary = Dictionary(aff, dic)
-        self.accepts = lru_cache(maxsize=50000)(self.dictionary.lookup)
+        self.accepts = lru_cache(maxsize=50000)(self._accepts)
+
+    def _accepts(self, word):
+        try:
+            return self.dictionary.lookup(word)
+        except IndexError:
+            # Spylls can fail while generating capitalization variants for
+            # unusual Unicode input. Treat that word as unknown.
+            return False
 
 
 ENGINES = {"spylls": SpyllsDictionary}

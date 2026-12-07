@@ -2,6 +2,7 @@
 
 import copy
 import math
+import re
 from pathlib import Path
 
 
@@ -99,13 +100,24 @@ def correction_backend(args, config, document=None):
 
 
 def correction_signature(document, backend, options):
-    return {'version': 1, 'source': document['source'], 'backend': backend.configuration,
-            'options': options, 'protocol_version': 1}
+    return {'version': 1, 'source': document['source'], 'backend': correction_backend_identity(backend.configuration),
+            'options': correction_backend_identity(options), 'protocol_version': 1}
+
+
+def correction_backend_identity(value):
+    result = copy.deepcopy(value)
+    if isinstance(result, dict):
+        result.pop('retry_effort_1', None)
+        result.pop('retry_effort_2', None)
+        if isinstance(result.get('options'), dict):
+            result['options'].pop('retry_effort_1', None)
+            result['options'].pop('retry_effort_2', None)
+    return result
 
 
 def correction_cache(path, document, backend, options, resume):
     from .output import millisecond_timestamps
-    from .video_translation import VisualCache
+    from .video_translation import VisualCache, visual_sidecar
 
     def normalize_source(signature):
         if isinstance(signature, dict) and isinstance(signature.get('source'), dict):
@@ -113,18 +125,53 @@ def correction_cache(path, document, backend, options, resume):
         return signature
 
     signature = normalize_source(correction_signature(document, backend, options))
-    return VisualCache(path.with_suffix('.correction-cache.jsonl'), signature, resume,
+    return VisualCache(visual_sidecar(path, '.correction-cache.jsonl'), signature, resume,
                        normalize_signature=normalize_source)
 
 
-def correction_passages(document, tracks):
+def correction_format(text, backend_name):
+    from .backends.codex import LINE_BREAK, PUNCTUATION_FORMAT
+
+    if backend_name == 'codex' and (LINE_BREAK.search(text) or '<br>' in text):
+        return PUNCTUATION_FORMAT
+
+
+def correction_key(language, text, backend_name):
     from .video_translation import digest
+
+    input_format = correction_format(text, backend_name)
+    return digest([language, text, input_format] if input_format else [language, text])
+
+
+def correction_passages(document, tracks, backend_name=None):
     pairs = {}
     for track in tracks:
         language = track.get('language', document['source_language'])
         text = track['text']
-        pairs.setdefault(language, {})[digest([language, text])] = text
+        pairs.setdefault(language, {})[correction_key(language, text, backend_name)] = text
     return pairs
+
+
+def split_correction_text(text, token_count, limit):
+    """Split at whitespace where possible, retaining every original character."""
+    pieces = []
+    remaining = text
+    while remaining and token_count(remaining) > limit:
+        low, high = 1, len(remaining)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if token_count(remaining[:middle]) <= limit:
+                low = middle
+            else:
+                high = middle - 1
+        if token_count(remaining[:low]) > limit:
+            raise ValueError("OCR correction token limit is too small for one character.")
+        boundary = max((match.end() for match in re.finditer(r"\s+", remaining[:low])), default=low)
+        pieces.append(remaining[:boundary])
+        remaining = remaining[boundary:]
+    if remaining:
+        pieces.append(remaining)
+    return pieces
 
 
 def matches_legacy_correction_checkpoint(document, args, path, config):
@@ -138,17 +185,28 @@ def matches_legacy_correction_checkpoint(document, args, path, config):
             return False
     elif rejection is not None:
         return False
-    journal = path.with_suffix('.correction-cache.jsonl')
+    from .video_translation import digest, visual_sidecar
+    journal = visual_sidecar(path, '.correction-cache.jsonl')
     if not journal.is_file() or journal.stat().st_mtime_ns < path.stat().st_mtime_ns:
         return False
     backend, options, _ = correction_backend(args, config, document)
     cache = correction_cache(path, document, backend, options, True)
     tracks = [track for track in document['tracks'] if eligible(track) and track['text'].strip()]
-    keys = [key for entries in correction_passages(document, tracks).values() for key in entries]
-    return bool(cache.records) and list(cache.records) == keys[:len(cache.records)]
+    passages = correction_passages(document, tracks, backend.name)
+    aliases = {correction_key(language, text, None): key
+               for language, entries in passages.items()
+               for key, text in entries.items()}
+    keys = list(aliases.values())
+    if backend.name == 'codex':
+        aliases.update({digest([language, text, 'line-break-protocol']): key
+                        for language, entries in passages.items()
+                        for key, text in entries.items() if correction_format(text, backend.name)})
+    cached = {aliases.get(key, key) for key in cache.records}
+    return bool(cached) and cached == set(keys[:len(cached)])
 
 
 def auto_correct(document, args, path, config):
+    from .backends.codex import LINE_BREAK, numbered_input_text
     from .backends.codex_correction import JUNK, ORIGINAL
     from .parallel_translation import ordered_requests, validate_threads
     from .video_translation import digest, ensure_packages
@@ -157,7 +215,8 @@ def auto_correct(document, args, path, config):
     if not tracks:
         return document
     backend, options, settings = correction_backend(args, config, document)
-    identity = digest({'backend': backend.configuration, 'options': options, 'protocol_version': 1})
+    identity = digest({'backend': correction_backend_identity(backend.configuration),
+                       'options': correction_backend_identity(options), 'protocol_version': 1})
     if getattr(args, 'resume', True):
         def completed(track):
             record = track.get('ocr_correction', {})
@@ -172,7 +231,7 @@ def auto_correct(document, args, path, config):
     result = copy.deepcopy(document)
     indexed = {track['id']: track for track in result['tracks']}
     # Unique texts are corrected once per language; never join across languages.
-    pairs = correction_passages(document, tracks)
+    pairs = correction_passages(document, tracks, backend.name)
     limit = options.get('max_input_tokens', backend.options.get('max_input_tokens').default
                         if 'max_input_tokens' in backend.options else 4096)
     threads = validate_threads(args, backend.name)
@@ -182,8 +241,6 @@ def auto_correct(document, args, path, config):
         batch, size, characters = [], 0, 0
         for key, text in pending:
             count = engine.token_count(text)
-            if count > limit:
-                raise ValueError('OCR correction passage exceeds max_input_tokens; increase it or edit the passage. No text was truncated.')
             if batch and (len(batch) == batch_size or size + count > limit or
                           (backend.name == 'codex' and characters + len(text) + 8 > 1200)):
                 yield batch
@@ -195,6 +252,34 @@ def auto_correct(document, args, path, config):
             yield batch
 
     def correct(worker, batch, language):
+        if len(batch) == 1 and worker.token_count(batch[0][1]) > limit:
+            text = batch[0][1]
+            flattened = backend.name == 'codex' and bool(LINE_BREAK.search(text))
+            if flattened:
+                text = numbered_input_text(text)
+            pieces = split_correction_text(text, worker.token_count, limit)
+            corrected = []
+            outcomes = []
+            for piece in pieces:
+                if not piece.strip():
+                    corrected.append(piece)
+                    continue
+                values = worker.correct_batch([piece], language)
+                if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], str) or not values[0].strip():
+                    raise ValueError('Correction backend returned incomplete or empty results; batch not accepted.')
+                value = values[0]
+                outcomes.append(value)
+                if value in (ORIGINAL, JUNK):
+                    corrected.append(piece)
+                else:
+                    leading = piece[:len(piece) - len(piece.lstrip())]
+                    trailing = piece[len(piece.rstrip()):]
+                    corrected.append(leading + value.strip() + trailing)
+            if outcomes and all(value == JUNK for value in outcomes):
+                return [JUNK]
+            if all(value in (ORIGINAL, JUNK) for value in outcomes):
+                return [text if flattened else ORIGINAL]
+            return [''.join(corrected)]
         values = worker.correct_batch([text for _, text in batch], language)
         if (not isinstance(values, list) or len(values) != len(batch)
                 or any(not isinstance(value, str) or not value.strip() for value in values)):
@@ -218,12 +303,15 @@ def auto_correct(document, args, path, config):
         for original in tracks:
             track = indexed[original['id']]
             language = track.get('language', document['source_language'])
-            value = cache.records[digest([language, track['text']])]
+            value = cache.records[correction_key(language, track['text'], backend.name)]
             if not isinstance(value, str) or not value.strip():
                 raise ValueError('Invalid cached correction result; rerun with --no-resume.')
             outcome = 'junk' if value == JUNK else 'original' if value == ORIGINAL else 'corrected'
             track['ocr_correction'] = dict(original_text=track['text'], result=value,
                                            outcome=outcome, backend=backend.name, language=language, identity=identity)
+            input_format = correction_format(track['text'], backend.name)
+            if input_format:
+                track['ocr_correction']['input_format'] = input_format
             if outcome == 'junk':
                 reject(track, 'ocr-correction-junk', review=False, evidence={'backend': backend.name})
             elif outcome == 'corrected':
@@ -269,10 +357,34 @@ def process_ocr_quality(document, args, path, config, *, checkpoint=None, reject
     return update_frame_text_lengths(result)
 
 
+def restore_correction_input(document):
+    """Use saved OCR input when a previous correction lost its layout."""
+    from .backends.codex import LINE_BREAK, PUNCTUATION_FORMAT
+
+    def markers(text):
+        return len(LINE_BREAK.split(text)), text.count('<br>')
+
+    tracks = []
+    for track in document['tracks']:
+        record = track.get('ocr_correction', {})
+        previous = record.get('original_text')
+        if (eligible(track) and record.get('backend') == 'codex'
+                and record.get('input_format') != PUNCTUATION_FORMAT
+                and record.get('outcome') == 'corrected' and track['text'] == record.get('result')
+                and isinstance(previous, str) and previous.strip()
+                and markers(previous) != markers(track['text'])):
+            track = dict(track, text=previous)
+            track.pop('ocr_correction')
+            if track.get('translated_text'):
+                track.update(translation_outdated=True, translation_status='needs-translation')
+        tracks.append(track)
+    return dict(document, tracks=tracks)
+
+
 def run_correction(args):
     from .backend_registry import read_config, backend_class
     from .output import check_outputs, confirm_overwrite
-    from .video_translation import load_json, validate_visual, save_json
+    from .video_translation import is_visual_json_path, load_json, validate_visual, save_json
     from .visual_dictionary import DictionaryReview
     from .visual_frame_text import update_frame_text_lengths
 
@@ -287,8 +399,8 @@ def run_correction(args):
         raise ValueError('correct-visual-text requires --input PATH unless listing backend options.')
     source = args.input.expanduser().resolve()
     output = args.output.expanduser().resolve() if args.output else source
-    if output.suffix.lower() != '.json':
-        raise ValueError('Correction output must end in .json.')
+    if not is_visual_json_path(output):
+        raise ValueError('Correction output must end in .json or .json.gz.')
     original = source.read_bytes()
     document = validate_visual(load_json(source))
     if output == Path(document['source']['path']).expanduser().resolve():
@@ -297,12 +409,15 @@ def run_correction(args):
         approval = confirm_overwrite((output,), args.overwrite)
     else:
         approval = check_outputs((output,), source, None, args.overwrite)
+    backend, _, _ = correction_backend(args, config, document)
+    if backend.name == 'codex':
+        document = restore_correction_input(document)
     result = auto_correct(document, args, output, config)
     result = DictionaryReview(config, config_path=args.config_path, auto_install=args.auto_install).assess_document(result)
     result.pop('frame_text_lengths', None)
     result = update_frame_text_lengths(result)
     if source.read_bytes() != original:
         raise ValueError('Input JSON changed during correction; completed requests remain cached. Reopen the current file.')
-    save_json(output, result, approval)
+    save_json(output, result, approval, review_source=source)
     print(f'Wrote corrected visual text: {output}')
     return 0

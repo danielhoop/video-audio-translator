@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .options import BackendOption, matches_type, validate_option_range
+from .thread_settings import ThreadCount
 
 
 _CONFIG_SOURCES = ContextVar("video_audio_translator_config_sources", default=None)
@@ -22,6 +23,10 @@ def set_config_sources(global_path, project_path, precedence):
 
 def reset_config_sources(token):
     _CONFIG_SOURCES.reset(token)
+
+
+def get_config_sources():
+    return _CONFIG_SOURCES.get()
 
 
 def config_precedence():
@@ -159,7 +164,7 @@ def backend_dependencies(definition: dict) -> dict:
 
 
 def option_type(name: str):
-    types = {"int": int, "float": float, "bool": bool, "str": str, "dict": dict, "any": Any}
+    types = {"int": int, "float": float, "bool": bool, "str": str, "dict": dict, "any": Any, "thread-count": ThreadCount}
     if name in types:
         return types[name]
     if isinstance(name, str) and name.startswith("list[") and name.endswith("]"):
@@ -188,7 +193,7 @@ def configured_options(definition: dict, fallback: dict | None = None) -> dict:
         if not isinstance(target, str) or not target:
             raise ValueError(f"Backend option {name!r} requires a target operation.")
         bounds = [entry.get("minimum"), entry.get("maximum")]
-        if any(bound is not None and (annotation not in (int, float)
+        if any(bound is not None and (annotation not in (int, float, ThreadCount)
                                       or type(bound) not in (int, float) or not math.isfinite(bound))
                for bound in bounds):
             raise ValueError(f"Option {name!r} bounds require finite numeric values and a numeric type.")

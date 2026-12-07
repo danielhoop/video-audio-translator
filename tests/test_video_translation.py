@@ -95,7 +95,7 @@ class CoreTests(unittest.TestCase):
         from video_audio_translator.models import model_config
         adapter = backend_class("ocr", model=model_config("ocr"))
         config = read_config()
-        self.assertEqual(config["defaults"]["translate-video-text"]["ocr-threads"], 4)
+        self.assertEqual(config["defaults"]["translate-video-text"]["ocr-threads"], "75%")
         config["defaults"]["translate-video-text"]["ocr-threads"] = 6
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/"config.json"
@@ -114,6 +114,15 @@ class CoreTests(unittest.TestCase):
             args = parser.parse_args(["translate-video-text","--input","a.mp4","--ocr-threads","1"])
             with patch("video_audio_translator.video_translation.available_ocr_threads", return_value=20):
                 self.assertEqual(ocr_options(args,adapter)[0]["threads"],1)
+            config["defaults"]["translate-video-text"]["ocr-threads"] = "75%"
+            validate_defaults(config)
+            path.write_text(json.dumps(config), encoding="utf-8")
+            parser = build_parser(path)
+            with patch("os.process_cpu_count", return_value=10, create=True):
+                for flags, expected in (([], 8), (["--ocr-threads", "20%"], 2),
+                                        (["--ocr-backend-option", "threads=50%"], 5)):
+                    args = parser.parse_args(["translate-video-text", "--input", "a.mp4", *flags])
+                    self.assertEqual(ocr_options(args, adapter)[0]["threads"], expected)
             args.ocr_threads = 0
             with self.assertRaisesRegex(ValueError,"ocr-threads"):
                 ocr_options(args,adapter)
@@ -121,7 +130,21 @@ class CoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"ocr-threads"):
                 validate_defaults(config)
             path.write_text(json.dumps(config), encoding="utf-8")
-            self.assertEqual(build_parser(path).parse_args(["translate-video-text","--input","a.mp4"]).ocr_threads,4)
+            self.assertEqual(build_parser(path).parse_args(["translate-video-text","--input","a.mp4"]).ocr_threads,"75%")
+
+    def test_run_inherits_scan_worker_settings_and_can_override_them(self):
+        config = read_config()
+        config["defaults"]["translate-video-text"]["ocr-scan-workers"] = "50%"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            parser = build_parser(path)
+            args = parser.parse_args(["run", "--input", "a.mp4", "--target-language", "en"])
+            self.assertEqual((args.ocr_scan_workers, args.ocr_threads), ("50%", "75%"))
+            args = parser.parse_args(["run", "--input", "a.mp4", "--target-language", "en",
+                                      "--ocr-scan-workers", "2", "--ocr-threads", "1"])
+            self.assertEqual((args.ocr_scan_workers, args.ocr_threads), (2, 1))
+            self.assertTrue(args.ocr_threads_explicit)
 
     def test_available_ocr_cpus_respects_process_limit_and_safe_fallback(self):
         with patch("video_audio_translator.video_translation.os.process_cpu_count", return_value=2, create=True), \
@@ -184,7 +207,7 @@ class CoreTests(unittest.TestCase):
         lines = output.getvalue().splitlines()
         self.assertEqual([line.split(" |")[0].strip() for line in lines], ["0%","10%","50%","99%","100%"])
         self.assertIn("100.0/200.0s",lines[2])
-        self.assertRegex(lines[2], r"^ 50% \| \d{2}:\d{2} \| elapsed    5s \| ETA    5s \| Visual OCR")
+        self.assertRegex(lines[2], r"^ 50% \| \d{2}:\d{2} \| elapsed    5s \| ETA    5s, \d{2}:\d{2} \| Visual OCR")
 
     def test_render_progress_suppresses_same_percentage_even_after_long_delays(self):
         from video_audio_translator.visual_progress import VideoProgress
@@ -379,6 +402,8 @@ class MediaTests(unittest.TestCase):
         self.args.invocation = ["translate-video-text"]
         # Media/render tests isolate the external post-OCR correction stage.
         self.args.ocr_auto_reject = self.args.ocr_auto_correct = False
+        self.args.ocr_intelligent_phrase_merge = False
+        self.args.ocr_scan_workers = 1  # In-process OCR doubles exercise the serial scanner.
         self.args.render_threads = 1  # Baseline media tests; explicit process parity is exercised separately.
         # General media tests need no spellchecker package or downloaded dictionaries.
         dictionary = SimpleNamespace(accepts=lambda word: wordfreq.zipf_frequency(word, "de") >= 2)
@@ -450,8 +475,12 @@ class MediaTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     run_video_translation(self.args)
             self.assertFalse(path.exists())
-            checkpoint = path.with_suffix('.ocr-scan.json')
+            checkpoint = path.with_suffix('.ocr-scan.json.gz')
             self.assertTrue(checkpoint.is_file())
+            from video_audio_translator.video_translation import load_json
+            legacy = path.with_suffix('.ocr-scan.json')
+            legacy.write_text(json.dumps(load_json(checkpoint)), encoding='utf-8')
+            checkpoint.unlink()
             with patch('av.open', side_effect=AssertionError('Completed scan decoded the video again')), \
                  patch('video_audio_translator.video_translation.save_json', side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
@@ -505,7 +534,8 @@ class MediaTests(unittest.TestCase):
             with patch.object(visual, 'save_ocr_scan', side_effect=interrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     analyze_video(self.args, self.media, path, model, self.root, DEFAULTS, {}, scan_checkpoint=True)
-            saved = json.loads(path.with_suffix('.ocr-scan.json').read_bytes())
+            from video_audio_translator.video_translation import load_json
+            saved = load_json(path.with_suffix('.ocr-scan.json.gz'))
             self.assertEqual(saved['resume_state']['milestone'], 30)
             self.assertFalse(path.exists())
             with redirect_stderr(io.StringIO()) as progress:
@@ -514,7 +544,7 @@ class MediaTests(unittest.TestCase):
         for key in ('tracks', 'frame_ocr', 'source'):
             self.assertEqual(resumed[key], baseline[key])
         self.assertEqual(resumed['processing']['stats'], baseline['processing']['stats'])
-        self.assertNotIn('resume_state', json.loads(path.with_suffix('.ocr-scan.json').read_bytes()))
+        self.assertNotIn('resume_state', load_json(path.with_suffix('.ocr-scan.json.gz')))
 
     def create_media(self, audio_tracks=2, moving=False):
         """Nonzero video/audio origin catches accidental timestamp rebasing."""
@@ -822,7 +852,7 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(run_video_translation(self.args), 0)
             ocr.assert_not_called()
             dependencies.assert_not_called()
-        self.assertTrue((folder / "source.fr.visuals.10-14.json").is_file())
+        self.assertTrue((folder / "source.fr.visuals.10-14.json.gz").is_file())
         self.assertEqual(source.read_bytes(), before)
 
     def test_visual_json_input_render_only_and_conflicting_source_selector(self):
@@ -1359,7 +1389,9 @@ class MediaTests(unittest.TestCase):
             for track in doc["tracks"]:
                 self.assertEqual(Path(track["review_crop"]).name, track["review_crop"])
                 self.assertEqual(Path(track["review_image"]).name, track["review_image"])
-                directory = Path(doc['processing']['review_directory'])
+                root = Path(doc['processing']['review_directory'])
+                self.assertFalse(root.is_absolute())
+                directory = path.parent / root
                 self.assertTrue((directory / track["review_crop"]).is_file())
                 self.assertTrue((directory / track["review_image"]).is_file())
             for track in doc["tracks"][:2]:
@@ -1371,6 +1403,11 @@ class MediaTests(unittest.TestCase):
                 self.assertEqual(track["automatic_discard"]["reason"],"below-minimum-length")
             self.assertTrue(doc["tracks"][2]["enabled"])
             save_json(path,doc,True)
+            other_folder = self.root / "other"
+            other_folder.mkdir()
+            copy_path = other_folder / "copy.json"
+            save_json(copy_path, doc, True, review_source=path)
+            self.assertEqual(ReviewSession(copy_path).review_directory.resolve(), path.with_suffix(".review"))
             session = ReviewSession(path)
             session.decide(doc["tracks"][0]["id"],"accepted","8",language="de")
             restored = ReviewSession(path).track(doc["tracks"][0]["id"])
@@ -1389,7 +1426,7 @@ class MediaTests(unittest.TestCase):
         from video_audio_translator.visual_merge_cli import auto_merge_document
         self.create_media(audio_tracks=0)
         self.args.ocr_min_length = 0
-        self.args.merge_horizontal_overlap = '1px'
+        self.args.ocr_auto_merge_horizontal_overlap = '1px'
         class OCR:
             options, dependencies, configuration = {}, {}, {}
             merge_keys = {}
@@ -1397,12 +1434,15 @@ class MediaTests(unittest.TestCase):
             @staticmethod
             def validate_model(path): pass
             @staticmethod
+            def recognize_crop(image):
+                raise AssertionError('A merged region requires multiline detection')
+            @staticmethod
             def recognize(image):
                 entries = [('First', 10, 90), ('Second', 85, 165)]
                 if image.size == (155, 20):
                     entries = [('Merged clean', 0, 150)]
                     pixels = hashlib.sha256(image.tobytes()).hexdigest()
-                    OCR.merge_keys[digest({'merge_crop': 1, 'size': image.size, 'pixels': pixels})] = digest(
+                    OCR.merge_keys[digest({'merge_multiline_crop': 1, 'size': image.size, 'pixels': pixels})] = digest(
                         {'rotation_crop': 1, 'angle': 0, 'size': image.size, 'pixels': pixels})
                 return [{'text': text, 'confidence': .99,
                          'polygon': [[x0, 0], [x1, 0], [x1, 15], [x0, 15]]}
@@ -1450,7 +1490,7 @@ class MediaTests(unittest.TestCase):
         from video_audio_translator.visual_merge_cli import auto_merge_document
         self.create_media(audio_tracks=0)
         self.args.ocr_min_length = 0
-        self.args.merge_horizontal_overlap = "1px"
+        self.args.ocr_auto_merge_horizontal_overlap = "1px"
         class OCR:
             options, dependencies, configuration = {}, {}, {}
             def __init__(self, *args): pass

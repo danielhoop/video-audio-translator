@@ -8,6 +8,16 @@ from .visual_review_settings import merge_detection_overlap
 from .visual_timeline import display_spans, stored_spans
 
 
+def explicitly_reviewed(track):
+    return track.get('reviewed') or track.get('manual_created') or any(
+        item.get('action') in ('accepted', 'show-in-frame') for item in track.get('review_history', []))
+
+
+def has_sample(times, start, end):
+    index = bisect_left(times, start)
+    return index < len(times) and times[index] < end
+
+
 def suppress_unsampled_fragments(document):
     """Never publish boundary-only pieces as independent OCR detections."""
     if not any(track.get('merge_timing_source') for track in document['tracks']):
@@ -20,12 +30,9 @@ def suppress_unsampled_fragments(document):
     changed = False
     for track in document['tracks']:
         spans = display_spans(track)
-        explicit = track.get('reviewed') or track.get('manual_created') or any(
-            item.get('action') in ('accepted', 'show-in-frame') for item in track.get('review_history', []))
         if (track.get('merge_timing_source') and track.get('enabled', True) and spans
-                and not explicit and not track.get('merged_from')
-                and not any((index := bisect_left(times, start)) < len(times) and times[index] < end
-                            for start, end in spans)):
+                and not explicitly_reviewed(track) and not track.get('merged_from')
+                and not any(has_sample(times, start, end) for start, end in spans)):
             track = dict(track, enabled=False, reviewed=True, done=True, review_status='rejected',
                          auto_rejection_review=False, review_reasons=[],
                          automatic_discard={'reason': 'unsampled-timing-fragment',
@@ -72,11 +79,12 @@ def overlap_components(spans, boxes, setting):
 def partition_merge_timing(document):
     """Keep original tracks as history and merge only co-visible fragments.
 
-    Spatially connected candidates share temporal boundaries. A long-lived word
+    Co-visible merge candidates share temporal boundaries. A long-lived word
     is therefore available independently in each shorter neighboring label,
     rather than extending the whole first merge into the next label's window.
     """
     from .visual_merge import contained_merge_candidates
+    from .visual_review import frame_index
     contained = contained_merge_candidates(document)
     tracks = [track for track in document["tracks"] if (track.get("enabled", True) or track['id'] in contained)
               and not track.get("merge_hidden") and not track.get("copy_backup")]
@@ -93,6 +101,7 @@ def partition_merge_timing(document):
         boundaries.update((tracks[index]["id"], times) for index in members)
     if not boundaries:
         return suppress_unsampled_fragments(document)
+    frames = sorted({frame['timestamp'] for frame in frame_index(document)})
 
     # Allocate in constant time per fragment while respecting legacy IDs.
     from .visual_ids import next_numbered_id
@@ -100,7 +109,7 @@ def partition_merge_timing(document):
     updated = []
     for original in document["tracks"]:
         times = boundaries.get(original["id"])
-        if times is None or original.get("merged_from"):
+        if times is None:
             updated.append(original)
             continue
         pieces = []
@@ -110,6 +119,8 @@ def partition_merge_timing(document):
         if len(pieces) <= 1:
             updated.append(original)
             continue
+        if frames and original.get('enabled', True) and not explicitly_reviewed(original):
+            pieces = [(start, end) for start, end in pieces if has_sample(frames, start, end)]
         # Route each recorded sample to its half-open piece once. Long-lived
         # tracks can have many observations as well as many short-lived neighbors.
         starts = [start for start, _ in pieces]
@@ -127,6 +138,13 @@ def partition_merge_timing(document):
                          display_spans=stored_spans([(start, end)]), merge_timing_source=original["id"])
             number += 1
             track.pop("merged_into", None)
+            track.pop('merge_timing_partitions', None)
+            track.pop('harmonization', None)
+            if original.get('merged_from'):
+                # The historical parent keeps ownership of its original children.
+                # Each time slice is a normal candidate whose source remains
+                # recoverable through merge_timing_source.
+                track.pop('merged_from', None)
             if track["observations"]:
                 observation = track["observations"][0]
                 box = observation.get("bbox", original["bbox"])

@@ -42,8 +42,8 @@ class ThresholdDialog:
                          state="readonly", width=4).pack(side="left", padx=(6, 0))
             ttk.Label(overlap_controls, text=f"{axis.title()} overlap").pack(side="left", padx=(8, 0))
         ttk.Label(merging, text="Both overlap conditions must match. Negative values mean maximum distance "
-                  "between elements. % uses the smaller rectangle's height (vertical) or width (horizontal). "
-                  "Decimal px values are rounded to whole pixels for detection.",
+                  "between elements. % uses the video frame's height (vertical) or width (horizontal). "
+                  "Values are converted to whole pixels for detection.",
                   wraplength=490).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
         merge_text = merge_text_settings(owner.session.document)
         self.remove_hyphen = tk.BooleanVar(value=merge_text["remove_hyphen"])

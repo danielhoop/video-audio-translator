@@ -13,14 +13,83 @@ from threading import Lock
 
 from .checkpoints import TranslationCheckpoint
 from .progress import format_progress
+from .thread_settings import resolve_thread_count
 from .translation_batching import translation_batches
 
 
+def recover_visual_journals(checkpoint_path, signature):
+    """Read completed independent visual translations from compatible worker plans."""
+    checkpoint_path = Path(checkpoint_path)
+    pattern = re.compile(re.escape(checkpoint_path.name) + r'\.threads-[0-9a-f]{20}-[0-9]+\.jsonl')
+    expected = json.loads(json.dumps(signature, sort_keys=True, default=str))
+    recovered = {}
+    for path in checkpoint_path.parent.iterdir():
+        if not path.is_file() or not pattern.fullmatch(path.name):
+            continue
+        try:
+            with path.open('rb') as handle:
+                header = json.loads(handle.readline())
+                saved = header['signature']
+                plan = saved['plan']
+                if (header['type'] != 'header' or header['checkpoint_version'] != 1
+                        or not plan.get('visual') or plan['signature'] != expected):
+                    continue
+                offset = 0
+                for line in handle:
+                    if not line.endswith(b'\n'):
+                        break
+                    record = json.loads(line)
+                    segments = record['segments']
+                    if record['type'] != 'batch' or record['offset'] != offset or not isinstance(segments, list):
+                        break
+                    for segment in segments:
+                        offset += 1
+                        source, value = segment.get('source_text'), segment.get('text')
+                        if (segment.get('id') != f'translation-{offset:06d}' or segment.get('words') != []
+                                or not isinstance(source, str) or not isinstance(value, str) or not value.strip()):
+                            raise ValueError('Invalid visual translation journal record.')
+                        recovered.setdefault(source, value)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return recovered
+
+
 def validate_threads(args, backend=None):
-    count = getattr(args, 'translation_threads', 1)
-    if type(count) is not int or count < 1:
-        raise ValueError('--text-correction-translation-threads must be a positive integer.')
+    try:
+        count = resolve_thread_count(getattr(args, 'translation_threads', 1))
+    except ValueError as error:
+        raise ValueError(f'--text-correction-translation-threads: {error}') from error
     return 1 if backend == 'marian' else count
+
+
+def recover_speech_journals(checkpoint_path, signature, units, terminology):
+    """Recover validated absolute units from earlier compatible worker plans."""
+    checkpoint_path = Path(checkpoint_path)
+    pattern = re.compile(re.escape(checkpoint_path.name) + r'\.threads-[0-9a-f]{20}-[0-9]+\.jsonl')
+    expected = json.loads(json.dumps(signature, sort_keys=True, default=str))
+    expected_terms = json.loads(json.dumps(terminology))
+    recovered = {}
+    for path in checkpoint_path.parent.iterdir():
+        if not path.is_file() or not pattern.fullmatch(path.name):
+            continue
+        try:
+            with path.open('rb') as handle:
+                header = json.loads(handle.readline())
+            saved = header['signature']
+            plan = saved['plan']
+            if (header['type'] != 'header' or header['checkpoint_version'] != 1
+                    or plan.get('visual') or plan['signature'] != expected
+                    or plan.get('terminology', []) != expected_terms):
+                continue
+            left, right = saved['block']
+            if type(left) is not int or type(right) is not int or not 0 <= left < right <= len(units):
+                continue
+            checkpoint = TranslationCheckpoint(path, saved, units[left:right], resume=True)
+            for index, item in enumerate(checkpoint.segments, left):
+                recovered.setdefault(index, item['text'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return recovered
 
 
 def ordered_requests(backend, requests, threads, call):
@@ -61,20 +130,31 @@ def translate_blocks(backend, units, *, threads, batch_size, checkpoint_path, si
     remaining = len(units) - start
     if remaining <= 0:
         return {}, []
+    recovered = recover_speech_journals(checkpoint_path, signature, units, getattr(backend, 'terminology', ())) if resume and not visual else {}
+    recovered = {index: value for index, value in recovered.items() if index >= start}
     count = min(threads, remaining)
     # Partition by element count, differing by at most one; keep source order.
     ranges = []
     offset = start
-    for worker in range(count):
-        size = remaining // count + (worker < remaining % count)
-        ranges.append((offset, offset + size))
-        offset += size
+    while offset < len(units):
+        if offset in recovered:
+            offset += 1
+            continue
+        end = offset + 1
+        while end < len(units) and end not in recovered:
+            end += 1
+        length = end - offset
+        blocks = min(count, length)
+        for worker in range(blocks):
+            size = length // blocks + (worker < length % blocks)
+            ranges.append((offset, offset + size))
+            offset += size
     plan = {'signature': signature, 'ranges': ranges, 'start': start, 'visual': visual,
             'terminology': getattr(backend, 'terminology', ())}
     if visual:
         plan['batch_size'] = batch_size
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True, default=str).encode()).hexdigest()[:20]
-    journals, completed, lock = [], start, Lock()
+    journals, completed, lock = [], start + len(recovered), Lock()
     started = time.monotonic() if progress_started is None else progress_started
     checkpoints = {}
     # Load all cached work before estimating throughput, excluding reused units
@@ -138,7 +218,9 @@ def translate_blocks(backend, units, *, threads, batch_size, checkpoint_path, si
         except BaseException:
             checkpoint.preserve_pending()
             raise
-    results = {}
+    results = dict(recovered)
+    if not ranges:
+        return results, journals
     with ThreadPoolExecutor(max_workers=count, thread_name_prefix='translation') as pool:
         # Executor waits for running blocks on failure, so their completed work is retained.
         for result in pool.map(work, ranges):

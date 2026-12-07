@@ -42,7 +42,7 @@ def profile_ocr(function):
     @wraps(function)
     def wrapped(args, *positional, **kwargs):
         destination = os.environ.get("VAT_OCR_PROFILE")
-        if not destination:
+        if not destination or kwargs.get("_scan_part") is not None:
             return function(args, *positional, **kwargs)
         path = Path(destination).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -11,6 +11,33 @@ from test_visual_family_selection import family_document, name
 from video_audio_translator.visual_review import ReviewWindow
 
 
+class FrameLengthCacheTests(unittest.TestCase):
+    def test_family_declaration_reuses_frame_inventory(self):
+        from video_audio_translator.visual_review import ReviewSession, frame_index
+
+        with patch("video_audio_translator.visual_review.frame_index", wraps=frame_index) as index:
+            ReviewSession.prepare_frame_children(family_document(), name(1), [name(3), name(4)])
+        self.assertEqual(index.call_count, 1)
+
+    def test_cache_matches_full_rebuild(self):
+        from video_audio_translator.visual_frame_text import FrameTextLengthCache, update_frame_text_lengths
+
+        original = family_document()
+        cache = FrameTextLengthCache()
+        first = cache.update(original)
+        self.assertEqual(first["frame_text_lengths"], update_frame_text_lengths(original)["frame_text_lengths"])
+        changed = dict(original, tracks=list(original["tracks"]))
+        changed["tracks"][0] = dict(changed["tracks"][0], text="Changed", translated_text="Translation")
+        with patch("video_audio_translator.visual_review.frame_index", side_effect=AssertionError("index rebuilt")):
+            second = cache.update(changed)
+        self.assertEqual(second["frame_text_lengths"], update_frame_text_lengths(changed)["frame_text_lengths"])
+        changed_again = dict(changed, tracks=list(changed["tracks"]))
+        changed_again["tracks"][0] = copy.deepcopy(changed["tracks"][0])
+        changed_again["tracks"][0]["display_spans"] = []
+        third = cache.update(changed_again)
+        self.assertEqual(third["frame_text_lengths"], update_frame_text_lengths(changed_again)["frame_text_lengths"])
+
+
 class ReviewRefreshTests(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
